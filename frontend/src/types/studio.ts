@@ -1,0 +1,94 @@
+export type SegmentType = "dialogue" | "singing" | "music" | "sfx" | "silence";
+
+export interface JobInfo {
+  id: string;
+  source_path: string;
+  source_language: string;
+  target_language: string;
+  status: string;
+  progress: number;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  audio_sample_rate: number;
+  has_video: boolean;
+  output_path: string | null;
+  workspace_dir: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChunkInfo {
+  id?: number;
+  job_id: string;
+  chunk_index: number;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  video_path: string;
+  audio_path: string | null;
+  dialogue_stem_path: string | null;
+  music_stem_path: string | null;
+  effects_stem_path: string | null;
+  status: string;
+  bypass_stem_sep: boolean;
+  speech_ratio: number;
+  music_ratio: number;
+  singing_locked_sec: number;
+  checkpoint_stage: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface SpeakerInfo {
+  id?: number;
+  job_id: string;
+  speaker_label: string;
+  display_name: string;
+  ref_wav_path: string;
+  ref_start_sec: number;
+  ref_end_sec: number;
+  snr_db: number;
+  total_speaking_sec: number;
+  pitch_median_hz: number;
+}
+
+export interface SegmentInfo {
+  id: string;
+  job_id: string;
+  chunk_index: number;
+  segment_index: number;
+  speaker_label: string;
+  start_sec: number;
+  end_sec: number;
+  chunk_start_sec: number;
+  chunk_end_sec: number;
+  segment_type: SegmentType;
+  skip_dub: boolean;
+  lock_reason: string | null;
+  confidence: number;
+  source_text: string;
+  translated_text: string;
+  syllable_budget: number;
+  atempo_factor: number;
+  has_visible_face: boolean;
+  lipsync_applied: boolean;
+  status: string;
+}
+
+export interface HealthStatus {
+  status: string;
+  version: string;
+  sqlite_journal_mode: string;
+  ffmpeg_available: boolean;
+  ffprobe_available: boolean;
+  onnxruntime_providers: string[];
+  models_present: string[];
+}
+
+export interface JobBundle {
+  job: JobInfo;
+  chunks: ChunkInfo[];
+  speakers: SpeakerInfo[];
+  segments: SegmentInfo[];
+}

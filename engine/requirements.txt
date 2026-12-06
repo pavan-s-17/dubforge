@@ -1,0 +1,33 @@
+# DubForge Python Sidecar Dependencies (CPU-First, Commercial-Safe MIT/Apache-2.0/BSD)
+# Python 3.11+ recommended
+
+# Core API & Configuration
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+pydantic-settings>=2.5.0,<3.0.0
+websockets>=13.0
+python-multipart>=0.0.12
+httpx>=0.27.2
+
+# Scientific Audio & DSP Core
+numpy>=1.26.4,<2.2.0
+scipy>=1.13.0,<2.0.0
+soundfile>=0.12.1
+
+# CPU-Accelerated ONNX & Scene Detection (Milestone 1)
+onnxruntime>=1.19.2
+# Optional NVIDIA CUDA acceleration (uncomment on CUDA GPU systems instead of onnxruntime):
+# onnxruntime-gpu>=1.19.2
+scenedetect[opencv-headless]>=0.6.4
+silero-vad>=5.1.2
+
+# Milestone 2: Accelerated ASR & Translation (C++ / int8)
+faster-whisper>=1.1.0
+ctranslate2>=4.5.0
+sentencepiece>=0.2.0
+
+# Milestone 3 & 4: Zero-Shot TTS & Lip-Sync Interfaces
+# kokoro-onnx>=0.4.3
+# mediapipe>=0.10.18
+# opencv-python-headless>=4.10.0.84
