@@ -9,25 +9,30 @@ pydantic-settings>=2.5.0,<3.0.0
 websockets>=13.0
 python-multipart>=0.0.12
 httpx>=0.27.2
+httpx2>=2.10.0
 
 # Scientific Audio & DSP Core
-numpy>=1.26.4,<2.2.0
+numpy>=1.26.4,<2.5.0
 scipy>=1.13.0,<2.0.0
 soundfile>=0.12.1
+
+# Model Downloader & Hub
+huggingface_hub>=0.26.0
+tqdm>=4.66.0
 
 # CPU-Accelerated ONNX & Scene Detection (Milestone 1)
 onnxruntime>=1.19.2
 # Optional NVIDIA CUDA acceleration (uncomment on CUDA GPU systems instead of onnxruntime):
 # onnxruntime-gpu>=1.19.2
-scenedetect[opencv-headless]>=0.6.4
-silero-vad>=5.1.2
+scenedetect>=0.6.4
+opencv-python-headless>=4.10.0.84
 
-# Milestone 2: Accelerated ASR & Translation (C++ / int8)
+# Milestone 2: Accelerated ASR, Translation & Voice Synthesis (C++ / INT8 / ONNX)
 faster-whisper>=1.1.0
 ctranslate2>=4.5.0
 sentencepiece>=0.2.0
+kokoro-onnx>=0.4.3
 
-# Milestone 3 & 4: Zero-Shot TTS & Lip-Sync Interfaces
-# kokoro-onnx>=0.4.3
+# Optional Milestone 2/3 LLM Refinement & Zero-Shot Cloning:
+# llama-cpp-python>=0.3.0
 # mediapipe>=0.10.18
-# opencv-python-headless>=4.10.0.84

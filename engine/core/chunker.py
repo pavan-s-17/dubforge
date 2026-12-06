@@ -470,6 +470,7 @@ class SceneAwareChunker:
         cmd = [
             self.settings.ffmpeg_bin,
             "-y",
+            "-nostdin",
             "-v",
             "error",
             "-f",
@@ -478,6 +479,8 @@ class SceneAwareChunker:
             "0",
             "-i",
             str(manifest_path),
+            "-map",
+            "0",
         ]
         if video_copy:
             cmd.extend(["-c", "copy"])

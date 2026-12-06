@@ -68,10 +68,16 @@ export function ChunkProgressQueue({
                       </span>
                     </div>
                     <Badge
-                      variant={chunk.checkpoint_stage === "diarized" ? "emerald" : "default"}
+                      variant={
+                        chunk.checkpoint_stage === "completed"
+                          ? "emerald"
+                          : chunk.checkpoint_stage === "diarized"
+                            ? "emerald"
+                            : "default"
+                      }
                     >
                       <CheckCircle2 className="h-2.5 w-2.5" />
-                      {chunk.checkpoint_stage}
+                      {chunk.rendered_video_path ? "Playable" : chunk.checkpoint_stage}
                     </Badge>
                   </div>
 

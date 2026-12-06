@@ -58,6 +58,12 @@ class DubForgeSettings(BaseSettings):
     speaker_distance_threshold: float = 0.36
     ref_clip_duration_sec: float = 8.0
 
+    # Milestone 2: ASR, Translation & TTS CPU Acceleration
+    whisper_compute_type: str = "int8"
+    ct2_compute_type: str = "int8"
+    default_voice_mode: str = "fast_cpu"  # "fast_cpu" | "cloned"
+    cpu_threads: int = Field(default_factory=lambda: max(2, min(8, os.cpu_count() or 4)))
+
     # FastAPI server
     host: str = "127.0.0.1"
     port: int = 8420
@@ -74,6 +80,30 @@ class DubForgeSettings(BaseSettings):
     def model_path(self, filename: str) -> Path:
         """Resolve an ONNX or CTranslate2 asset path under models_dir."""
         return self.models_dir / filename
+
+    @property
+    def whisper_model_dir(self) -> Path:
+        """Prefer whisper-turbo if present, else faster-whisper-small."""
+        turbo = self.models_dir / "whisper-turbo"
+        if (turbo / "model.bin").exists():
+            return turbo
+        return self.models_dir / "whisper"
+
+    @property
+    def indictrans_en_indic_dir(self) -> Path:
+        return self.models_dir / "indictrans2" / "en-indic"
+
+    @property
+    def indictrans_indic_en_dir(self) -> Path:
+        return self.models_dir / "indictrans2" / "indic-en"
+
+    @property
+    def kokoro_onnx_path(self) -> Path:
+        return self.models_dir / "kokoro" / "kokoro-v1.0.int8.onnx"
+
+    @property
+    def kokoro_voices_path(self) -> Path:
+        return self.models_dir / "kokoro" / "voices-v1.0.bin"
 
 
 def get_settings() -> DubForgeSettings:

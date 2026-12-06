@@ -133,7 +133,7 @@ export function SegmentScriptEditor({
                           <RefreshCw
                             className={cn("h-3 w-3", busyId === seg.id && "animate-spin")}
                           />
-                          Regenerate
+                          {busyId === seg.id ? "Synthesizing..." : "Regenerate Line"}
                         </Button>
                       </div>
                     </div>

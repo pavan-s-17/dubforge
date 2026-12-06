@@ -14,6 +14,7 @@ from scipy.fft import dct
 
 from engine.config import DubForgeSettings
 from engine.core.media_utils import (
+    detect_vad_intervals,
     read_wav_float32,
     resample_mono,
     slice_audio,
@@ -143,9 +144,167 @@ class SpeakerBankBuilder:
             db.replace_speakers(job_id, [])
             return [], speakers_json_path
 
-        cluster_ids = self._cluster_embeddings([item.embedding for item in analyzed])
+        speaker_records, seg_speaker_updates = self._finalize_clusters(
+            job_id=job_id,
+            analyzed=analyzed,
+            speakers_dir=speakers_dir,
+        )
 
-        # Group segments by cluster and sort clusters by total speaking duration descending
+        if seg_speaker_updates:
+            db.bulk_update_segment_speakers(seg_speaker_updates)
+        db.replace_speakers(job_id, speaker_records)
+
+        for chunk in chunks:
+            if chunk.checkpoint_stage in {"chunked", "separated"}:
+                chunk.checkpoint_stage = "diarized"
+                chunk.status = "diarized"
+                db.upsert_chunk(chunk)
+
+        self._write_speakers_json(job_id, speaker_records, speakers_json_path)
+        return speaker_records, speakers_json_path
+
+    def scan_sampled_speakers(
+        self,
+        job_id: str,
+        chunks: list[ChunkRecord],
+        source_16k_wav: Path,
+        job_workspace: Path,
+        db: DatabaseManager,
+    ) -> tuple[list[SpeakerRecord], Path]:
+        """
+        Pre-scan sampled speech intervals across the entire video before Chunk 0 renders
+        so speakers.json and ref_SPEAKER_XX.wav clips stay locked across all chunks.
+        """
+        speakers_dir = job_workspace / "speakers"
+        speakers_dir.mkdir(parents=True, exist_ok=True)
+        speakers_json_path = speakers_dir / "speakers.json"
+
+        existing = db.get_speakers(job_id)
+        if existing and speakers_json_path.exists():
+            return existing, speakers_json_path
+
+        if not source_16k_wav.exists():
+            return [], speakers_json_path
+
+        pcm, sr = read_wav_float32(source_16k_wav)
+        mono_16k = to_mono(pcm)
+        vad_ivs, _ = detect_vad_intervals(
+            mono_16k,
+            sample_rate=sr,
+            silero_onnx_path=self.settings.model_path("silero_vad.onnx"),
+            min_speech_sec=0.45,
+            min_silence_sec=0.25,
+        )
+        if not vad_ivs:
+            self._write_speakers_json(job_id, [], speakers_json_path)
+            return [], speakers_json_path
+
+        # Evenly sample up to 48 intervals across the full video timeline
+        step = max(1, len(vad_ivs) // 48)
+        sampled = vad_ivs[::step][:48]
+        onnx_model = self._find_speaker_onnx_model()
+        analyzed: list[_AnalyzedSegment] = []
+
+        for idx, iv in enumerate(sampled):
+            sl = slice_audio(mono_16k, sr, iv.start_sec, iv.end_sec)
+            if len(sl) < int(0.40 * sr):
+                continue
+            emb, pitch_hz = self._extract_embedding(sl, sr, onnx_model)
+            audio_24k = resample_mono(sl, sr, 24000)
+            snr_db = self._estimate_snr_db(sl, np.zeros(1, dtype=np.float32), np.zeros(1, dtype=np.float32))
+            dur = max(0.1, iv.end_sec - iv.start_sec)
+            pseudo_seg = SegmentRecord(
+                id=f"{job_id}_prescan_{idx:04d}",
+                job_id=job_id,
+                chunk_index=0,
+                segment_index=idx,
+                speaker_label="SPEAKER_00",
+                start_sec=iv.start_sec,
+                end_sec=iv.end_sec,
+                chunk_start_sec=iv.start_sec,
+                chunk_end_sec=iv.end_sec,
+                segment_type="dialogue",
+                skip_dub=False,
+            )
+            analyzed.append(
+                _AnalyzedSegment(
+                    segment=pseudo_seg,
+                    audio_24k=audio_24k,
+                    embedding=emb,
+                    pitch_hz=pitch_hz,
+                    snr_db=snr_db,
+                    cleanliness_score=snr_db + min(6.0, dur) * 0.8,
+                )
+            )
+
+        if not analyzed:
+            self._write_speakers_json(job_id, [], speakers_json_path)
+            return [], speakers_json_path
+
+        speaker_records, _ = self._finalize_clusters(
+            job_id=job_id,
+            analyzed=analyzed,
+            speakers_dir=speakers_dir,
+        )
+        db.replace_speakers(job_id, speaker_records)
+        self._write_speakers_json(job_id, speaker_records, speakers_json_path)
+        return speaker_records, speakers_json_path
+
+    def assign_chunk_speakers(
+        self,
+        chunk: ChunkRecord,
+        segments: list[SegmentRecord],
+        speakers: list[SpeakerRecord],
+        db: DatabaseManager,
+    ) -> list[SegmentRecord]:
+        """Match unlocked dialogue segments in a separated chunk to locked global speakers."""
+        if not speakers or not chunk.dialogue_stem_path:
+            return segments
+        dlg_path = Path(chunk.dialogue_stem_path)
+        if not dlg_path.exists():
+            return segments
+
+        dlg_pcm, sr = read_wav_float32(dlg_path)
+        dlg_mono = to_mono(dlg_pcm)
+        onnx_model = self._find_speaker_onnx_model()
+
+        spk_vecs = [
+            (s.speaker_label, np.asarray(s.embedding, dtype=np.float32))
+            for s in speakers
+            if s.embedding
+        ]
+        if not spk_vecs:
+            return segments
+
+        updates: list[tuple[str, str]] = []
+        for seg in segments:
+            if seg.skip_dub or seg.segment_type != "dialogue":
+                continue
+            sl = slice_audio(dlg_mono, sr, seg.chunk_start_sec, seg.chunk_end_sec)
+            if len(sl) < int(0.20 * sr):
+                seg.speaker_label = spk_vecs[0][0]
+                updates.append((seg.id, seg.speaker_label))
+                continue
+            sl_16k = resample_mono(sl, sr, 16000)
+            emb, _ = self._extract_embedding(sl_16k, 16000, onnx_model)
+            best_label = max(
+                spk_vecs,
+                key=lambda item: float(np.dot(emb, item[1]) / ((np.linalg.norm(emb) * np.linalg.norm(item[1])) + 1e-9)),
+            )[0]
+            seg.speaker_label = best_label
+            updates.append((seg.id, best_label))
+
+        if updates:
+            db.bulk_update_segment_speakers(updates)
+        return segments
+
+    def _finalize_clusters(
+        self,
+        job_id: str,
+        analyzed: list[_AnalyzedSegment],
+        speakers_dir: Path,
+    ) -> tuple[list[SpeakerRecord], list[tuple[str, str]]]:
+        cluster_ids = self._cluster_embeddings([item.embedding for item in analyzed])
         grouped: dict[int, list[_AnalyzedSegment]] = {}
         for item, cid in zip(analyzed, cluster_ids):
             grouped.setdefault(int(cid), []).append(item)
@@ -191,17 +350,14 @@ class SpeakerBankBuilder:
                     embedding=[round(float(v), 5) for v in mean_emb],
                 )
             )
+        return speaker_records, seg_speaker_updates
 
-        if seg_speaker_updates:
-            db.bulk_update_segment_speakers(seg_speaker_updates)
-        db.replace_speakers(job_id, speaker_records)
-
-        for chunk in chunks:
-            if chunk.checkpoint_stage in {"chunked", "separated"}:
-                chunk.checkpoint_stage = "diarized"
-                chunk.status = "diarized"
-                db.upsert_chunk(chunk)
-
+    def _write_speakers_json(
+        self,
+        job_id: str,
+        speaker_records: list[SpeakerRecord],
+        speakers_json_path: Path,
+    ) -> None:
         payload: dict[str, Any] = {
             "job_id": job_id,
             "target_ref_duration_sec": self.settings.ref_clip_duration_sec,
@@ -220,7 +376,6 @@ class SpeakerBankBuilder:
             ],
         }
         speakers_json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        return speaker_records, speakers_json_path
 
     def _find_speaker_onnx_model(self) -> Path | None:
         for name in ("wespeaker.onnx", "ecapa_tdnn.onnx"):
@@ -249,24 +404,26 @@ class SpeakerBankBuilder:
             except Exception as exc:
                 logger.debug("Speaker ONNX embedding fallback triggered: %s", exc)
 
-        # Deterministic CPU-fast MFCC (excluding C0 energy) + pitch acoustic voiceprint
+        # Unit-normalized MFCC timbre + weighted pitch/spectral voiceprint
         log_mel = self._compute_log_mel(audio_16k, sr, n_mels=26)
         mfcc = dct(log_mel, type=2, axis=1, norm="ortho")[:, 1:21]
         mfcc_mean = np.mean(mfcc, axis=0)
         mfcc_std = np.std(mfcc, axis=0)
+        mfcc_mean_unit = mfcc_mean / (np.linalg.norm(mfcc_mean) + 1e-9)
+        mfcc_std_unit = mfcc_std / (np.linalg.norm(mfcc_std) + 1e-9)
 
         spec = np.abs(np.fft.rfft(audio_16k * np.hanning(len(audio_16k)))) + 1e-9
         freqs = np.fft.rfftfreq(len(audio_16k), d=1.0 / sr)
-        centroid = float(np.sum(freqs * spec) / np.sum(spec)) / 4000.0
+        centroid = (float(np.sum(freqs * spec) / np.sum(spec)) - 1200.0) / 1000.0
         rolloff_idx = int(np.searchsorted(np.cumsum(spec), 0.85 * np.sum(spec)))
-        rolloff = float(freqs[min(rolloff_idx, len(freqs) - 1)]) / 8000.0
-        pitch_feat = ((pitch_hz - 150.0) / 80.0) * 3.5 if pitch_hz > 0.0 else 0.0
+        rolloff = (float(freqs[min(rolloff_idx, len(freqs) - 1)]) - 2400.0) / 1500.0
+        pitch_feat = (pitch_hz - 160.0) / 45.0 if pitch_hz > 0.0 else 0.0
 
         emb = np.concatenate(
             [
-                mfcc_mean,
-                0.5 * mfcc_std,
-                np.array([pitch_feat, centroid * 2.5, rolloff * 2.5], dtype=np.float32),
+                0.55 * mfcc_mean_unit,
+                0.25 * mfcc_std_unit,
+                np.array([0.85 * pitch_feat, 0.30 * centroid, 0.25 * rolloff], dtype=np.float32),
             ]
         ).astype(np.float32)
         emb = emb / (np.linalg.norm(emb) + 1e-9)

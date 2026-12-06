@@ -22,13 +22,8 @@ src-tauri/target/
 src-tauri/gen/
 
 # Downloaded AI model weights (user/runtime downloaded, never committed)
-models/*.onnx
-models/*.bin
-models/*.safetensors
-models/*.pt
-models/*.pth
-models/*.ckpt
-models/*.gguf
+models/*
+!models/README.md
 *.onnx
 *.bin
 *.safetensors

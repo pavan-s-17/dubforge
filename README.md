@@ -53,14 +53,18 @@ DubForge/
 │       ├── chunker.py          # Keyframe + scene + silence lossless splitter/concat
 │       ├── stem_separator.py   # 3-Gate audio filter (bypass, 3-stem, VAD+YAMNet lock)
 │       ├── speaker_bank.py     # Global speaker clustering + 8s solo ref WAV extractor
-│       ├── translator.py       # CTranslate2 isochronous translation interface (M2)
-│       ├── voice_cloner.py     # ONNX TTS + atempo + sidechain ducking interface (M3)
+│       ├── asr_engine.py       # faster-whisper INT8 ASR on unlocked dialogue only
+│       ├── translator.py       # CTranslate2 IndicTrans2-200M isochronous translator
+│       ├── voice_cloner.py     # Kokoro-82M INT8 / Qwen3-TTS + atempo + ducked mux
+│       ├── pipeline_runner.py  # Rolling progressive chunk worker + <3s line regen
 │       └── lipsync_compositor.py # FaceMesh gating + 4K Laplacian blend interface (M4)
 ├── frontend/                   # React 19 + Vite + Tailwind v4 + shadcn/ui dark studio
 ├── src-tauri/                  # Tauri v2 desktop shell (com.pavans.dubforge)
 ├── models/                     # Local ONNX/CTranslate2 weights directory (gitignored)
 └── scripts/
-    └── verify_milestone1.py    # End-to-end Milestone 1 synthetic video verification
+    ├── download_models.py      # Resumable HuggingFace/GitHub model downloader
+    ├── verify_milestone1.py    # End-to-end Milestone 1 synthetic video verification
+    └── verify_milestone2.py    # End-to-end Milestone 2 real neural pipeline test
 ```
 
 ---
@@ -80,10 +84,12 @@ python -m venv .venv
 pip install -r engine/requirements.txt
 ```
 
-### 2. Verify Milestone 1 End-to-End
-Generates a synthetic 45-second video containing spoken dialogue, stereo background music, action SFX, and a simulated singing section, runs `chunker.py`, `stem_separator.py`, and `speaker_bank.py`, and verifies SQLite WAL persistence and lock isolation:
+### 2. Download Local Open-Source Weights & Verify Pipeline
+Downloads `silero_vad.onnx`, `yamnet.onnx`, `faster-whisper-small`, `IndicTrans2` (`CTranslate2` INT8 `en-indic` + `indic-en`), and `kokoro-onnx` (`kokoro-v1.0.int8.onnx` + `voices-v1.0.bin`) into `models/`:
 ```powershell
-python scripts/verify_milestone1.py
+python -u scripts/download_models.py --preset minimal
+python -u scripts/verify_milestone1.py
+python -u scripts/verify_milestone2.py
 ```
 
 ### 3. Start the Local Sidecar & Studio UI
@@ -106,8 +112,8 @@ cargo tauri dev
 
 ## Milestone Roadmap
 
-- **Milestone 1 (Current):** Monorepo scaffold, SQLite WAL persistence & resume, lossless scene-aware video chunker, 3-Gate dialogue-only stem separator, global speaker bank extractor, FastAPI sidecar, Tauri v2 + React dark studio shell.
-- **Milestone 2:** `faster-whisper` `int8` ASR + `CTranslate2` (`IndicTrans2-200M` / `Qwen-2.5`) isochronous syllable-budgeted translation.
-- **Milestone 3:** `Qwen3-TTS-0.6B` / `Kokoro-82M` ONNX zero-shot voice cloning, `FFmpeg atempo` (`0.88x–1.12x`) sync, and sidechain-ducked 3-stem audio mastering.
+- **Milestone 1 (Done — `v0.1-milestone1`):** Monorepo scaffold, SQLite WAL persistence & resume, lossless scene-aware video chunker, 3-Gate dialogue-only stem separator, global speaker bank extractor, FastAPI sidecar, Tauri v2 + React dark studio shell.
+- **Milestone 2 (Done — `v0.2-milestone2`):** Resumable model downloader (`download_models.py`), `faster-whisper` `int8` ASR, `CTranslate2` (`IndicTrans2-200M`) isochronous syllable-budgeted translation, `kokoro-onnx` multi-speaker synthesis + `atempo` lock + ducked mastering, rolling chunk worker, and `<3s` single-segment regeneration.
+- **Milestone 3 (Next):** Full zero-shot `Qwen3-TTS-0.6B` / `Indic-Parler-TTS` cloning preset & voice tuning controls.
 - **Milestone 4:** `MediaPipe FaceMesh` active-speaker gating, `BiSeNet` jawline blending, `MuseTalk 1.5` / `LatentSync 1.6` lip-sync, and optional free Colab/Kaggle T4 remote worker bridge.
 - **Milestone 5:** Live waveform scrubbing, segment re-dubbing, and packaged Windows `.msi` / `.exe` installer.

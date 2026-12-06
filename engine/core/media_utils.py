@@ -293,6 +293,18 @@ def detect_vad_intervals(
     return intervals, "calibrated_dsp_vad"
 
 
+_SILERO_SESSION_CACHE: dict[str, "ort.InferenceSession"] = {}
+
+
+def _get_silero_session(onnx_path: Path) -> "ort.InferenceSession":
+    key = str(onnx_path.resolve())
+    if key not in _SILERO_SESSION_CACHE:
+        _SILERO_SESSION_CACHE[key] = ort.InferenceSession(
+            key, providers=["CPUExecutionProvider"]
+        )
+    return _SILERO_SESSION_CACHE[key]
+
+
 def _run_silero_vad_onnx(
     audio_16k: np.ndarray,
     sr: int,
@@ -300,7 +312,7 @@ def _run_silero_vad_onnx(
     min_speech_sec: float,
     min_silence_sec: float,
 ) -> list[VadInterval]:
-    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    session = _get_silero_session(onnx_path)
     input_names = {inp.name: inp for inp in session.get_inputs()}
 
     chunk_size = 512
@@ -337,7 +349,7 @@ def _run_silero_vad_onnx(
         np.asarray(probs, dtype=np.float32),
         frame_hop_sec=chunk_size / float(sr),
         total_duration_sec=len(audio_16k) / float(sr),
-        threshold=0.45,
+        threshold=0.38,
         min_speech_sec=min_speech_sec,
         min_silence_sec=min_silence_sec,
     )

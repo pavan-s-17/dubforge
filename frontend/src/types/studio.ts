@@ -31,6 +31,8 @@ export interface ChunkInfo {
   dialogue_stem_path: string | null;
   music_stem_path: string | null;
   effects_stem_path: string | null;
+  dubbed_audio_path?: string | null;
+  rendered_video_path?: string | null;
   status: string;
   bypass_stem_sep: boolean;
   speech_ratio: number;
@@ -84,6 +86,9 @@ export interface HealthStatus {
   ffprobe_available: boolean;
   onnxruntime_providers: string[];
   models_present: string[];
+  whisper_ready?: boolean;
+  indictrans2_ready?: boolean;
+  kokoro_ready?: boolean;
 }
 
 export interface JobBundle {

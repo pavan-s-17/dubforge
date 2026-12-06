@@ -28,11 +28,13 @@ export function App() {
 
   const [sourcePathInput, setSourcePathInput] = useState("");
   const [targetLang, setTargetLang] = useState("hi");
+  const [voiceMode, setVoiceMode] = useState<"fast_cpu" | "cloned">("fast_cpu");
   const [selectedChunkIdx, setSelectedChunkIdx] = useState(0);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(
     DEMO_STUDIO_BUNDLE.segments[1]?.id ?? null
   );
   const [playheadSec, setPlayheadSec] = useState(2.5);
+  const [previewCacheBust, setPreviewCacheBust] = useState(1);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   useEffect(() => {
@@ -62,7 +64,17 @@ export function App() {
         .catch(() => undefined);
     };
 
-    ws.onmessage = () => refresh();
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data) as { event?: string; data?: { chunk_index?: number } };
+        if (msg.event === "chunk_ready" || msg.event === "segment_regenerated") {
+          setPreviewCacheBust(Date.now());
+        }
+      } catch {
+        // ignore non-json frames
+      }
+      refresh();
+    };
     const timer = window.setInterval(refresh, 2500);
     return () => {
       window.clearInterval(timer);
@@ -110,13 +122,15 @@ export function App() {
         source_path: cleanPath,
         source_language: "auto",
         target_language: targetLang,
+        voice_mode: voiceMode,
       });
       const initial = await fetchJobStatus(engineUrl, created.job.id);
       setBundle(initial);
       setIsLiveJob(true);
       setSelectedChunkIdx(0);
       setPlayheadSec(0);
-      setStatusBanner(`Running Milestone 1 chunking & 3-gate stem filter on job ${created.job.id}`);
+      setPreviewCacheBust(Date.now());
+      setStatusBanner(`Running rolling dubbing pipeline (${voiceMode}) on job ${created.job.id}`);
     } catch (err) {
       setStatusBanner(err instanceof Error ? err.message : "Failed to start job");
     }
@@ -144,7 +158,10 @@ export function App() {
       ...prev,
       segments: prev.segments.map((s) => (s.id === segmentId ? res.segment : s)),
     }));
-    setStatusBanner(`Saved segment edit (${res.status}).`);
+    setPreviewCacheBust(Date.now());
+    setStatusBanner(
+      `Regenerated segment in ${res.elapsed_sec?.toFixed(2) ?? "<3"}s — chunk preview refreshed.`
+    );
   };
 
   return (
@@ -187,9 +204,20 @@ export function App() {
             <Tabs value={targetLang} onValueChange={setTargetLang}>
               <TabsList>
                 <TabsTrigger value="hi">Hindi</TabsTrigger>
+                <TabsTrigger value="kn">Kannada</TabsTrigger>
                 <TabsTrigger value="te">Telugu</TabsTrigger>
                 <TabsTrigger value="ta">Tamil</TabsTrigger>
                 <TabsTrigger value="es">Spanish</TabsTrigger>
+              </TabsList>
+            </Tabs>
+
+            <Tabs
+              value={voiceMode}
+              onValueChange={(v) => setVoiceMode(v as "fast_cpu" | "cloned")}
+            >
+              <TabsList>
+                <TabsTrigger value="fast_cpu">Fast CPU</TabsTrigger>
+                <TabsTrigger value="cloned">Cloned</TabsTrigger>
               </TabsList>
             </Tabs>
 
@@ -228,6 +256,7 @@ export function App() {
               engineUrl={engineUrl}
               isLiveJob={isLiveJob}
               playheadSec={playheadSec}
+              previewCacheBust={previewCacheBust}
               onPlayheadChange={setPlayheadSec}
             />
           </div>

@@ -1,4 +1,4 @@
-"""DubForge Python FastAPI sidecar server with REST + WebSocket pipeline endpoints."""
+"""DubForge Python FastAPI sidecar server with REST + WebSocket rolling pipeline endpoints."""
 
 from __future__ import annotations
 
@@ -18,10 +18,7 @@ from pydantic import BaseModel, Field
 
 from engine import __version__
 from engine.config import DubForgeSettings, get_settings
-from engine.core.chunker import SceneAwareChunker
-from engine.core.speaker_bank import SpeakerBankBuilder
-from engine.core.stem_separator import ThreeGateStemSeparator
-from engine.core.translator import estimate_syllable_budget
+from engine.core.pipeline_runner import RollingPipelineRunner
 from engine.db.database import DatabaseManager, JobRecord
 
 logger = logging.getLogger("dubforge.engine")
@@ -36,13 +33,14 @@ class CreateJobRequest(BaseModel):
     source_path: str = Field(..., min_length=1, description="Local path to input video/audio file")
     source_language: str = Field(default="auto", max_length=16)
     target_language: str = Field(default="hi", min_length=2, max_length=16)
+    voice_mode: str = Field(default="fast_cpu", pattern="^(fast_cpu|cloned)$")
     min_chunk_sec: float | None = Field(default=None, ge=5.0, le=600.0)
     max_chunk_sec: float | None = Field(default=None, ge=10.0, le=900.0)
     auto_start: bool = Field(default=True)
 
 
 class RegenerateSegmentRequest(BaseModel):
-    """Payload to edit and trigger regeneration for a dialogue segment."""
+    """Payload to edit and trigger fast <3s re-synthesis for a dialogue segment."""
 
     translated_text: str | None = Field(default=None, max_length=2000)
     speaker_label: str | None = Field(default=None, max_length=64)
@@ -92,10 +90,10 @@ class JobConnectionManager:
 
 
 # ----------------------------------------------------------------------
-# Pipeline Runner (Milestone 1: Chunking + 3-Gate Separation + Speaker Bank)
+# Background Job Task Manager
 # ----------------------------------------------------------------------
 class PipelineCoordinator:
-    """Executes Milestone 1 progressive chunking, 3-gate separation, and speaker scan."""
+    """Manages async RollingPipelineRunner background tasks per job."""
 
     def __init__(
         self,
@@ -106,9 +104,7 @@ class PipelineCoordinator:
         self.settings = settings
         self.db = db
         self.ws_hub = ws_hub
-        self.chunker = SceneAwareChunker(settings)
-        self.separator = ThreeGateStemSeparator(settings)
-        self.speaker_bank = SpeakerBankBuilder(settings)
+        self.runner = RollingPipelineRunner(settings, db)
         self._tasks: dict[str, asyncio.Task[None]] = {}
 
     def start_job(
@@ -121,7 +117,12 @@ class PipelineCoordinator:
         if existing and not existing.done():
             return
         task = asyncio.create_task(
-            self._run_milestone1(job_id, min_chunk_sec=min_chunk_sec, max_chunk_sec=max_chunk_sec),
+            self.runner.run_job(
+                job_id,
+                emit=self._emit,
+                min_chunk_sec=min_chunk_sec,
+                max_chunk_sec=max_chunk_sec,
+            ),
             name=f"dubforge-job-{job_id}",
         )
         self._tasks[job_id] = task
@@ -138,104 +139,6 @@ class PipelineCoordinator:
             job_id,
             {"event": event_type, "job_id": job_id, "data": data},
         )
-
-    async def _run_milestone1(
-        self,
-        job_id: str,
-        min_chunk_sec: float | None = None,
-        max_chunk_sec: float | None = None,
-    ) -> None:
-        job = self.db.get_job(job_id)
-        if not job:
-            return
-
-        source_path = Path(job.source_path)
-        job_ws = Path(job.workspace_dir)
-        job_ws.mkdir(parents=True, exist_ok=True)
-
-        try:
-            # Stage 1: Lossless keyframe + scene + silence chunking
-            self.db.update_job_status(job_id, "chunking", progress=8.0)
-            await self._emit(job_id, "job_status", {"status": "chunking", "progress": 8.0})
-
-            media, chunks = await asyncio.to_thread(
-                self.chunker.chunk_video,
-                job_id,
-                source_path,
-                job_ws,
-                self.db,
-                min_chunk_sec,
-                max_chunk_sec,
-            )
-            await self._emit(
-                job_id,
-                "chunks_ready",
-                {"chunk_count": len(chunks), "duration_sec": media.duration_sec},
-            )
-
-            # Stage 2: 3-Gate audio separation & singing/SFX locking per chunk
-            self.db.update_job_status(job_id, "separating", progress=25.0)
-            await self._emit(job_id, "job_status", {"status": "separating", "progress": 25.0})
-
-            pending_sep = self.db.get_resumable_chunks(job_id, "separated")
-            total_chunks = max(len(chunks), 1)
-            for idx, chunk in enumerate(pending_sep):
-                result = await asyncio.to_thread(
-                    self.separator.process_chunk,
-                    job_id,
-                    chunk,
-                    job_ws,
-                    self.db,
-                )
-                pct = 25.0 + 50.0 * ((idx + 1) / len(pending_sep))
-                self.db.update_job_status(job_id, "separating", progress=pct)
-                await self._emit(
-                    job_id,
-                    "chunk_separated",
-                    {
-                        "chunk_index": chunk.chunk_index,
-                        "bypassed": result.bypassed_separation,
-                        "speech_ratio": result.speech_ratio,
-                        "music_ratio": result.music_ratio,
-                        "singing_locked_sec": result.singing_locked_sec,
-                        "segment_count": len(result.segments),
-                        "progress": round(pct, 1),
-                    },
-                )
-
-            # Stage 3: Global Speaker Bank Scan (before chunk rendering starts)
-            self.db.update_job_status(job_id, "diarizing", progress=82.0)
-            await self._emit(job_id, "job_status", {"status": "diarizing", "progress": 82.0})
-
-            fresh_chunks = self.db.get_chunks(job_id)
-            speakers, speakers_json = await asyncio.to_thread(
-                self.speaker_bank.build_speaker_bank,
-                job_id,
-                fresh_chunks,
-                job_ws,
-                self.db,
-            )
-
-            self.db.update_job_status(job_id, "ready_for_dub", progress=100.0)
-            await self._emit(
-                job_id,
-                "milestone1_complete",
-                {
-                    "status": "ready_for_dub",
-                    "progress": 100.0,
-                    "chunks": len(fresh_chunks),
-                    "speakers": len(speakers),
-                    "speakers_json": str(speakers_json),
-                    "total_chunks": total_chunks,
-                },
-            )
-        except asyncio.CancelledError:
-            self.db.update_job_status(job_id, "paused")
-            raise
-        except Exception as exc:
-            logger.exception("Pipeline failed for job %s", job_id)
-            self.db.update_job_status(job_id, "failed", error_message=str(exc))
-            await self._emit(job_id, "job_failed", {"error": str(exc)})
 
 
 # ----------------------------------------------------------------------
@@ -291,9 +194,11 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         except ImportError:
             ort_providers = []
 
-        installed_models = sorted(
-            p.name for p in settings.models_dir.glob("*") if p.is_file() and p.name != "README.md"
-        )
+        installed_models: list[str] = []
+        for p in settings.models_dir.rglob("*"):
+            if p.is_file() and p.name != "README.md":
+                installed_models.append(p.relative_to(settings.models_dir).as_posix())
+
         return {
             "status": "ok",
             "version": __version__,
@@ -301,12 +206,15 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             "ffmpeg_available": ffmpeg_ok,
             "ffprobe_available": ffprobe_ok,
             "onnxruntime_providers": ort_providers,
-            "models_present": installed_models,
+            "models_present": sorted(installed_models),
+            "whisper_ready": (settings.whisper_model_dir / "model.bin").exists(),
+            "indictrans2_ready": (settings.indictrans_en_indic_dir / "model.bin").exists(),
+            "kokoro_ready": settings.kokoro_onnx_path.exists() and settings.kokoro_voices_path.exists(),
             "workspace_dir": str(settings.workspace_dir),
         }
 
     @app.post("/jobs/create", status_code=status.HTTP_201_CREATED)
-    def create_job(payload: CreateJobRequest) -> dict[str, Any]:
+    async def create_job(payload: CreateJobRequest) -> dict[str, Any]:
         source = Path(payload.source_path)
         if not source.exists() or not source.is_file():
             raise HTTPException(
@@ -318,6 +226,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         job_workspace = settings.workspace_dir / job_id
         job_workspace.mkdir(parents=True, exist_ok=True)
 
+        ext = source.suffix.lower() if source.suffix.lower() in {".mp4", ".mkv"} else ".mp4"
         job = JobRecord(
             id=job_id,
             source_path=str(source.resolve()),
@@ -331,9 +240,10 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             fps=0.0,
             audio_sample_rate=48000,
             has_video=True,
-            output_path=str(job_workspace / f"dubbed_{source.stem}_{payload.target_language}.mp4"),
+            output_path=str(job_workspace / f"final_master_dubbed{ext}"),
             workspace_dir=str(job_workspace),
             config={
+                "voice_mode": payload.voice_mode,
                 "min_chunk_sec": payload.min_chunk_sec or settings.target_chunk_min_sec,
                 "max_chunk_sec": payload.max_chunk_sec or settings.target_chunk_max_sec,
             },
@@ -370,7 +280,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         }
 
     @app.post("/jobs/{job_id}/resume")
-    def resume_job(job_id: str) -> dict[str, Any]:
+    async def resume_job(job_id: str) -> dict[str, Any]:
         job = db.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
@@ -378,6 +288,17 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         max_c = job.config.get("max_chunk_sec")
         coordinator.start_job(job_id, min_chunk_sec=min_c, max_chunk_sec=max_c)
         return {"status": "resuming", "job_id": job_id}
+
+    @app.get("/jobs/{job_id}/output")
+    def download_final_output(job_id: str) -> FileResponse:
+        job = db.get_job(job_id)
+        if not job or not job.output_path:
+            raise HTTPException(status_code=404, detail=f"Output not found for job {job_id}")
+        out_path = Path(job.output_path)
+        if not out_path.exists():
+            raise HTTPException(status_code=404, detail="Final dubbed master not ready yet.")
+        media_type = "video/x-matroska" if out_path.suffix.lower() == ".mkv" else "video/mp4"
+        return FileResponse(path=str(out_path), media_type=media_type, filename=out_path.name)
 
     @app.get("/jobs/{job_id}/chunks/{chunk_idx}/preview")
     def preview_chunk(job_id: str, chunk_idx: int) -> FileResponse:
@@ -423,47 +344,18 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
     async def regenerate_segment(
         segment_id: str, payload: RegenerateSegmentRequest
     ) -> dict[str, Any]:
-        segment = db.get_segment(segment_id)
-        if not segment:
-            raise HTTPException(status_code=404, detail=f"Segment not found: {segment_id}")
-        if segment.skip_dub:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Segment {segment_id} is locked ({segment.segment_type}: "
-                    f"{segment.lock_reason}) and cannot be overwritten."
-                ),
+        try:
+            return await coordinator.runner.regenerate_segment(
+                segment_id=segment_id,
+                translated_text=payload.translated_text,
+                speaker_label=payload.speaker_label,
+                atempo_factor=payload.atempo_factor,
+                emit=coordinator._emit,
             )
-
-        job = db.get_job(segment.job_id)
-        target_lang = job.target_language if job else "en"
-        dur = max(0.25, segment.end_sec - segment.start_sec)
-
-        updated = db.update_segment_edit(
-            segment_id=segment_id,
-            translated_text=payload.translated_text,
-            speaker_label=payload.speaker_label,
-            atempo_factor=payload.atempo_factor,
-            status="edited",
-        )
-        if updated and updated.syllable_budget == 0:
-            updated.syllable_budget = estimate_syllable_budget(dur, target_lang)
-
-        if updated:
-            await ws_hub.broadcast(
-                updated.job_id,
-                {
-                    "event": "segment_updated",
-                    "job_id": updated.job_id,
-                    "data": updated.to_dict(),
-                },
-            )
-            return {
-                "status": "queued_for_resynthesis",
-                "note": "Segment edits saved to SQLite WAL; voice resynthesis executes in Milestone 3.",
-                "segment": updated.to_dict(),
-            }
-        raise HTTPException(status_code=500, detail="Failed to update segment")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     @app.websocket("/ws/jobs/{job_id}")
     @app.websocket("/jobs/{job_id}/ws")

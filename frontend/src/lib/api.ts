@@ -34,6 +34,7 @@ export async function createDubJob(
     source_path: string;
     source_language: string;
     target_language: string;
+    voice_mode?: "fast_cpu" | "cloned";
     min_chunk_sec?: number;
     max_chunk_sec?: number;
   }
@@ -60,7 +61,7 @@ export async function regenerateSegment(
   baseUrl: string,
   segmentId: string,
   payload: { translated_text?: string; speaker_label?: string; atempo_factor?: number }
-): Promise<{ status: string; segment: SegmentInfo }> {
+): Promise<{ status: string; elapsed_sec?: number; preview_url?: string; segment: SegmentInfo }> {
   const res = await fetch(`${baseUrl}/segments/${segmentId}/regenerate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -70,5 +71,10 @@ export async function regenerateSegment(
     const err = await res.text();
     throw new Error(err || `Regenerate segment failed (${res.status})`);
   }
-  return (await res.json()) as { status: string; segment: SegmentInfo };
+  return (await res.json()) as {
+    status: string;
+    elapsed_sec?: number;
+    preview_url?: string;
+    segment: SegmentInfo;
+  };
 }

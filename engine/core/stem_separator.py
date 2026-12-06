@@ -6,6 +6,7 @@ Gate 3: Silero VAD + YAMNet/acoustic singing & SFX locker (skip_dub=True).
 
 from __future__ import annotations
 
+import csv
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -318,14 +319,14 @@ class ThreeGateStemSeparator:
         mag_mid = np.abs(Z_mid)
         mag_side = np.abs(Z_side)
 
-        # Center-channel affinity (dialogue is center-panned; BGM/ambience are stereo)
+        # Center-channel affinity (soft floor avoids notching speech formants against BGM)
         center_ratio = np.clip(
-            (mag_mid - 0.85 * mag_side) / (mag_mid + mag_side + 1e-9), 0.0, 1.0
+            (mag_mid - 0.65 * mag_side) / (mag_mid + mag_side + 1e-9), 0.15, 1.0
         )
 
-        # Speech vocal range weight (150 Hz - 4800 Hz)
+        # Speech vocal range weight (75 Hz fundamental - 4800 Hz formants)
         f_col = freqs[:, np.newaxis]
-        low_taper = np.clip((f_col - 110.0) / 90.0, 0.0, 1.0)
+        low_taper = np.clip((f_col - 65.0) / 45.0, 0.0, 1.0)
         high_taper = np.clip((5200.0 - f_col) / 1400.0, 0.0, 1.0)
         vocal_band_weight = low_taper * high_taper
 
@@ -583,10 +584,54 @@ class ThreeGateStemSeparator:
         dialogue_conf = max(0.55, min(0.98, 0.55 * vad_conf + 0.45 * (1.0 - singing_score)))
         return "dialogue", round(dialogue_conf, 3), None
 
+    _YAMNET_CACHE: dict[str, tuple[Any, dict[str, list[int]]]] = {}
+
+    def _get_yamnet(self, yamnet_path: Path) -> tuple[Any, dict[str, list[int]]]:
+        key = str(yamnet_path.resolve())
+        if key in self._YAMNET_CACHE:
+            return self._YAMNET_CACHE[key]
+
+        session = ort.InferenceSession(key, providers=["CPUExecutionProvider"])
+        class_map_path = yamnet_path.parent / "yamnet_class_map.csv"
+        indices: dict[str, list[int]] = {
+            "speech": [0, 1, 2, 3],
+            "singing": [24, 25, 26, 27, 28, 29, 30, 31, 32],
+            "music": [132, 133],
+            "sfx": [420, 421, 430, 460, 461, 498],
+        }
+        if class_map_path.exists():
+            speech_i, singing_i, music_i, sfx_i = [], [], [], []
+            with open(class_map_path, encoding="utf-8") as fp:
+                for row in csv.DictReader(fp):
+                    idx = int(row["index"])
+                    name = row["display_name"].lower()
+                    if idx in (0, 1, 2, 3) or "narration" in name:
+                        speech_i.append(idx)
+                    elif idx in (24, 25, 26, 27, 28, 29, 30, 31, 32) or (
+                        ("singing" in name or "chant" in name or "choir" in name)
+                        and "bowl" not in name
+                    ):
+                        singing_i.append(idx)
+                    elif idx in (132, 133) or "musical instrument" in name:
+                        music_i.append(idx)
+                    elif any(
+                        kw in name
+                        for kw in ("explosion", "gunshot", "boom", "bang", "slap", "smash", "crash")
+                    ):
+                        sfx_i.append(idx)
+            indices = {
+                "speech": speech_i or indices["speech"],
+                "singing": singing_i or indices["singing"],
+                "music": music_i or indices["music"],
+                "sfx": sfx_i or indices["sfx"],
+            }
+        self._YAMNET_CACHE[key] = (session, indices)
+        return session, indices
+
     def _classify_with_yamnet_onnx(
         self, audio_16k: np.ndarray, sr: int, yamnet_path: Path
     ) -> tuple[str, float, str | None] | None:
-        session = ort.InferenceSession(str(yamnet_path), providers=["CPUExecutionProvider"])
+        session, idx_map = self._get_yamnet(yamnet_path)
         inp = session.get_inputs()[0]
         wav = audio_16k.astype(np.float32)
         if len(wav) < int(0.96 * sr):
@@ -594,20 +639,18 @@ class ThreeGateStemSeparator:
         scores = session.run(None, {inp.name: wav})[0]
         mean_scores = np.mean(scores, axis=0) if scores.ndim == 2 else scores
 
-        # AudioSet / YAMNet standard class indices:
-        # 0: Speech, 27-37: Singing/Choir/Chant, 137: Music, 417-460: Explosion/Gunshot/Bang/Impact
-        speech_p = float(mean_scores[0]) if len(mean_scores) > 0 else 0.0
-        singing_p = float(np.max(mean_scores[27:38])) if len(mean_scores) > 38 else 0.0
-        music_p = float(mean_scores[137]) if len(mean_scores) > 137 else 0.0
-        sfx_p = float(np.max(mean_scores[417:465])) if len(mean_scores) > 465 else 0.0
+        speech_p = float(np.max(mean_scores[idx_map["speech"]]))
+        singing_p = float(np.max(mean_scores[idx_map["singing"]]))
+        music_p = float(np.max(mean_scores[idx_map["music"]]))
+        sfx_p = float(np.max(mean_scores[idx_map["sfx"]]))
 
-        if singing_p >= 0.25 and singing_p >= speech_p * 0.65:
+        if singing_p >= 0.20 and singing_p >= speech_p * 0.70:
             return "singing", round(min(0.99, singing_p + 0.35), 3), "yamnet_singing"
-        if music_p >= 0.35 and music_p > speech_p:
-            return "music", round(min(0.99, music_p + 0.25), 3), "yamnet_music"
-        if sfx_p >= 0.30 and sfx_p > speech_p:
+        if sfx_p >= 0.26 and sfx_p > speech_p * 1.1:
             return "sfx", round(min(0.99, sfx_p + 0.25), 3), "yamnet_action_sfx"
-        if speech_p > 0.15:
+        if music_p >= 0.30 and music_p > speech_p * 1.2:
+            return "music", round(min(0.99, music_p + 0.25), 3), "yamnet_music"
+        if speech_p >= 0.22 and speech_p >= max(singing_p, sfx_p):
             return "dialogue", round(min(0.99, speech_p + 0.30), 3), None
         return None
 
@@ -775,6 +818,24 @@ class ThreeGateStemSeparator:
 
             if sfx_rms > 0.025 and sfx_rms >= mus_rms * 0.95:
                 events.append((g_s, g_e, "sfx", 0.85, "action_sfx"))
+            elif dlg_rms > 0.045:
+                # Check sub-windows in non-VAD gap for sustained singing/vocal melodies
+                cur = g_s
+                while cur < g_e - 0.35:
+                    sub_e = min(g_e, cur + 1.5)
+                    sub_dlg = slice_audio(dlg_16k, sr, cur, sub_e)
+                    sub_mus = slice_audio(mus_16k, sr, cur, sub_e)
+                    if float(np.sqrt(np.mean(sub_dlg * sub_dlg) + 1e-12)) > 0.045:
+                        feat = self._extract_vocal_acoustics(sub_dlg, sr)
+                        if feat["singing_score"] >= self.settings.singing_lock_threshold:
+                            events.append(
+                                (cur, sub_e, "singing", round(feat["singing_score"], 3), "singing_detected")
+                            )
+                        elif float(np.sqrt(np.mean(sub_mus * sub_mus) + 1e-12)) > 0.015:
+                            events.append((cur, sub_e, "music", 0.88, "music_bed"))
+                    elif float(np.sqrt(np.mean(sub_mus * sub_mus) + 1e-12)) > 0.015:
+                        events.append((cur, sub_e, "music", 0.88, "music_bed"))
+                    cur = sub_e
             elif mus_rms > 0.015 or dlg_rms > 0.02:
                 events.append((g_s, g_e, "music", 0.88, "music_bed"))
         return events

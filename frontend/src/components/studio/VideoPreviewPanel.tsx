@@ -1,4 +1,4 @@
-import { Film, Lock, Pause, Play, ShieldCheck, Volume2 } from "lucide-react";
+import { Download, Film, Lock, Pause, Play, ShieldCheck, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +14,7 @@ interface VideoPreviewPanelProps {
   engineUrl: string;
   isLiveJob: boolean;
   playheadSec: number;
+  previewCacheBust: number;
   onPlayheadChange: (sec: number) => void;
 }
 
@@ -24,6 +25,7 @@ export function VideoPreviewPanel({
   engineUrl,
   isLiveJob,
   playheadSec,
+  previewCacheBust,
   onPlayheadChange,
 }: VideoPreviewPanelProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -31,7 +33,7 @@ export function VideoPreviewPanel({
 
   const previewSrc =
     isLiveJob && activeChunk
-      ? `${engineUrl}/jobs/${job.id}/chunks/${activeChunk.chunk_index}/preview`
+      ? `${engineUrl}/jobs/${job.id}/chunks/${activeChunk.chunk_index}/preview?v=${previewCacheBust}`
       : null;
 
   useEffect(() => {
@@ -69,10 +71,24 @@ export function VideoPreviewPanel({
           </Badge>
         </div>
         <div className="flex items-center gap-1.5">
+          {activeChunk?.rendered_video_path && (
+            <Badge variant="default">Dubbed Preview Ready</Badge>
+          )}
           <Badge variant="emerald">
             <ShieldCheck className="h-3 w-3" />
             -c:v copy 4K Pass-Through
           </Badge>
+          {isLiveJob && job.status === "completed" && (
+            <a
+              href={`${engineUrl}/jobs/${job.id}/output`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25"
+            >
+              <Download className="h-3 w-3" />
+              Master MP4
+            </a>
+          )}
         </div>
       </CardHeader>
 
