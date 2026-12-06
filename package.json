@@ -1,0 +1,15 @@
+{
+  "name": "dubforge",
+  "private": true,
+  "version": "1.0.0",
+  "description": "DubForge — 100% Free Local-First AI Video Translation, Voice Cloning & Lip-Sync Studio",
+  "scripts": {
+    "dev:engine": "python -m uvicorn engine.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir engine",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "verify:m1": "python -u scripts/verify_milestone1.py",
+    "verify:m2": "python -u scripts/verify_milestone2.py",
+    "verify:m3": "python -u scripts/verify_milestone3.py",
+    "verify:m4": "python -u scripts/verify_milestone4.py"
+  }
+}

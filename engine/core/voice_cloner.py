@@ -7,7 +7,7 @@ import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 from kokoro_onnx import Kokoro
@@ -85,6 +85,14 @@ _KOKORO_VOICE_POOLS: dict[str, dict[str, list[str]]] = {
 _KOKORO_LANG_MAP: dict[str, str] = {
     "en": "en-us",
     "hi": "hi",
+    "kn": "kn",
+    "te": "te",
+    "ta": "ta",
+    "ml": "ml",
+    "bn": "bn",
+    "mr": "mr",
+    "gu": "gu",
+    "pa": "pa",
     "es": "es",
     "fr": "fr-fr",
     "it": "it",
@@ -395,6 +403,7 @@ class VoiceCloner:
         target_language: str,
         job_workspace: Path,
         db: DatabaseManager,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> Path:
         """
         Synthesize all unlocked dialogue segments for a chunk, place at exact millisecond
@@ -405,11 +414,18 @@ class VoiceCloner:
         tts_dir.mkdir(parents=True, exist_ok=True)
         speaker_map = {s.speaker_label: s for s in speakers}
 
-        for seg in segments:
-            if seg.skip_dub or seg.segment_type != "dialogue":
-                continue
-            if not (seg.translated_text or seg.source_text).strip():
-                continue
+        eligible = [
+            seg
+            for seg in segments
+            if not seg.skip_dub
+            and seg.segment_type == "dialogue"
+            and (seg.translated_text or seg.source_text).strip()
+        ]
+        total_lines = len(eligible)
+
+        for pos, seg in enumerate(eligible):
+            if progress_callback is not None:
+                progress_callback(pos + 1, total_lines, seg.speaker_label)
             spk = speaker_map.get(seg.speaker_label) or (speakers[0] if speakers else None)
             res = self.synthesize_segment(
                 segment=seg,

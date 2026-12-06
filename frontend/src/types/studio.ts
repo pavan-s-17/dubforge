@@ -16,6 +16,7 @@ export interface JobInfo {
   has_video: boolean;
   output_path: string | null;
   workspace_dir: string;
+  config?: Record<string, unknown> & { status_message?: string };
   created_at: string;
   updated_at: string;
 }
@@ -101,7 +102,20 @@ export interface HealthStatus {
 
 export interface JobBundle {
   job: JobInfo;
+  status_message?: string;
   chunks: ChunkInfo[];
   speakers: SpeakerInfo[];
   segments: SegmentInfo[];
+}
+
+export interface WaveformBundle {
+  chunk_index: number;
+  duration_sec: number;
+  bins: number;
+  tracks: {
+    original: number[];
+    dialogue: number[];
+    music: number[];
+    effects: number[];
+  };
 }

@@ -1,4 +1,4 @@
-import type { HealthStatus, JobBundle, LipSyncMode, SegmentInfo } from "@/types/studio";
+import type { HealthStatus, JobBundle, JobInfo, LipSyncMode, SegmentInfo, WaveformBundle } from "@/types/studio";
 
 export const DEFAULT_ENGINE_URL = "http://127.0.0.1:8000";
 
@@ -115,6 +115,30 @@ export async function fetchJobStatus(baseUrl: string, jobId: string): Promise<Jo
   const res = await fetch(`${baseUrl}/jobs/${jobId}/status`);
   if (!res.ok) throw new Error(`Job status failed (${res.status})`);
   return (await res.json()) as JobBundle;
+}
+
+export async function fetchJobs(baseUrl: string): Promise<JobInfo[]> {
+  const res = await fetch(`${baseUrl}/jobs`);
+  if (!res.ok) throw new Error(`List jobs failed (${res.status})`);
+  const data = (await res.json()) as { jobs?: JobInfo[] };
+  return data.jobs ?? [];
+}
+
+export async function resumeJob(baseUrl: string, jobId: string): Promise<{ status: string; job_id: string }> {
+  const res = await fetch(`${baseUrl}/jobs/${jobId}/resume`, { method: "POST" });
+  if (!res.ok) throw new Error(`Resume job failed (${res.status})`);
+  return (await res.json()) as { status: string; job_id: string };
+}
+
+export async function fetchChunkWaveforms(
+  baseUrl: string,
+  jobId: string,
+  chunkIdx: number,
+  bins = 160
+): Promise<WaveformBundle> {
+  const res = await fetch(`${baseUrl}/jobs/${jobId}/chunks/${chunkIdx}/waveforms?bins=${bins}`);
+  if (!res.ok) throw new Error(`Waveforms fetch failed (${res.status})`);
+  return (await res.json()) as WaveformBundle;
 }
 
 export async function regenerateSegment(

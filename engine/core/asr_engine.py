@@ -7,7 +7,7 @@ import logging
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -48,6 +48,34 @@ class ASRChunkResult:
     transcribed_count: int
     words_by_segment: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     backend: str = "faster-whisper-int8"
+
+
+_WHISPER_LANG_ALIASES: dict[str, str] = {
+    "english": "en",
+    "hindi": "hi",
+    "telugu": "te",
+    "kannada": "kn",
+    "tamil": "ta",
+    "malayalam": "ml",
+    "bengali": "bn",
+    "marathi": "mr",
+    "gujarati": "gu",
+    "punjabi": "pa",
+    "odia": "or",
+    "oriya": "or",
+    "urdu": "ur",
+    "spanish": "es",
+    "french": "fr",
+    "japanese": "ja",
+}
+
+
+def normalize_whisper_language(lang: str | None) -> str:
+    """Normalize Whisper language string/name into a 2-letter ISO code."""
+    clean = (lang or "en").strip().lower()
+    if clean in _WHISPER_LANG_ALIASES:
+        return _WHISPER_LANG_ALIASES[clean]
+    return clean[:2] if len(clean) >= 2 else "en"
 
 
 class ASREngine:
@@ -100,6 +128,7 @@ class ASREngine:
         target_language: str,
         db: DatabaseManager,
         job_workspace: Path | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> ASRChunkResult:
         """
         Transcribe unlocked dialogue segments in a chunk using faster-whisper INT8,
@@ -142,7 +171,10 @@ class ASREngine:
         words_by_segment: dict[str, list[dict[str, Any]]] = {}
         pad_samples = int(0.15 * 16000)  # 150ms silence pad prevents clipped first/last phonemes
 
-        for seg in dialogue_segs:
+        total_dlg = len(dialogue_segs)
+        for seg_pos, seg in enumerate(dialogue_segs):
+            if progress_callback is not None:
+                progress_callback(seg_pos + 1, total_dlg, seg.speaker_label)
             audio_slice = slice_audio(
                 dlg_16k, 16000, seg.chunk_start_sec, seg.chunk_end_sec
             )
@@ -187,7 +219,9 @@ class ASREngine:
                         )
 
             full_text = " ".join(collected_texts).strip()
-            det_lang = getattr(info, "language", None) or (lang_hint or "en")
+            det_lang = normalize_whisper_language(
+                getattr(info, "language", None) or (lang_hint or "en")
+            )
             det_prob = float(getattr(info, "language_probability", 0.9))
             lang_votes[det_lang] = lang_votes.get(det_lang, 0.0) + det_prob * max(
                 0.2, seg.end_sec - seg.start_sec
@@ -206,8 +240,10 @@ class ASREngine:
         best_lang = (
             max(lang_votes.items(), key=lambda kv: kv[1])[0]
             if lang_votes
-            else (lang_hint or "en")
+            else normalize_whisper_language(lang_hint or "en")
         )
+        if source_language in ("", "auto", None) and best_lang:
+            db.update_job_source_language(job_id, best_lang)
         best_prob = (
             min(1.0, max(lang_votes.values()) / max(0.1, sum(lang_votes.values())))
             if lang_votes

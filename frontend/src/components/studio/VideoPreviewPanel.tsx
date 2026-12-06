@@ -1,5 +1,5 @@
-import { Download, Film, Lock, Pause, Play, ShieldCheck, Volume2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Download, Film, Lock, Pause, Play, ShieldCheck, Volume2, VolumeX } from "lucide-react";
+import { useEffect, useRef } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,8 +14,11 @@ interface VideoPreviewPanelProps {
   engineUrl: string;
   isLiveJob: boolean;
   playheadSec: number;
+  isPlaying: boolean;
+  muteMuxedAudio: boolean;
   previewCacheBust: number;
   onPlayheadChange: (sec: number) => void;
+  onPlayingChange: (playing: boolean) => void;
 }
 
 export function VideoPreviewPanel({
@@ -25,16 +28,24 @@ export function VideoPreviewPanel({
   engineUrl,
   isLiveJob,
   playheadSec,
+  isPlaying,
+  muteMuxedAudio,
   previewCacheBust,
   onPlayheadChange,
+  onPlayingChange,
 }: VideoPreviewPanelProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
 
   const previewSrc =
     isLiveJob && activeChunk
       ? `${engineUrl}/jobs/${job.id}/chunks/${activeChunk.chunk_index}/preview?v=${previewCacheBust}`
       : null;
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.muted = muteMuxedAudio;
+  }, [muteMuxedAudio, previewSrc]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -45,18 +56,28 @@ export function VideoPreviewPanel({
     }
   }, [playheadSec, activeChunk]);
 
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (isPlaying && el.paused) {
+      void el.play().catch(() => undefined);
+    } else if (!isPlaying && !el.paused) {
+      el.pause();
+    }
+  }, [isPlaying]);
+
   const togglePlay = () => {
     const el = videoRef.current;
     if (!el) {
-      setIsPlaying((p) => !p);
+      onPlayingChange(!isPlaying);
       return;
     }
     if (el.paused) {
       void el.play();
-      setIsPlaying(true);
+      onPlayingChange(true);
     } else {
       el.pause();
-      setIsPlaying(false);
+      onPlayingChange(false);
     }
   };
 
@@ -71,6 +92,12 @@ export function VideoPreviewPanel({
           </Badge>
         </div>
         <div className="flex items-center gap-1.5">
+          {muteMuxedAudio && (
+            <Badge variant="amber">
+              <VolumeX className="h-3 w-3" />
+              Stem Solo/Mute Active
+            </Badge>
+          )}
           {activeChunk?.rendered_video_path && (
             <Badge variant="default">Dubbed Preview Ready</Badge>
           )}
@@ -81,12 +108,13 @@ export function VideoPreviewPanel({
           {isLiveJob && job.status === "completed" && (
             <a
               href={`${engineUrl}/jobs/${job.id}/output`}
+              download="final_master_dubbed.mp4"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25"
+              className="inline-flex items-center gap-1 rounded-full border border-cyan-500/50 bg-cyan-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/30"
             >
               <Download className="h-3 w-3" />
-              Master MP4
+              Download Master
             </a>
           )}
         </div>
@@ -99,14 +127,16 @@ export function VideoPreviewPanel({
               ref={videoRef}
               key={previewSrc}
               src={previewSrc}
+              muted={muteMuxedAudio}
               className="h-full w-full object-contain"
               onTimeUpdate={(e) => {
                 if (activeChunk) {
                   onPlayheadChange(activeChunk.start_sec + e.currentTarget.currentTime);
                 }
               }}
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
+              onPlay={() => onPlayingChange(true)}
+              onPause={() => onPlayingChange(false)}
+              onEnded={() => onPlayingChange(false)}
               controls={false}
             />
           ) : (

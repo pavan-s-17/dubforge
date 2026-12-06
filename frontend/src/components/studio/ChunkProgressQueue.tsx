@@ -13,6 +13,7 @@ interface ChunkProgressQueueProps {
   selectedChunkIdx: number;
   onSelectChunk: (chunkIdx: number) => void;
   jobProgress: number;
+  statusMessage?: string;
 }
 
 export function ChunkProgressQueue({
@@ -21,6 +22,7 @@ export function ChunkProgressQueue({
   selectedChunkIdx,
   onSelectChunk,
   jobProgress,
+  statusMessage,
 }: ChunkProgressQueueProps) {
   return (
     <Card className="flex flex-col overflow-hidden">
@@ -34,9 +36,11 @@ export function ChunkProgressQueue({
 
       <CardContent className="flex flex-1 flex-col gap-3 p-3 min-h-0">
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-zinc-400">
-            <span>SQLite WAL Checkpoint Pipeline</span>
-            <span className="font-mono text-cyan-300">{Math.round(jobProgress)}%</span>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+            <span className="truncate text-zinc-300">
+              {statusMessage || "SQLite WAL Checkpoint Pipeline"}
+            </span>
+            <span className="shrink-0 font-mono text-cyan-300">{Math.round(jobProgress)}%</span>
           </div>
           <Progress value={jobProgress} />
         </div>

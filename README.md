@@ -99,7 +99,8 @@ python -u scripts/verify_milestone2.py
 ### 3. Start the Local Sidecar & Studio UI
 ```powershell
 # Terminal 1: FastAPI AI Sidecar (http://127.0.0.1:8000)
-python -m uvicorn engine.main:app --host 127.0.0.1 --port 8000
+# IMPORTANT: Always scope --reload-dir to engine so workspace/ & SQLite WAL writes never restart active jobs!
+python -m uvicorn engine.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir engine
 
 # Terminal 2: React Studio Frontend (http://localhost:5173)
 cd frontend
@@ -119,5 +120,6 @@ cargo tauri dev
 - **Milestone 1 (Done — `v0.1-milestone1`):** Monorepo scaffold, SQLite WAL persistence & resume, lossless scene-aware video chunker, 3-Gate dialogue-only stem separator, global speaker bank extractor, FastAPI sidecar, Tauri v2 + React dark studio shell.
 - **Milestone 2 (Done — `v0.2-milestone2`):** Resumable model downloader (`download_models.py`), `faster-whisper` `int8` ASR, `CTranslate2` (`IndicTrans2-200M`) isochronous syllable-budgeted translation, `kokoro-onnx` multi-speaker synthesis + `atempo` lock + ducked mastering, rolling chunk worker, and `<3s` single-segment regeneration.
 - **Milestone 3 (Done — `v0.3-milestone3`):** Active-speaker face-crop gating (`MediaPipe` / OpenCV MAR), Brahma jawline masking + 2-band 4K Laplacian blend (`off`, `draft_musetalk`, `master_latentsync`, `remote_t4`), streaming `/jobs/upload`, Vite `/api` proxy (`127.0.0.1:8000`), and ₹0 Kaggle/Colab T4 worker notebook.
+- **Milestone 4 (Done — `v1.0-release`):** Granular sub-stage WebSocket progress (`10% -> 25% -> 45% -> 52–65% -> 68–78% -> 80–92% -> 95% -> 100%`), `--reload-dir engine` safety + startup interrupted-job recovery (`paused` -> one-click Resume), interactive multi-track waveform timeline with Solo/Mute stem auditioning, and full Indic source-language auto-detection + transliteration polish.
 - **Milestone 4:** `MediaPipe FaceMesh` active-speaker gating, `BiSeNet` jawline blending, `MuseTalk 1.5` / `LatentSync 1.6` lip-sync, and optional free Colab/Kaggle T4 remote worker bridge.
 - **Milestone 5:** Live waveform scrubbing, segment re-dubbing, and packaged Windows `.msi` / `.exe` installer.

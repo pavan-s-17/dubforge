@@ -1,4 +1,4 @@
-import { Cloud, FolderOpen, Play, Radio, ShieldCheck, Sparkles, Upload } from "lucide-react";
+import { Cloud, FolderOpen, Play, Radio, RotateCcw, ShieldCheck, Sparkles, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ChunkProgressQueue } from "@/components/studio/ChunkProgressQueue";
@@ -13,11 +13,13 @@ import {
   createDubJob,
   DEFAULT_ENGINE_URL,
   fetchHealth,
+  fetchJobs,
   fetchJobStatus,
   pickNativeVideoFile,
   regenerateSegment,
   resolveEngineUrl,
   resolveWsUrl,
+  resumeJob,
   sanitizeLocalPath,
   uploadVideoFile,
 } from "@/lib/api";
@@ -41,7 +43,10 @@ export function App() {
     DEMO_STUDIO_BUNDLE.segments[1]?.id ?? null
   );
   const [playheadSec, setPlayheadSec] = useState(2.5);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [muteMuxedAudio, setMuteMuxedAudio] = useState(false);
   const [previewCacheBust, setPreviewCacheBust] = useState(1);
+  const [liveMessage, setLiveMessage] = useState<string>("");
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -52,7 +57,34 @@ export function App() {
       if (!active) return;
       setEngineUrl(url);
       fetchHealth(url)
-        .then((h) => active && setHealth(h))
+        .then((h) => {
+          if (!active) return;
+          setHealth(h);
+          return fetchJobs(url).then((jobs) => {
+            if (!active || jobs.length === 0) return;
+            const pausedOrActive = jobs.find(
+              (j) => j.status === "paused" || !["completed", "failed", "ready_for_dub"].includes(j.status)
+            );
+            if (pausedOrActive) {
+              return fetchJobStatus(url, pausedOrActive.id).then((loaded) => {
+                if (!active) return;
+                setBundle(loaded);
+                setIsLiveJob(true);
+                setSourcePathInput(loaded.job.source_path);
+                const msg =
+                  loaded.status_message ||
+                  loaded.job.config?.status_message ||
+                  `Recovered job ${loaded.job.id} (${loaded.job.status})`;
+                setLiveMessage(String(msg));
+                if (loaded.job.status === "paused") {
+                  setStatusBanner(
+                    `Interrupted job ${loaded.job.id} recovered at ${Math.round(loaded.job.progress)}% — click Resume Job to continue.`
+                  );
+                }
+              });
+            }
+          });
+        })
         .catch(() => active && setHealth(null));
     });
     return () => {
@@ -69,20 +101,50 @@ export function App() {
 
     const refresh = () => {
       fetchJobStatus(engineUrl, jobId)
-        .then((fresh) => setBundle(fresh))
+        .then((fresh) => {
+          setBundle(fresh);
+          const msg = fresh.status_message || fresh.job.config?.status_message;
+          if (typeof msg === "string" && msg) {
+            setLiveMessage(msg);
+          }
+        })
         .catch(() => undefined);
     };
 
     ws.onmessage = (evt) => {
       try {
-        const msg = JSON.parse(evt.data) as { event?: string; data?: { chunk_index?: number } };
-        if (msg.event === "chunk_ready" || msg.event === "segment_regenerated") {
+        const msg = JSON.parse(evt.data) as {
+          event?: string;
+          data?: { progress?: number; status?: string; message?: string; chunk_index?: number };
+        };
+        if (msg.data?.message) {
+          setLiveMessage(msg.data.message);
+        }
+        if (typeof msg.data?.progress === "number") {
+          setBundle((prev) => ({
+            ...prev,
+            job: {
+              ...prev.job,
+              progress: msg.data?.progress ?? prev.job.progress,
+              status: msg.data?.status ?? prev.job.status,
+            },
+          }));
+        }
+        if (msg.event === "chunk_ready" || msg.event === "segment_regenerated" || msg.event === "job_completed") {
           setPreviewCacheBust(Date.now());
+          refresh();
+        } else if (
+          msg.event === "chunks_ready" ||
+          msg.event === "speaker_bank_ready" ||
+          msg.event === "chunk_separated" ||
+          msg.event === "chunk_transcribed" ||
+          msg.event === "chunk_translated"
+        ) {
+          refresh();
         }
       } catch {
-        // ignore non-json frames
+        refresh();
       }
-      refresh();
     };
     const timer = window.setInterval(refresh, 2500);
     return () => {
@@ -117,7 +179,6 @@ export function App() {
       setStatusBanner(`Selected native file: ${cleaned}`);
       return;
     }
-    // In browser mode outside Tauri, open native browser file picker -> POST /jobs/upload
     fileInputRef.current?.click();
   };
 
@@ -150,6 +211,7 @@ export function App() {
       return;
     }
     try {
+      setLiveMessage("Submitting job...");
       setStatusBanner("Submitting job to local FastAPI sidecar...");
       const created = await createDubJob(engineUrl, {
         source_path: cleanPath,
@@ -164,12 +226,26 @@ export function App() {
       setIsLiveJob(true);
       setSelectedChunkIdx(0);
       setPlayheadSec(0);
+      setIsPlaying(false);
       setPreviewCacheBust(Date.now());
       setStatusBanner(
         `Running dubbing (${voiceMode}, lipsync=${lipsyncMode}) on job ${created.job.id}`
       );
     } catch (err) {
       setStatusBanner(err instanceof Error ? err.message : "Failed to start job");
+    }
+  };
+
+  const handleResumeJob = async () => {
+    if (!isLiveJob) return;
+    try {
+      await resumeJob(engineUrl, bundle.job.id);
+      setLiveMessage("Resuming from SQLite WAL checkpoint...");
+      setStatusBanner(`Resumed job ${bundle.job.id} from last checkpoint.`);
+      const fresh = await fetchJobStatus(engineUrl, bundle.job.id);
+      setBundle(fresh);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : "Failed to resume job");
     }
   };
 
@@ -201,9 +277,10 @@ export function App() {
     );
   };
 
+  const isPausedJob = isLiveJob && bundle.job.status === "paused";
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
-      {/* Hidden browser file picker for standard browser mode */}
       <input
         ref={fileInputRef}
         type="file"
@@ -232,7 +309,7 @@ export function App() {
                   </Badge>
                 </div>
                 <p className="text-[11px] text-zinc-400">
-                  Scene-Aware 4K Pass-Through · 3-Gate Dialogue Isolation · Jawline Laplacian Lip-Sync
+                  Scene-Aware 4K Pass-Through · 3-Gate Dialogue Isolation · Interactive Stem Timeline
                 </p>
               </div>
             </div>
@@ -259,6 +336,13 @@ export function App() {
                 )}
                 {uploading ? "Uploading..." : "Browse"}
               </Button>
+
+              {isPausedJob && (
+                <Button variant="secondary" size="default" onClick={() => void handleResumeJob()}>
+                  <RotateCcw className="h-3.5 w-3.5 text-amber-400" />
+                  Resume Job
+                </Button>
+              )}
 
               <Button size="default" disabled={uploading} onClick={() => void handleStartJob()}>
                 <Play className="h-3.5 w-3.5" />
@@ -325,18 +409,26 @@ export function App() {
       </header>
 
       {statusBanner && (
-        <div className="border-b border-cyan-500/20 bg-cyan-950/30 px-4 py-1.5 text-xs text-cyan-200 flex items-center justify-between">
+        <div className="border-b border-cyan-500/20 bg-cyan-950/30 px-4 py-1.5 text-xs text-cyan-200 flex items-center justify-between gap-2">
           <span className="flex items-center gap-1.5">
             <ShieldCheck className="h-3.5 w-3.5 text-cyan-400" />
             {statusBanner}
           </span>
-          <button
-            type="button"
-            onClick={() => setStatusBanner(null)}
-            className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
-          >
-            Dismiss
-          </button>
+          <div className="flex items-center gap-2">
+            {isPausedJob && (
+              <Button size="sm" variant="default" onClick={() => void handleResumeJob()}>
+                <RotateCcw className="h-3 w-3" />
+                Resume Job
+              </Button>
+            )}
+            <button
+              type="button"
+              onClick={() => setStatusBanner(null)}
+              className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -351,8 +443,11 @@ export function App() {
               engineUrl={engineUrl}
               isLiveJob={isLiveJob}
               playheadSec={playheadSec}
+              isPlaying={isPlaying}
+              muteMuxedAudio={muteMuxedAudio}
               previewCacheBust={previewCacheBust}
               onPlayheadChange={setPlayheadSec}
+              onPlayingChange={setIsPlaying}
             />
           </div>
           <div className="lg:col-span-5">
@@ -366,17 +461,25 @@ export function App() {
                 if (c) setPlayheadSec(c.start_sec);
               }}
               jobProgress={bundle.job.progress}
+              statusMessage={liveMessage || bundle.status_message}
             />
           </div>
         </div>
 
         <WaveformTimelinePanel
+          jobId={bundle.job.id}
+          engineUrl={engineUrl}
+          isLiveJob={isLiveJob}
+          activeChunk={activeChunk}
           durationSec={bundle.job.duration_sec}
           segments={bundle.segments}
           playheadSec={playheadSec}
+          isPlaying={isPlaying}
           selectedSegmentId={selectedSegmentId}
+          previewCacheBust={previewCacheBust}
           onSelectSegment={handleSelectSegment}
           onSeek={setPlayheadSec}
+          onStemMixOverrideChange={setMuteMuxedAudio}
         />
 
         <SegmentScriptEditor

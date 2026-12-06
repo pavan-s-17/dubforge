@@ -368,6 +368,7 @@ class DatabaseManager:
         progress: float | None = None,
         output_path: str | None = None,
         error_message: str | None = None,
+        status_message: str | None = None,
     ) -> None:
         fields = ["status = ?", "updated_at = ?"]
         params: list[Any] = [status, utc_now_iso()]
@@ -383,12 +384,58 @@ class DatabaseManager:
         elif status != "failed":
             fields.append("error_message = NULL")
 
-        params.append(job_id)
         with self._connect() as conn:
+            if status_message is not None:
+                row = conn.execute(
+                    "SELECT config_json FROM jobs WHERE id = ?", (job_id,)
+                ).fetchone()
+                cfg = json.loads(row["config_json"] or "{}") if row else {}
+                cfg["status_message"] = status_message
+                fields.append("config_json = ?")
+                params.append(json.dumps(cfg))
+
+            params.append(job_id)
             conn.execute(
                 f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?",
                 tuple(params),
             )
+
+    def update_job_source_language(self, job_id: str, source_language: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET source_language = ?, updated_at = ? WHERE id = ?",
+                (source_language, utc_now_iso(), job_id),
+            )
+
+    def recover_interrupted_jobs(self) -> list[JobRecord]:
+        """
+        Mark any jobs left in an active/running state from a previous interrupted
+        session as 'paused' so the UI displays a one-click Resume Job button.
+        """
+        terminal_or_idle = ("completed", "failed", "paused", "ready_for_dub")
+        placeholders = ",".join("?" for _ in terminal_or_idle)
+        now = utc_now_iso()
+        recovered: list[JobRecord] = []
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM jobs WHERE status NOT IN ({placeholders})",
+                terminal_or_idle,
+            ).fetchall()
+            for row in rows:
+                cfg = json.loads(row["config_json"] or "{}")
+                cfg["status_message"] = (
+                    f"Interrupted during '{row['status']}' — click Resume Job to continue."
+                )
+                conn.execute(
+                    "UPDATE jobs SET status = 'paused', config_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(cfg), now, row["id"]),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM jobs WHERE id = ?", (row["id"],)
+                ).fetchone()
+                if updated_row:
+                    recovered.append(self._row_to_job(updated_row))
+        return recovered
 
     def delete_job(self, job_id: str) -> bool:
         with self._connect() as conn:

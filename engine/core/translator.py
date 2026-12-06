@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
 import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import ctranslate2
 import sentencepiece as spm
@@ -194,9 +195,32 @@ def estimate_syllable_budget(
     return max(2, int(round(max(0.25, duration_sec) * syllables_per_sec * factor)))
 
 
-def _preprocess_indictrans(text: str) -> str:
-    """Space out punctuation as expected by IndicTrans2 SentencePiece models."""
-    cleaned = re.sub(r"\s+", " ", text.strip())
+def _indic_to_devanagari(text: str, src_flores: str) -> str:
+    """
+    Convert native Indic scripts (Telugu, Kannada, Tamil, Malayalam, Bengali, etc.)
+    into unified Devanagari Unicode expected by IndicTrans2 indic-en vocab/model.SRC.
+    """
+    script = src_flores.split("_")[-1] if "_" in src_flores else ""
+    offset = _SCRIPT_OFFSET_MAP.get(script)
+    if offset is None:
+        return text
+
+    block_start = 0x0900 + offset
+    block_end = 0x097F + offset
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if block_start <= code <= block_end:
+            out.append(chr(code - offset))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _preprocess_indictrans(text: str, src_flores: str = "eng_Latn") -> str:
+    """Normalize Indic script -> Devanagari (if Indic) and space punctuation for IndicTrans2."""
+    normalized = _indic_to_devanagari(text, src_flores)
+    cleaned = re.sub(r"\s+", " ", normalized.strip())
     cleaned = re.sub(r"([.,!?;:\"()\[\]।॥])", r" \1 ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
@@ -270,13 +294,18 @@ class IsochronousTranslator:
         key = str(model_dir.resolve())
         with self._MODEL_LOCK:
             if key not in self._CT2_CACHE:
+                # Keep at most 1 CTranslate2 translator resident at once so pivot
+                # translations (indic-en -> en-indic) never exhaust RAM / MKL heap.
+                if self._CT2_CACHE:
+                    self._CT2_CACHE.clear()
+                    gc.collect()
                 logger.info("Loading CTranslate2 translator from %s", model_dir)
                 translator = ctranslate2.Translator(
                     key,
                     device="cpu",
                     compute_type=self.config.compute_type,
                     inter_threads=1,
-                    intra_threads=self.settings.cpu_threads,
+                    intra_threads=min(4, self.settings.cpu_threads),
                 )
                 sp_src = spm.SentencePieceProcessor(model_file=str(model_dir / "vocab" / "model.SRC"))
                 sp_tgt = spm.SentencePieceProcessor(model_file=str(model_dir / "vocab" / "model.TGT"))
@@ -293,7 +322,7 @@ class IsochronousTranslator:
         length_penalty: float = 1.0,
     ) -> list[str]:
         translator, sp_src, sp_tgt = self._load_ct2_pair(model_dir)
-        pre = _preprocess_indictrans(text)
+        pre = _preprocess_indictrans(text, src_flores)
         tokens = [src_flores, tgt_flores] + sp_src.encode(pre, out_type=str)
         results = translator.translate_batch(
             [tokens],
@@ -487,12 +516,19 @@ class IsochronousTranslator:
         db: DatabaseManager | None = None,
         job_id: str | None = None,
         chunk: ChunkRecord | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[TranslatedSegmentResult]:
         """Translate all unlocked dialogue segments and optionally persist to SQLite."""
         results: list[TranslatedSegmentResult] = []
-        for seg in segments:
-            if seg.skip_dub or seg.segment_type != "dialogue" or not seg.source_text.strip():
-                continue
+        eligible = [
+            s
+            for s in segments
+            if not s.skip_dub and s.segment_type == "dialogue" and s.source_text.strip()
+        ]
+        total_eligible = len(eligible)
+        for pos, seg in enumerate(eligible):
+            if progress_callback is not None:
+                progress_callback(pos + 1, total_eligible, seg.speaker_label)
             dur = max(0.25, seg.end_sec - seg.start_sec)
             translated, budget, est_syls, ratio, backend = self.translate_text_isochronous(
                 source_text=seg.source_text,

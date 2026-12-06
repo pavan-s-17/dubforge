@@ -11,13 +11,15 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
+import numpy as np
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from engine import __version__
 from engine.config import DubForgeSettings, get_settings
+from engine.core.media_utils import read_wav_float32, to_mono
 from engine.core.pipeline_runner import RollingPipelineRunner
 from engine.db.database import DatabaseManager, JobRecord
 
@@ -167,10 +169,17 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        recovered = db.recover_interrupted_jobs()
+        if recovered:
+            logger.info(
+                "Recovered %d interrupted job(s) into 'paused' state for one-click resume.",
+                len(recovered),
+            )
         app.state.settings = settings
         app.state.db = db
         app.state.ws_hub = ws_hub
         app.state.coordinator = coordinator
+        app.state.recovered_job_ids = [j.id for j in recovered]
         yield
         await coordinator.shutdown()
 
@@ -325,6 +334,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         segments = db.get_segments(job_id)
         return {
             "job": job.to_dict(),
+            "status_message": job.config.get("status_message", ""),
             "chunks": [c.to_dict() for c in chunks],
             "speakers": [s.to_dict() for s in speakers],
             "segments": [seg.to_dict() for seg in segments],
@@ -391,6 +401,44 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Stem file missing: {stem_path}")
         return FileResponse(path=str(stem_path), media_type="audio/wav", filename=stem_path.name)
 
+    @app.get("/jobs/{job_id}/chunks/{chunk_idx}/waveforms")
+    def get_chunk_waveforms(
+        job_id: str, chunk_idx: int, bins: int = Query(default=180, ge=32, le=512)
+    ) -> dict[str, Any]:
+        """Return normalized downsampled RMS peak envelopes for multi-track waveform display."""
+        chunk = db.get_chunk(job_id, chunk_idx)
+        if not chunk:
+            raise HTTPException(status_code=404, detail=f"Chunk {chunk_idx} not found")
+
+        def _envelope(path_str: str | None) -> list[float]:
+            if not path_str or not Path(path_str).exists():
+                return [0.0] * bins
+            pcm, _ = read_wav_float32(Path(path_str))
+            mono = np.abs(to_mono(pcm))
+            if mono.size == 0:
+                return [0.0] * bins
+            pad = (-len(mono)) % bins
+            if pad:
+                mono = np.pad(mono, (0, pad))
+            reshaped = mono.reshape(bins, -1)
+            peaks = np.max(reshaped, axis=1)
+            max_p = float(np.max(peaks))
+            if max_p > 1e-6:
+                peaks = peaks / max_p
+            return [round(float(v), 3) for v in peaks]
+
+        return {
+            "chunk_index": chunk_idx,
+            "duration_sec": chunk.duration_sec,
+            "bins": bins,
+            "tracks": {
+                "original": _envelope(chunk.audio_path),
+                "dialogue": _envelope(chunk.dubbed_audio_path or chunk.dialogue_stem_path),
+                "music": _envelope(chunk.music_stem_path),
+                "effects": _envelope(chunk.effects_stem_path),
+            },
+        }
+
     @app.post("/segments/{segment_id}/regenerate")
     async def regenerate_segment(
         segment_id: str, payload: RegenerateSegmentRequest
@@ -440,13 +488,15 @@ app = create_app()
 
 
 def main() -> None:
-    """Launch DubForge FastAPI sidecar via uvicorn."""
+    """Launch DubForge FastAPI sidecar via uvicorn (reload safely scoped to engine/)."""
     settings = get_settings()
     uvicorn.run(
         "engine.main:app",
         host=settings.host,
         port=settings.port,
         reload=False,
+        reload_dirs=["engine"],
+        reload_excludes=["workspace", "workspace/*", "*.sqlite*"],
         log_level="info",
     )
 

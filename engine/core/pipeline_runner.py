@@ -20,7 +20,7 @@ from engine.core.speaker_bank import SpeakerBankBuilder
 from engine.core.stem_separator import ThreeGateStemSeparator
 from engine.core.translator import IsochronousTranslator
 from engine.core.voice_cloner import VoiceCloner
-from engine.db.database import CHUNK_STAGE_ORDER, ChunkRecord, DatabaseManager, SegmentRecord
+from engine.db.database import CHUNK_STAGE_ORDER, ChunkRecord, DatabaseManager
 
 logger = logging.getLogger(__name__)
 
@@ -29,13 +29,14 @@ EmitFn = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 
 class RollingPipelineRunner:
     """
-    Executes the progressive Milestone 1 + Milestone 2 pipeline:
-    1. Lossless keyframe/scene/silence chunking (chunker.py)
-    2. Global Speaker Scan across sampled speech intervals (speakers.json locked before Chunk 0)
+    Executes the progressive Milestone 1-4 pipeline:
+    1. Lossless keyframe/scene/silence chunking (10%)
+    2. Global Speaker Scan across sampled speech intervals (25%)
     3. Sequential rolling chunks (Chunk 0 -> Chunk 1 -> ...):
-       3-Gate Stem Separation -> faster-whisper INT8 ASR -> CTranslate2 IndicTrans2
-       isochronous translation -> Kokoro/Qwen3 TTS + atempo + ducked mux
-    4. Auto-concatenate rendered chunks into final_master_dubbed.mp4
+       3-Gate Stem Separation (45%) -> faster-whisper INT8 ASR (52->65%) ->
+       CTranslate2 IndicTrans2 translation (68->78%) -> Kokoro/Qwen3 TTS (80->92%) ->
+       Lip-sync compositing & audio mastering (95%)
+    4. Auto-concatenate rendered chunks into final_master_dubbed.mp4 (100%)
     """
 
     def __init__(self, settings: DubForgeSettings, db: DatabaseManager) -> None:
@@ -85,11 +86,31 @@ class RollingPipelineRunner:
         job_ws.mkdir(parents=True, exist_ok=True)
         cloner = self._cloner_for_job(job.config)
         compositor = self._compositor_for_job(job.config)
+        loop = asyncio.get_running_loop()
+
+        def report_from_thread(status_name: str, pct: float, message: str) -> None:
+            rounded = round(pct, 1)
+            self.db.update_job_status(
+                job_id, status_name, progress=rounded, status_message=message
+            )
+            asyncio.run_coroutine_threadsafe(
+                emit(
+                    job_id,
+                    "job_progress",
+                    {"status": status_name, "progress": rounded, "message": message},
+                ),
+                loop,
+            )
 
         try:
-            # 1. Lossless scene-aware chunking
-            self.db.update_job_status(job_id, "chunking", progress=5.0)
-            await emit(job_id, "job_status", {"status": "chunking", "progress": 5.0})
+            # 1. Lossless scene-aware chunking (10%)
+            msg_chunk = "Splitting scene-aware chunks (FFmpeg -c:v copy)..."
+            self.db.update_job_status(job_id, "chunking", progress=10.0, status_message=msg_chunk)
+            await emit(
+                job_id,
+                "job_progress",
+                {"status": "chunking", "progress": 10.0, "message": msg_chunk},
+            )
 
             media, chunks = await asyncio.to_thread(
                 self.chunker.chunk_video,
@@ -103,12 +124,24 @@ class RollingPipelineRunner:
             await emit(
                 job_id,
                 "chunks_ready",
-                {"chunk_count": len(chunks), "duration_sec": media.duration_sec, "progress": 12.0},
+                {
+                    "chunk_count": len(chunks),
+                    "duration_sec": media.duration_sec,
+                    "progress": 15.0,
+                    "message": f"Split into {len(chunks)} lossless chunk(s)",
+                },
             )
 
-            # 2. Global Speaker Scan across sampled speech intervals BEFORE Chunk 0 renders
-            self.db.update_job_status(job_id, "scanning_speakers", progress=15.0)
-            await emit(job_id, "job_status", {"status": "scanning_speakers", "progress": 15.0})
+            # 2. Global Speaker Bank Scan across sampled speech intervals BEFORE Chunk 0 renders (25%)
+            msg_spk = "Scanning global speaker bank (speakers.json)..."
+            self.db.update_job_status(
+                job_id, "scanning_speakers", progress=20.0, status_message=msg_spk
+            )
+            await emit(
+                job_id,
+                "job_progress",
+                {"status": "scanning_speakers", "progress": 20.0, "message": msg_spk},
+            )
 
             source_16k = job_ws / "source_16k.wav"
             speakers, speakers_json = await asyncio.to_thread(
@@ -119,25 +152,53 @@ class RollingPipelineRunner:
                 job_ws,
                 self.db,
             )
+            msg_spk_done = f"Global Speaker Bank locked ({len(speakers)} speaker(s))"
+            self.db.update_job_status(
+                job_id, "scanning_speakers", progress=25.0, status_message=msg_spk_done
+            )
             await emit(
                 job_id,
                 "speaker_bank_ready",
-                {"speakers": len(speakers), "speakers_json": str(speakers_json), "progress": 18.0},
+                {
+                    "speakers": len(speakers),
+                    "speakers_json": str(speakers_json),
+                    "progress": 25.0,
+                    "message": msg_spk_done,
+                },
             )
 
-            # 3. Rolling Sequential Chunk Pipeline (Chunk 0 becomes playable immediately)
+            # 3. Rolling Sequential Chunk Pipeline (25% -> 95%)
             total_chunks = max(len(chunks), 1)
-            base_pct = 20.0
-            span_per_chunk = 72.0 / total_chunks
             detected_source_lang = job.source_language
 
-            for idx, chunk in enumerate(chunks):
-                chunk_base = base_pct + idx * span_per_chunk
+            def chunk_pct(chunk_pos: int, local_u: float) -> float:
+                # For 1 chunk: maps u in [0, 1] directly across [25%, 95%], hitting
+                # 45% (u=0.2857), 52-65% (u=0.3857..0.5714), 68-78% (u=0.6143..0.7571),
+                # 80-92% (u=0.7857..0.9571), 95% (u=1.0).
+                chunk_span = 70.0 / total_chunks
+                return 25.0 + chunk_pos * chunk_span + local_u * chunk_span
 
-                # 3a. 3-Gate Stem Separation + Singing/SFX Lock
+            for idx, chunk in enumerate(chunks):
+                prefix = f"Chunk {idx + 1}/{total_chunks} · " if total_chunks > 1 else ""
+
+                # 3a. 3-Gate Stem Separation + Singing/SFX Lock -> 45%
                 if self._stage_lt(chunk, "separated"):
+                    p_sep_start = round(chunk_pct(idx, 0.14), 1)
+                    msg_sep_start = f"{prefix}Running 3-Gate Stem Separation..."
                     self.db.update_job_status(
-                        job_id, f"separating_chunk_{chunk.chunk_index}", progress=chunk_base + 0.1 * span_per_chunk
+                        job_id,
+                        f"separating_chunk_{chunk.chunk_index}",
+                        progress=p_sep_start,
+                        status_message=msg_sep_start,
+                    )
+                    await emit(
+                        job_id,
+                        "job_progress",
+                        {
+                            "status": f"separating_chunk_{chunk.chunk_index}",
+                            "progress": p_sep_start,
+                            "message": msg_sep_start,
+                        },
                     )
                     sep_res = await asyncio.to_thread(
                         self.separator.process_chunk,
@@ -145,6 +206,14 @@ class RollingPipelineRunner:
                         chunk,
                         job_ws,
                         self.db,
+                    )
+                    p_sep_done = round(chunk_pct(idx, 20.0 / 70.0), 1)  # 45.0% when N=1
+                    msg_sep_done = f"{prefix}3-Gate Stem Separation & Singing/SFX lock complete"
+                    self.db.update_job_status(
+                        job_id,
+                        "separated",
+                        progress=p_sep_done,
+                        status_message=msg_sep_done,
                     )
                     await emit(
                         job_id,
@@ -156,17 +225,43 @@ class RollingPipelineRunner:
                             "music_ratio": sep_res.music_ratio,
                             "singing_locked_sec": sep_res.singing_locked_sec,
                             "segment_count": len(sep_res.segments),
+                            "progress": p_sep_done,
+                            "message": msg_sep_done,
                         },
                     )
                     chunk = self.db.get_chunk(job_id, chunk.chunk_index) or chunk
 
                 chunk_segs = self.db.get_segments(job_id, chunk_index=chunk.chunk_index)
 
-                # 3b. ASR (faster-whisper INT8 strictly on unlocked dialogue intervals)
+                # 3b. ASR (faster-whisper INT8) -> 52% .. 65%
                 if self._stage_lt(chunk, "transcribed"):
+                    p_asr_0 = round(chunk_pct(idx, 27.0 / 70.0), 1)  # 52.0% when N=1
+                    msg_asr_0 = f"{prefix}Starting faster-whisper INT8 transcription..."
                     self.db.update_job_status(
-                        job_id, f"transcribing_chunk_{chunk.chunk_index}", progress=chunk_base + 0.35 * span_per_chunk
+                        job_id,
+                        f"transcribing_chunk_{chunk.chunk_index}",
+                        progress=p_asr_0,
+                        status_message=msg_asr_0,
                     )
+                    await emit(
+                        job_id,
+                        "job_progress",
+                        {
+                            "status": f"transcribing_chunk_{chunk.chunk_index}",
+                            "progress": p_asr_0,
+                            "message": msg_asr_0,
+                        },
+                    )
+
+                    def on_asr_step(done_i: int, tot_i: int, spk_lbl: str) -> None:
+                        frac = done_i / max(tot_i, 1)
+                        u = (27.0 + frac * 13.0) / 70.0  # 52% -> 65% when N=1
+                        report_from_thread(
+                            f"transcribing_chunk_{chunk.chunk_index}",
+                            chunk_pct(idx, u),
+                            f"{prefix}Transcribing dialogue {done_i}/{tot_i} ({spk_lbl})...",
+                        )
+
                     asr_res = await asyncio.to_thread(
                         self.asr.transcribe_chunk,
                         job_id,
@@ -177,9 +272,11 @@ class RollingPipelineRunner:
                         job.target_language,
                         self.db,
                         job_ws,
+                        on_asr_step,
                     )
                     if detected_source_lang in ("", "auto") and asr_res.detected_language:
                         detected_source_lang = asr_res.detected_language
+                    p_asr_end = round(chunk_pct(idx, 40.0 / 70.0), 1)  # 65.0% when N=1
                     await emit(
                         job_id,
                         "chunk_transcribed",
@@ -187,20 +284,46 @@ class RollingPipelineRunner:
                             "chunk_index": chunk.chunk_index,
                             "detected_language": asr_res.detected_language,
                             "transcribed_count": asr_res.transcribed_count,
+                            "progress": p_asr_end,
+                            "message": f"{prefix}Transcribed {asr_res.transcribed_count} line(s) [{asr_res.detected_language}]",
                         },
                     )
                     chunk = self.db.get_chunk(job_id, chunk.chunk_index) or chunk
                     chunk_segs = self.db.get_segments(job_id, chunk_index=chunk.chunk_index)
 
-                # 3c. Isochronous Translation (CTranslate2 IndicTrans2 INT8)
+                # 3c. Isochronous Translation (CTranslate2 IndicTrans2 INT8) -> 68% .. 78%
                 if self._stage_lt(chunk, "translated"):
-                    self.db.update_job_status(
-                        job_id, f"translating_chunk_{chunk.chunk_index}", progress=chunk_base + 0.60 * span_per_chunk
-                    )
                     eff_src = (
                         chunk.metadata.get("detected_language")
                         or (detected_source_lang if detected_source_lang not in ("", "auto") else "en")
                     )
+                    p_tr_0 = round(chunk_pct(idx, 43.0 / 70.0), 1)  # 68.0% when N=1
+                    msg_tr_0 = f"{prefix}Translating ({eff_src} -> {job.target_language})..."
+                    self.db.update_job_status(
+                        job_id,
+                        f"translating_chunk_{chunk.chunk_index}",
+                        progress=p_tr_0,
+                        status_message=msg_tr_0,
+                    )
+                    await emit(
+                        job_id,
+                        "job_progress",
+                        {
+                            "status": f"translating_chunk_{chunk.chunk_index}",
+                            "progress": p_tr_0,
+                            "message": msg_tr_0,
+                        },
+                    )
+
+                    def on_tr_step(done_i: int, tot_i: int, spk_lbl: str) -> None:
+                        frac = done_i / max(tot_i, 1)
+                        u = (43.0 + frac * 10.0) / 70.0  # 68% -> 78% when N=1
+                        report_from_thread(
+                            f"translating_chunk_{chunk.chunk_index}",
+                            chunk_pct(idx, u),
+                            f"{prefix}Translating line {done_i}/{tot_i} ({eff_src} -> {job.target_language})...",
+                        )
+
                     trans_res = await asyncio.to_thread(
                         self.translator.translate_segments,
                         chunk_segs,
@@ -209,23 +332,51 @@ class RollingPipelineRunner:
                         self.db,
                         job_id,
                         chunk,
+                        on_tr_step,
                     )
+                    p_tr_end = round(chunk_pct(idx, 53.0 / 70.0), 1)  # 78.0% when N=1
                     await emit(
                         job_id,
                         "chunk_translated",
                         {
                             "chunk_index": chunk.chunk_index,
                             "translated_count": len(trans_res),
+                            "progress": p_tr_end,
+                            "message": f"{prefix}Translated {len(trans_res)} dialogue line(s)",
                         },
                     )
                     chunk = self.db.get_chunk(job_id, chunk.chunk_index) or chunk
                     chunk_segs = self.db.get_segments(job_id, chunk_index=chunk.chunk_index)
 
-                # 3d. Voice Synthesis + Timing Lock + Sidechain Ducking + Chunk MP4 Mux
+                # 3d. Voice Synthesis + Timing Lock + Audio Mastering -> 80% .. 92%
                 if self._stage_lt(chunk, "completed"):
+                    p_tts_0 = round(chunk_pct(idx, 55.0 / 70.0), 1)  # 80.0% when N=1
+                    msg_tts_0 = f"{prefix}Synthesizing & time-aligning dialogue..."
                     self.db.update_job_status(
-                        job_id, f"dubbing_chunk_{chunk.chunk_index}", progress=chunk_base + 0.80 * span_per_chunk
+                        job_id,
+                        f"dubbing_chunk_{chunk.chunk_index}",
+                        progress=p_tts_0,
+                        status_message=msg_tts_0,
                     )
+                    await emit(
+                        job_id,
+                        "job_progress",
+                        {
+                            "status": f"dubbing_chunk_{chunk.chunk_index}",
+                            "progress": p_tts_0,
+                            "message": msg_tts_0,
+                        },
+                    )
+
+                    def on_tts_step(done_i: int, tot_i: int, spk_lbl: str) -> None:
+                        frac = done_i / max(tot_i, 1)
+                        u = (55.0 + frac * 12.0) / 70.0  # 80% -> 92% when N=1
+                        report_from_thread(
+                            f"dubbing_chunk_{chunk.chunk_index}",
+                            chunk_pct(idx, u),
+                            f"{prefix}Synthesizing line {done_i}/{tot_i} ({spk_lbl})...",
+                        )
+
                     rendered_mp4 = await asyncio.to_thread(
                         cloner.synthesize_and_mux_chunk,
                         job_id,
@@ -235,15 +386,28 @@ class RollingPipelineRunner:
                         job.target_language,
                         job_ws,
                         self.db,
+                        on_tts_step,
                     )
                     chunk = self.db.get_chunk(job_id, chunk.chunk_index) or chunk
 
-                    # 3e. Milestone 3 Visual Lip-Sync Compositor (active-speaker gated + 4K Laplacian)
+                    # 3e. Lip-Sync Compositing + Final Chunk Mastering -> 95%
+                    p_master = round(chunk_pct(idx, 1.0), 1)  # 95.0% when N=1
                     if compositor.mode != LipSyncMode.OFF and chunk.dubbed_audio_path:
+                        msg_ls = f"{prefix}Lip-sync compositing & sidechain BGM/SFX mastering..."
                         self.db.update_job_status(
                             job_id,
                             f"lipsync_chunk_{chunk.chunk_index}",
-                            progress=chunk_base + 0.92 * span_per_chunk,
+                            progress=p_master,
+                            status_message=msg_ls,
+                        )
+                        await emit(
+                            job_id,
+                            "job_progress",
+                            {
+                                "status": f"lipsync_chunk_{chunk.chunk_index}",
+                                "progress": p_master,
+                                "message": msg_ls,
+                            },
                         )
                         comp_res = await asyncio.to_thread(
                             compositor.composite_chunk,
@@ -273,8 +437,10 @@ class RollingPipelineRunner:
                         }
                         self.db.upsert_chunk(chunk)
 
-                    done_pct = base_pct + (idx + 1) * span_per_chunk
-                    self.db.update_job_status(job_id, "dubbing", progress=done_pct)
+                    msg_ready = f"{prefix}Audio mastered & chunk ready for preview"
+                    self.db.update_job_status(
+                        job_id, "dubbing", progress=p_master, status_message=msg_ready
+                    )
                     await emit(
                         job_id,
                         "chunk_ready",
@@ -283,13 +449,21 @@ class RollingPipelineRunner:
                             "rendered_video_path": str(rendered_mp4),
                             "preview_url": f"/jobs/{job_id}/chunks/{chunk.chunk_index}/preview",
                             "pass_through_ratio": chunk.metadata.get("pass_through_ratio", 1.0),
-                            "progress": round(done_pct, 1),
+                            "progress": p_master,
+                            "message": msg_ready,
                         },
                     )
 
-            # 4. Auto-concatenate all rendered chunks into final_master_dubbed.mp4
-            self.db.update_job_status(job_id, "concatenating", progress=95.0)
-            await emit(job_id, "job_status", {"status": "concatenating", "progress": 95.0})
+            # 4. Auto-concatenate all rendered chunks into final_master_dubbed.mp4 (95% -> 100%)
+            msg_cat = "Concatenating rendered chunks into final_master_dubbed.mp4..."
+            self.db.update_job_status(
+                job_id, "concatenating", progress=95.0, status_message=msg_cat
+            )
+            await emit(
+                job_id,
+                "job_progress",
+                {"status": "concatenating", "progress": 95.0, "message": msg_cat},
+            )
 
             final_chunks = self.db.get_chunks(job_id)
             rendered_paths = [
@@ -308,11 +482,13 @@ class RollingPipelineRunner:
                 True,
             )
 
+            msg_done = "Completed — final_master_dubbed.mp4 ready"
             self.db.update_job_status(
                 job_id,
                 "completed",
                 progress=100.0,
                 output_path=str(final_output),
+                status_message=msg_done,
             )
             await emit(
                 job_id,
@@ -320,16 +496,21 @@ class RollingPipelineRunner:
                 {
                     "status": "completed",
                     "progress": 100.0,
+                    "message": msg_done,
                     "output_path": str(final_output),
                     "download_url": f"/jobs/{job_id}/output",
                 },
             )
         except asyncio.CancelledError:
-            self.db.update_job_status(job_id, "paused")
+            self.db.update_job_status(
+                job_id, "paused", status_message="Paused — click Resume Job to continue."
+            )
             raise
         except Exception as exc:
             logger.exception("Rolling pipeline failed for job %s", job_id)
-            self.db.update_job_status(job_id, "failed", error_message=str(exc))
+            self.db.update_job_status(
+                job_id, "failed", error_message=str(exc), status_message=str(exc)
+            )
             await emit(job_id, "job_failed", {"error": str(exc)})
 
     async def regenerate_segment(
