@@ -1,4 +1,14 @@
-import type { HealthStatus, JobBundle, JobInfo, LipSyncMode, SegmentInfo, WaveformBundle } from "@/types/studio";
+import type {
+  AIStudioSettings,
+  AIStudioTestResult,
+  HealthStatus,
+  JobBundle,
+  JobInfo,
+  LipSyncMode,
+  RemoteWorkerTestResult,
+  SegmentInfo,
+  WaveformBundle,
+} from "@/types/studio";
 
 export const DEFAULT_ENGINE_URL = "http://127.0.0.1:8000";
 
@@ -161,4 +171,63 @@ export async function regenerateSegment(
     preview_url?: string;
     segment: SegmentInfo;
   };
+}
+
+export async function fetchAIStudioSettings(baseUrl: string): Promise<AIStudioSettings> {
+  const res = await fetch(`${baseUrl}/settings/ai-studio`);
+  if (!res.ok) throw new Error(`Settings fetch failed (${res.status})`);
+  return (await res.json()) as AIStudioSettings;
+}
+
+export async function saveAIStudioSettings(
+  baseUrl: string,
+  payload: {
+    gemini_api_key?: string | null;
+    ai_studio_polish?: boolean;
+    gemini_model?: string;
+    remote_worker_url?: string;
+  }
+): Promise<AIStudioSettings> {
+  const res = await fetch(`${baseUrl}/settings/ai-studio`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `Settings save failed (${res.status})`);
+  }
+  return (await res.json()) as AIStudioSettings;
+}
+
+export async function testAIStudioKey(
+  baseUrl: string,
+  payload: { gemini_api_key?: string; gemini_model?: string }
+): Promise<AIStudioTestResult> {
+  const res = await fetch(`${baseUrl}/settings/ai-studio/test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `AI Studio test failed (${res.status})`);
+  }
+  return (await res.json()) as AIStudioTestResult;
+}
+
+export async function testRemoteWorker(
+  baseUrl: string,
+  remoteWorkerUrl: string
+): Promise<RemoteWorkerTestResult> {
+  const res = await fetch(`${baseUrl}/settings/remote-worker/test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ remote_worker_url: remoteWorkerUrl }),
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `Worker test failed (${res.status})`);
+  }
+  return (await res.json()) as RemoteWorkerTestResult;
 }

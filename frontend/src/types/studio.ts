@@ -98,6 +98,31 @@ export interface HealthStatus {
   whisper_ready?: boolean;
   indictrans2_ready?: boolean;
   kokoro_ready?: boolean;
+  ai_studio_configured?: boolean;
+  ai_studio_polish?: boolean;
+  gemini_model?: string;
+}
+
+export interface AIStudioSettings {
+  has_api_key: boolean;
+  api_key_preview: string;
+  ai_studio_polish: boolean;
+  gemini_model: string;
+  available_models: string[];
+  remote_worker_url: string;
+}
+
+export interface AIStudioTestResult {
+  ok: boolean;
+  model: string;
+  message: string;
+}
+
+export interface RemoteWorkerTestResult {
+  ok: boolean;
+  url: string;
+  status_code: number | null;
+  detail: unknown;
 }
 
 export interface JobBundle {

@@ -4,16 +4,16 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const badgeVariants = cva(
-  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+  "inline-flex items-center gap-1 rounded-[2px] border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-[0.05em] transition-colors",
   {
     variants: {
       variant: {
-        default: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
-        emerald: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
-        amber: "border-amber-500/40 bg-amber-500/15 text-amber-300",
-        rose: "border-rose-500/40 bg-rose-500/15 text-rose-300",
-        violet: "border-violet-500/40 bg-violet-500/15 text-violet-300",
-        secondary: "border-zinc-700 bg-zinc-800/80 text-zinc-300",
+        default: "border-[#06B6D4]/45 bg-[#06B6D4]/15 text-[#4CD7F6]",
+        emerald: "border-[#10B981]/45 bg-[#10B981]/15 text-[#4EDEA3]",
+        amber: "border-[#F59E0B]/45 bg-[#F59E0B]/15 text-[#FFB95F]",
+        rose: "border-[#EF4444]/45 bg-[#EF4444]/15 text-[#FFB4AB]",
+        violet: "border-[#8B5CF6]/45 bg-[#8B5CF6]/15 text-[#A78BFA]",
+        secondary: "border-[#242933] bg-[#181C24] text-[#94A3B8]",
       },
     },
     defaultVariants: {

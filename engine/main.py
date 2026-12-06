@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import uvicorn
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status
@@ -22,6 +23,7 @@ from engine.config import DubForgeSettings, get_settings
 from engine.core.media_utils import read_wav_float32, to_mono
 from engine.core.pipeline_runner import RollingPipelineRunner
 from engine.db.database import DatabaseManager, JobRecord
+from engine.settings_store import load_runtime_settings, save_runtime_settings, verify_gemini_api_key
 
 logger = logging.getLogger("dubforge.engine")
 
@@ -60,6 +62,28 @@ class RegenerateSegmentRequest(BaseModel):
     translated_text: str | None = Field(default=None, max_length=2000)
     speaker_label: str | None = Field(default=None, max_length=64)
     atempo_factor: float | None = Field(default=None, ge=0.88, le=1.12)
+
+
+class AIStudioSettingsRequest(BaseModel):
+    """Optional free Google AI Studio & remote T4 worker configuration."""
+
+    gemini_api_key: str | None = Field(default=None, max_length=512)
+    ai_studio_polish: bool | None = Field(default=None)
+    gemini_model: str | None = Field(default=None, max_length=64)
+    remote_worker_url: str | None = Field(default=None, max_length=512)
+
+
+class TestAIStudioKeyRequest(BaseModel):
+    """Test an API key (or the currently saved key) against Google AI Studio."""
+
+    gemini_api_key: str | None = Field(default=None, max_length=512)
+    gemini_model: str | None = Field(default=None, max_length=64)
+
+
+class TestRemoteWorkerRequest(BaseModel):
+    """Probe a Kaggle / Colab T4 FastAPI worker URL via the local sidecar."""
+
+    remote_worker_url: str = Field(..., min_length=4, max_length=512)
 
 
 # ----------------------------------------------------------------------
@@ -222,6 +246,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             if p.is_file() and p.name != "README.md":
                 installed_models.append(p.relative_to(settings.models_dir).as_posix())
 
+        rt_settings = load_runtime_settings(settings)
         return {
             "status": "ok",
             "version": __version__,
@@ -234,7 +259,77 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             "indictrans2_ready": (settings.indictrans_en_indic_dir / "model.bin").exists(),
             "kokoro_ready": settings.kokoro_onnx_path.exists() and settings.kokoro_voices_path.exists(),
             "workspace_dir": str(settings.workspace_dir),
+            "ai_studio_configured": rt_settings.has_api_key,
+            "ai_studio_polish": rt_settings.ai_studio_polish,
+            "gemini_model": rt_settings.gemini_model,
         }
+
+    @app.get("/settings/ai-studio")
+    def get_ai_studio_settings() -> dict[str, Any]:
+        """Return masked AI Studio and T4 remote worker settings stored locally."""
+        return load_runtime_settings(settings).to_public_dict()
+
+    @app.post("/settings/ai-studio")
+    def update_ai_studio_settings(payload: AIStudioSettingsRequest) -> dict[str, Any]:
+        """Persist optional Gemini API key, AI Studio toggle, and T4 worker URL to workspace/settings.json."""
+        updated = save_runtime_settings(
+            settings,
+            gemini_api_key=payload.gemini_api_key,
+            ai_studio_polish=payload.ai_studio_polish,
+            gemini_model=payload.gemini_model,
+            remote_worker_url=(
+                sanitize_local_path(payload.remote_worker_url)
+                if payload.remote_worker_url is not None
+                else None
+            ),
+        )
+        if updated.remote_worker_url:
+            settings.remote_worker_url = updated.remote_worker_url
+        elif payload.remote_worker_url is not None:
+            settings.remote_worker_url = None
+        return updated.to_public_dict()
+
+    @app.post("/settings/ai-studio/test")
+    async def test_ai_studio_key(payload: TestAIStudioKeyRequest) -> dict[str, Any]:
+        """Live connection test for Google AI Studio (Gemini Flash) without exposing keys in GET responses."""
+        current = load_runtime_settings(settings)
+        key = (payload.gemini_api_key or "").strip() or current.gemini_api_key
+        model = (payload.gemini_model or "").strip() or current.gemini_model
+        ok, message = await asyncio.to_thread(verify_gemini_api_key, key, model)
+        return {"ok": ok, "model": model, "message": message}
+
+    @app.post("/settings/remote-worker/test")
+    async def test_remote_worker(payload: TestRemoteWorkerRequest) -> dict[str, Any]:
+        """Server-side health probe against a Kaggle / Colab T4 Cloudflare tunnel URL."""
+        clean_url = sanitize_local_path(payload.remote_worker_url).rstrip("/")
+        if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+            return {
+                "ok": False,
+                "url": clean_url,
+                "status_code": None,
+                "detail": "Worker URL must start with http:// or https://",
+            }
+        health_url = f"{clean_url}/health"
+        try:
+            async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+                resp = await client.get(health_url)
+            try:
+                body: Any = resp.json()
+            except Exception:
+                body = resp.text[:300]
+            return {
+                "ok": resp.status_code < 400,
+                "url": health_url,
+                "status_code": resp.status_code,
+                "detail": body,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "url": health_url,
+                "status_code": None,
+                "detail": str(exc),
+            }
 
     @app.post("/jobs/upload", status_code=status.HTTP_201_CREATED)
     async def upload_media_file(file: UploadFile = File(...)) -> dict[str, Any]:
@@ -303,7 +398,11 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             config={
                 "voice_mode": payload.voice_mode,
                 "lipsync_mode": payload.lipsync_mode,
-                "remote_worker_url": sanitize_local_path(payload.remote_worker_url) or None,
+                "remote_worker_url": (
+                    sanitize_local_path(payload.remote_worker_url)
+                    or load_runtime_settings(settings).remote_worker_url
+                    or None
+                ),
                 "min_chunk_sec": payload.min_chunk_sec or settings.target_chunk_min_sec,
                 "max_chunk_sec": payload.max_chunk_sec or settings.target_chunk_max_sec,
             },

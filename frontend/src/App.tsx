@@ -1,8 +1,9 @@
-import { Cloud, FolderOpen, Play, Radio, RotateCcw, ShieldCheck, Sparkles, Upload } from "lucide-react";
+import { AudioWaveform, Cloud, Film, FolderOpen, Play, RotateCcw, Settings, ShieldCheck, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ChunkProgressQueue } from "@/components/studio/ChunkProgressQueue";
 import { SegmentScriptEditor } from "@/components/studio/SegmentScriptEditor";
+import { StudioSettingsModal } from "@/components/studio/StudioSettingsModal";
 import { VideoPreviewPanel } from "@/components/studio/VideoPreviewPanel";
 import { WaveformTimelinePanel } from "@/components/studio/WaveformTimelinePanel";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +13,7 @@ import { DEMO_STUDIO_BUNDLE } from "@/data/demoStudioState";
 import {
   createDubJob,
   DEFAULT_ENGINE_URL,
+  fetchAIStudioSettings,
   fetchHealth,
   fetchJobs,
   fetchJobStatus,
@@ -23,7 +25,7 @@ import {
   sanitizeLocalPath,
   uploadVideoFile,
 } from "@/lib/api";
-import type { HealthStatus, JobBundle, LipSyncMode, SegmentInfo } from "@/types/studio";
+import type { AIStudioSettings, HealthStatus, JobBundle, LipSyncMode, SegmentInfo } from "@/types/studio";
 
 export function App() {
   const [engineUrl, setEngineUrl] = useState(DEFAULT_ENGINE_URL);
@@ -33,10 +35,21 @@ export function App() {
 
   const [sourcePathInput, setSourcePathInput] = useState("");
   const [targetLang, setTargetLang] = useState("hi");
+  const [sourceLang, setSourceLang] = useState("auto");
   const [voiceMode, setVoiceMode] = useState<"fast_cpu" | "cloned">("fast_cpu");
   const [lipsyncMode, setLipsyncMode] = useState<LipSyncMode>("off");
   const [remoteWorkerUrl, setRemoteWorkerUrl] = useState("");
   const [uploading, setUploading] = useState(false);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aiSettings, setAiSettings] = useState<AIStudioSettings>({
+    has_api_key: false,
+    api_key_preview: "",
+    ai_studio_polish: false,
+    gemini_model: "gemini-3.8-flash",
+    available_models: ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
+    remote_worker_url: "",
+  });
 
   const [selectedChunkIdx, setSelectedChunkIdx] = useState(0);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(
@@ -60,6 +73,15 @@ export function App() {
         .then((h) => {
           if (!active) return;
           setHealth(h);
+          fetchAIStudioSettings(url)
+            .then((cfg) => {
+              if (!active) return;
+              setAiSettings(cfg);
+              if (cfg.remote_worker_url) {
+                setRemoteWorkerUrl((prev) => prev || cfg.remote_worker_url);
+              }
+            })
+            .catch(() => undefined);
           return fetchJobs(url).then((jobs) => {
             if (!active || jobs.length === 0) return;
             const pausedOrActive = jobs.find(
@@ -215,7 +237,7 @@ export function App() {
       setStatusBanner("Submitting job to local FastAPI sidecar...");
       const created = await createDubJob(engineUrl, {
         source_path: cleanPath,
-        source_language: "auto",
+        source_language: sourceLang,
         target_language: targetLang,
         voice_mode: voiceMode,
         lipsync_mode: lipsyncMode,
@@ -278,9 +300,10 @@ export function App() {
   };
 
   const isPausedJob = isLiveJob && bundle.job.status === "paused";
+  const aiPolishActive = Boolean(aiSettings.ai_studio_polish && aiSettings.has_api_key);
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
+    <div className="min-h-screen bg-[#0B0D10] text-[#E1E2EB] flex flex-col">
       <input
         ref={fileInputRef}
         type="file"
@@ -289,57 +312,108 @@ export function App() {
         onChange={(e) => void handleBrowserFileSelected(e)}
       />
 
-      {/* Studio Top Bar */}
-      <header className="border-b border-zinc-800/90 bg-zinc-900/75 px-4 py-2.5 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1600px] flex-col gap-2">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="flex h-8 w-8 items-center justify-center rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-400">
-                <Sparkles className="h-4 w-4" />
+      <StudioSettingsModal
+        open={settingsOpen}
+        engineUrl={engineUrl}
+        sidecarOnline={Boolean(health)}
+        initialSettings={aiSettings}
+        remoteWorkerUrl={remoteWorkerUrl}
+        onRemoteWorkerUrlChange={setRemoteWorkerUrl}
+        onSaved={(updated) => {
+          setAiSettings(updated);
+          if (updated.remote_worker_url !== undefined) {
+            setRemoteWorkerUrl(updated.remote_worker_url);
+          }
+          setStatusBanner(
+            updated.ai_studio_polish && updated.has_api_key
+              ? `Saved Google AI Studio Polisher (${updated.gemini_model}) to workspace/settings.json.`
+              : "Saved settings — running 100% offline with local IndicTrans2 CT2."
+          );
+        }}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* Obsidian Fairlight Top Transport & Job Console Bar */}
+      <header className="sticky top-0 z-40 border-b border-[#242933] bg-[#13171E] px-3 py-2">
+        <div className="mx-auto flex max-w-[1640px] flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-7 w-7 items-center justify-center rounded-[4px] bg-[#06B6D4] text-[#0B0D10] glow-cyan">
+                <AudioWaveform className="h-4 w-4" />
               </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h1 className="text-sm font-bold tracking-tight text-zinc-100">DubForge Studio</h1>
-                  <Badge variant="emerald">₹0 Local-First</Badge>
-                  <Badge variant={health ? "default" : "secondary"}>
-                    <Radio className="h-2.5 w-2.5" />
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-sm font-semibold tracking-[-0.01em] text-[#E1E2EB]">
+                  DubForge Studio
+                </h1>
+                <Badge variant="emerald">₹0 Local-First</Badge>
+                <div className="inline-flex items-center gap-1.5 rounded-[2px] border border-[#242933] bg-[#0B0D10] px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.04em]">
+                  <span
+                    className={
+                      health
+                        ? "h-1.5 w-1.5 rounded-full bg-[#10B981] glow-emerald"
+                        : "h-1.5 w-1.5 rounded-full bg-[#64748B]"
+                    }
+                  />
+                  <span className={health ? "text-[#4EDEA3]" : "text-[#94A3B8]"}>
                     {health
                       ? `Sidecar Online (${health.sqlite_journal_mode.toUpperCase()})`
-                      : "Demo Preview Mode"}
-                  </Badge>
+                      : "Demo Preview"}
+                  </span>
                 </div>
-                <p className="text-[11px] text-zinc-400">
-                  Scene-Aware 4K Pass-Through · 3-Gate Dialogue Isolation · Interactive Stem Timeline
-                </p>
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  title="Configure optional Google AI Studio script polisher & T4 GPU worker"
+                  className={
+                    aiPolishActive
+                      ? "inline-flex items-center gap-1 rounded-[2px] border border-[#06B6D4]/50 bg-[#06B6D4]/15 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.04em] text-[#4CD7F6] cursor-pointer"
+                      : "inline-flex items-center gap-1 rounded-[2px] border border-[#242933] bg-[#0B0D10] px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.04em] text-[#94A3B8] hover:text-[#E1E2EB] cursor-pointer"
+                  }
+                >
+                  {aiPolishActive ? `AI Studio: ${aiSettings.gemini_model}` : "Offline IndicTrans2"}
+                </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={sourcePathInput}
-                onChange={(e) => setSourcePathInput(e.target.value)}
-                onBlur={() => setSourcePathInput((prev) => sanitizeLocalPath(prev))}
-                placeholder="Local video path (e.g. D:\Media\movie_4k.mkv) or Browse"
-                className="h-8 w-72 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-cyan-500 focus:outline-none"
-              />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center rounded-[4px] border border-[#242933] bg-[#0B0D10] overflow-hidden">
+                <Film className="ml-2 h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+                <input
+                  type="text"
+                  value={sourcePathInput}
+                  onChange={(e) => setSourcePathInput(e.target.value)}
+                  onBlur={() => setSourcePathInput((prev) => sanitizeLocalPath(prev))}
+                  placeholder="D:\Media\movie_4k.mkv or Browse"
+                  className="h-7 w-64 bg-transparent px-2 font-mono text-[11px] text-[#E1E2EB] placeholder:text-[#64748B] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => void handlePickFile()}
+                  className="flex h-7 items-center gap-1 border-l border-[#242933] bg-[#181C24] px-2.5 text-[11px] font-medium text-[#BCC9CD] hover:bg-[#272A30] hover:text-[#E1E2EB] disabled:opacity-45 cursor-pointer"
+                >
+                  {uploading ? (
+                    <Upload className="h-3 w-3 animate-pulse text-[#4CD7F6]" />
+                  ) : (
+                    <FolderOpen className="h-3 w-3 text-[#4CD7F6]" />
+                  )}
+                  {uploading ? "Uploading..." : "Browse"}
+                </button>
+              </div>
+
               <Button
                 variant="secondary"
                 size="default"
-                disabled={uploading}
-                onClick={() => void handlePickFile()}
+                onClick={() => setSettingsOpen(true)}
+                title="AI Studio & T4 Worker Settings"
               >
-                {uploading ? (
-                  <Upload className="h-3.5 w-3.5 animate-pulse" />
-                ) : (
-                  <FolderOpen className="h-3.5 w-3.5" />
-                )}
-                {uploading ? "Uploading..." : "Browse"}
+                <Settings className="h-3.5 w-3.5 text-[#4CD7F6]" />
+                Settings
               </Button>
 
               {isPausedJob && (
                 <Button variant="secondary" size="default" onClick={() => void handleResumeJob()}>
-                  <RotateCcw className="h-3.5 w-3.5 text-amber-400" />
+                  <RotateCcw className="h-3.5 w-3.5 text-[#FFB95F]" />
                   Resume Job
                 </Button>
               )}
@@ -351,10 +425,29 @@ export function App() {
             </div>
           </div>
 
-          {/* Pipeline Controls Row */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/60 pt-2">
+          {/* Pipeline Controls Console Sub-row */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#242933] pt-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-medium text-zinc-400">Target:</span>
+              <div className="flex items-center gap-1 rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2 h-7">
+                <span className="text-[10px] font-semibold uppercase tracking-[0.04em] text-[#94A3B8]">
+                  Lang:
+                </span>
+                <select
+                  aria-label="Source language"
+                  value={sourceLang}
+                  onChange={(e) => setSourceLang(e.target.value)}
+                  className="bg-transparent font-mono text-[11px] text-[#E1E2EB] focus:outline-none cursor-pointer"
+                >
+                  <option value="auto" className="bg-[#13171E]">AUTO</option>
+                  <option value="en" className="bg-[#13171E]">EN</option>
+                  <option value="hi" className="bg-[#13171E]">HI</option>
+                  <option value="kn" className="bg-[#13171E]">KN</option>
+                  <option value="te" className="bg-[#13171E]">TE</option>
+                  <option value="ta" className="bg-[#13171E]">TA</option>
+                </select>
+                <span className="font-mono text-[11px] text-[#06B6D4]">→</span>
+              </div>
+
               <Tabs value={targetLang} onValueChange={setTargetLang}>
                 <TabsList>
                   <TabsTrigger value="hi">Hindi</TabsTrigger>
@@ -365,7 +458,9 @@ export function App() {
                 </TabsList>
               </Tabs>
 
-              <span className="ml-1 text-[11px] font-medium text-zinc-400">Voice:</span>
+              <span className="ml-1 text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
+                Voice:
+              </span>
               <Tabs
                 value={voiceMode}
                 onValueChange={(v) => setVoiceMode(v as "fast_cpu" | "cloned")}
@@ -378,7 +473,9 @@ export function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-medium text-zinc-400">Lip-Sync:</span>
+              <span className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
+                Lip-Sync:
+              </span>
               <Tabs
                 value={lipsyncMode}
                 onValueChange={(v) => setLipsyncMode(v as LipSyncMode)}
@@ -400,7 +497,7 @@ export function App() {
                   value={remoteWorkerUrl}
                   onChange={(e) => setRemoteWorkerUrl(e.target.value)}
                   placeholder="https://xxxx.trycloudflare.com"
-                  className="h-8 w-56 rounded-md border border-cyan-500/40 bg-zinc-950 px-2.5 text-xs text-cyan-100 placeholder:text-zinc-600 focus:border-cyan-400 focus:outline-none"
+                  className="h-7 w-52 rounded-[4px] border border-[#06B6D4]/50 bg-[#0B0D10] px-2 font-mono text-[11px] text-[#4CD7F6] placeholder:text-[#64748B] focus:border-[#4CD7F6] focus:outline-none"
                 />
               )}
             </div>
@@ -409,9 +506,9 @@ export function App() {
       </header>
 
       {statusBanner && (
-        <div className="border-b border-cyan-500/20 bg-cyan-950/30 px-4 py-1.5 text-xs text-cyan-200 flex items-center justify-between gap-2">
+        <div className="border-b border-[#06B6D4]/25 bg-[#181C24] px-3 py-1.5 text-[11px] text-[#ACEDFF] flex items-center justify-between gap-2">
           <span className="flex items-center gap-1.5">
-            <ShieldCheck className="h-3.5 w-3.5 text-cyan-400" />
+            <ShieldCheck className="h-3.5 w-3.5 text-[#06B6D4]" />
             {statusBanner}
           </span>
           <div className="flex items-center gap-2">
@@ -424,7 +521,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setStatusBanner(null)}
-              className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              className="text-[#94A3B8] hover:text-[#E1E2EB] cursor-pointer"
             >
               Dismiss
             </button>
@@ -432,12 +529,13 @@ export function App() {
         </div>
       )}
 
-      {/* Main 4-Panel NLE Workspace */}
-      <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-3 p-3">
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+      {/* Main 4-Panel Fairlight Workstation Grid */}
+      <main className="mx-auto flex w-full max-w-[1640px] flex-1 flex-col gap-2.5 p-2.5">
+        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-12">
           <div className="lg:col-span-7">
             <VideoPreviewPanel
               job={bundle.job}
+              chunks={bundle.chunks}
               activeChunk={activeChunk}
               activeSegment={activeSegment}
               engineUrl={engineUrl}
@@ -446,6 +544,11 @@ export function App() {
               isPlaying={isPlaying}
               muteMuxedAudio={muteMuxedAudio}
               previewCacheBust={previewCacheBust}
+              onSelectChunk={(idx) => {
+                setSelectedChunkIdx(idx);
+                const c = bundle.chunks.find((ch) => ch.chunk_index === idx);
+                if (c) setPlayheadSec(c.start_sec);
+              }}
               onPlayheadChange={setPlayheadSec}
               onPlayingChange={setIsPlaying}
             />

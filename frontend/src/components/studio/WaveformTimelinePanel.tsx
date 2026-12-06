@@ -79,7 +79,6 @@ export function WaveformTimelinePanel({
     onStemMixOverrideChange(hasOverride);
   }, [hasOverride, onStemMixOverrideChange]);
 
-  // Load real RMS stem waveforms when connected to a live job chunk
   useEffect(() => {
     if (!isLiveJob || !activeChunk || !activeChunk.dialogue_stem_path) {
       setWaveforms(null);
@@ -106,7 +105,6 @@ export function WaveformTimelinePanel({
     previewCacheBust,
   ]);
 
-  // Synchronize stem <audio> elements with video playhead & solo/mute state
   useEffect(() => {
     const keys: StemTrackKey[] = ["dialogue", "music", "effects"];
     const chunkStart = activeChunk?.start_sec ?? 0;
@@ -185,7 +183,6 @@ export function WaveformTimelinePanel({
 
   return (
     <Card className="overflow-hidden">
-      {/* Hidden stem audio tracks for live Solo / Mute auditioning */}
       {dialogueAudioSrc && (
         <audio
           ref={(el) => {
@@ -216,10 +213,10 @@ export function WaveformTimelinePanel({
 
       <CardHeader>
         <div className="flex items-center gap-2">
-          <AudioWaveform className="h-3.5 w-3.5 text-cyan-400" />
+          <AudioWaveform className="h-3.5 w-3.5 text-[#06B6D4]" />
           <CardTitle>Interactive Multi-Track Waveform Timeline</CardTitle>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {hasOverride && (
             <button
               type="button"
@@ -227,47 +224,56 @@ export function WaveformTimelinePanel({
                 setSolo(null);
                 setMuted({ dialogue: false, music: false, effects: false });
               }}
-              className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+              className="rounded-[3px] border border-[#3D494C] bg-[#181C24] px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.04em] text-[#E1E2EB] hover:bg-[#272A30] cursor-pointer"
             >
               Reset Mix
             </button>
           )}
-          <Badge variant="emerald">Dialogue (Replaceable)</Badge>
+          <Badge variant="emerald">A1 Dialogue (Replaceable)</Badge>
           <Badge variant="amber">
             <Lock className="h-2.5 w-2.5" />
-            Songs / BGM (Locked)
+            A2 Songs / BGM (Locked)
           </Badge>
           <Badge variant="violet">
             <Lock className="h-2.5 w-2.5" />
-            Fight SFX (Locked)
+            A3 Fight / Foley SFX (Locked)
           </Badge>
         </div>
       </CardHeader>
 
-      <CardContent className="space-y-2 p-3">
-        {/* Click-to-Seek Time Ruler */}
-        <div
-          className="relative h-5 cursor-pointer rounded border border-zinc-800/80 bg-zinc-950 px-2 flex items-center justify-between font-mono text-[10px] text-zinc-500"
-          onClick={handleTrackScrub}
-        >
-          <span>00:00.0</span>
-          <span>{formatTimecode(safeDuration * 0.25)}</span>
-          <span>{formatTimecode(safeDuration * 0.5)}</span>
-          <span>{formatTimecode(safeDuration * 0.75)}</span>
-          <span>{formatTimecode(safeDuration)}</span>
+      <CardContent className="p-0 divide-y divide-[#242933]">
+        {/* Timecode Ruler Row */}
+        <div className="flex items-center bg-[#181C24]">
+          <div className="w-48 shrink-0 border-r border-[#242933] px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
+            TRACKS / METERS
+          </div>
           <div
-            className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-cyan-400 shadow-[0_0_8px_#22d3ee]"
-            style={{ left: `${playheadPct}%` }}
-          />
+            className="relative flex-1 h-6 cursor-pointer bg-[#0B0D10] px-2 flex items-center justify-between font-mono text-[10px] text-[#94A3B8] tabular-nums"
+            onClick={handleTrackScrub}
+          >
+            <span>00:00.0</span>
+            <span>{formatTimecode(safeDuration * 0.25)}</span>
+            <span className="text-[#4CD7F6]">{formatTimecode(playheadSec)}</span>
+            <span>{formatTimecode(safeDuration * 0.75)}</span>
+            <span>{formatTimecode(safeDuration)}</span>
+            <div
+              className="pointer-events-none absolute top-0 bottom-0 w-px bg-[#4CD7F6] glow-cyan"
+              style={{ left: `${playheadPct}%` }}
+            >
+              <div className="h-2 w-2 -ml-[3.5px] -mt-0.5 rotate-45 bg-[#4CD7F6]" />
+            </div>
+          </div>
         </div>
 
-        {/* Track 1: Original Mix */}
+        {/* Original Reference Mix */}
         <TimelineTrackRow
-          label="Original Mix"
-          icon={<AudioWaveform className="h-3 w-3 text-zinc-400" />}
+          label="M1 · Original Mix"
+          subLabel="Reference Bus"
+          accentClass="text-[#94A3B8]"
+          icon={<AudioWaveform className="h-3 w-3 text-[#94A3B8]" />}
           locked={false}
           peaks={peaks.original}
-          barColor="bg-zinc-600/55"
+          barColor="bg-[#64748B]/45"
           playheadPct={playheadPct}
           onScrub={handleTrackScrub}
         >
@@ -286,13 +292,15 @@ export function WaveformTimelinePanel({
           ))}
         </TimelineTrackRow>
 
-        {/* Track 2: Dialogue Stem (Dubbed) */}
+        {/* A1: Active Dubbed Dialogue */}
         <TimelineTrackRow
-          label="Dialogue (Dub)"
-          icon={<Mic className="h-3 w-3 text-emerald-400" />}
+          label="A1 · Dubbed Dialogue"
+          subLabel="Active • 48kHz"
+          accentClass="text-[#4EDEA3]"
+          icon={<Mic className="h-3 w-3 text-[#4EDEA3]" />}
           locked={false}
           peaks={peaks.dialogue}
-          barColor="bg-emerald-500/45"
+          barColor="bg-[#10B981]/55"
           playheadPct={playheadPct}
           isMuted={muted.dialogue || (solo !== null && solo !== "dialogue")}
           isSolo={solo === "dialogue"}
@@ -315,13 +323,16 @@ export function WaveformTimelinePanel({
           ))}
         </TimelineTrackRow>
 
-        {/* Track 3: Songs / BGM (LOCKED) */}
+        {/* A2: Locked Songs & Music */}
         <TimelineTrackRow
-          label="Songs / BGM"
-          icon={<Music2 className="h-3 w-3 text-amber-400" />}
+          label="A2 · Songs & BGM"
+          subLabel="Preserved • Locked"
+          accentClass="text-[#FFB95F]"
+          icon={<Music2 className="h-3 w-3 text-[#FFB95F]" />}
           locked
+          lockColor="text-[#FFB95F]"
           peaks={peaks.music}
-          barColor="bg-amber-500/45"
+          barColor="bg-[#F59E0B]/55"
           playheadPct={playheadPct}
           isMuted={muted.music || (solo !== null && solo !== "music")}
           isSolo={solo === "music"}
@@ -344,13 +355,16 @@ export function WaveformTimelinePanel({
           ))}
         </TimelineTrackRow>
 
-        {/* Track 4: Fight SFX (LOCKED) */}
+        {/* A3: Locked Fight & Foley SFX */}
         <TimelineTrackRow
-          label="Fight SFX"
-          icon={<Sparkles className="h-3 w-3 text-violet-400" />}
+          label="A3 · Action & Foley SFX"
+          subLabel="Preserved • Locked"
+          accentClass="text-[#A78BFA]"
+          icon={<Sparkles className="h-3 w-3 text-[#A78BFA]" />}
           locked
+          lockColor="text-[#A78BFA]"
           peaks={peaks.effects}
-          barColor="bg-violet-500/45"
+          barColor="bg-[#8B5CF6]/55"
           playheadPct={playheadPct}
           isMuted={muted.effects || (solo !== null && solo !== "effects")}
           isSolo={solo === "effects"}
@@ -379,8 +393,11 @@ export function WaveformTimelinePanel({
 
 function TimelineTrackRow({
   label,
+  subLabel,
+  accentClass,
   icon,
   locked,
+  lockColor = "text-[#FFB95F]",
   peaks,
   barColor,
   playheadPct,
@@ -392,8 +409,11 @@ function TimelineTrackRow({
   children,
 }: {
   label: string;
+  subLabel: string;
+  accentClass: string;
   icon: React.ReactNode;
   locked: boolean;
+  lockColor?: string;
   peaks: number[];
   barColor: string;
   playheadPct: number;
@@ -405,12 +425,15 @@ function TimelineTrackRow({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-2">
-      <div className="flex w-44 shrink-0 items-center justify-between gap-1 rounded border border-zinc-800/70 bg-zinc-950 px-2 py-1.5">
-        <div className="flex items-center gap-1.5 truncate text-[11px] font-medium text-zinc-300">
-          {icon}
-          <span className="truncate">{label}</span>
-          {locked && <Lock className="h-2.5 w-2.5 shrink-0 text-amber-400" />}
+    <div className="flex items-stretch bg-[#0B0D10]">
+      <div className="flex w-48 shrink-0 items-center justify-between gap-1.5 border-r border-[#242933] bg-[#13171E] px-2.5 py-2">
+        <div className="min-w-0">
+          <div className={cn("flex items-center gap-1.5 truncate text-[11px] font-semibold", accentClass)}>
+            {icon}
+            <span className="truncate">{label}</span>
+            {locked && <Lock className={cn("h-2.5 w-2.5 shrink-0", lockColor)} />}
+          </div>
+          <div className="font-mono text-[10px] text-[#64748B]">{subLabel}</div>
         </div>
 
         {onToggleMute && onToggleSolo && (
@@ -420,10 +443,10 @@ function TimelineTrackRow({
               title="Solo track"
               onClick={onToggleSolo}
               className={cn(
-                "h-5 w-5 rounded text-[10px] font-bold border transition-colors cursor-pointer",
+                "h-5 w-5 rounded-[3px] border text-[10px] font-bold transition-colors cursor-pointer",
                 isSolo
-                  ? "border-cyan-400 bg-cyan-500/25 text-cyan-200"
-                  : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                  ? "border-[#06B6D4] bg-[#06B6D4]/25 text-[#4CD7F6]"
+                  : "border-[#242933] bg-[#181C24] text-[#94A3B8] hover:text-[#E1E2EB]"
               )}
             >
               S
@@ -433,10 +456,10 @@ function TimelineTrackRow({
               title="Mute track"
               onClick={onToggleMute}
               className={cn(
-                "h-5 w-5 rounded flex items-center justify-center border transition-colors cursor-pointer",
+                "h-5 w-5 rounded-[3px] flex items-center justify-center border transition-colors cursor-pointer",
                 isMuted
-                  ? "border-rose-500/60 bg-rose-500/20 text-rose-300"
-                  : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                  ? "border-[#EF4444]/60 bg-[#EF4444]/20 text-[#FFB4AB]"
+                  : "border-[#242933] bg-[#181C24] text-[#94A3B8] hover:text-[#E1E2EB]"
               )}
             >
               {isMuted ? <VolumeX className="h-2.5 w-2.5" /> : <Volume2 className="h-2.5 w-2.5" />}
@@ -448,27 +471,24 @@ function TimelineTrackRow({
       <div
         onClick={onScrub}
         className={cn(
-          "relative h-10 flex-1 overflow-hidden rounded border border-zinc-800/80 bg-zinc-950/90 cursor-crosshair",
-          isMuted && "opacity-40"
+          "relative min-h-[46px] flex-1 overflow-hidden bg-[#0B0D10] cursor-crosshair",
+          isMuted && "opacity-35"
         )}
       >
-        {/* Synchronized RMS Waveform Envelope */}
-        <div className="pointer-events-none absolute inset-0 flex items-center gap-[1px] px-0.5">
+        <div className="pointer-events-none absolute inset-0 flex items-center gap-[1px] px-1">
           {peaks.map((amp, i) => (
             <div
               key={i}
-              className={cn("flex-1 rounded-full transition-all", barColor)}
-              style={{ height: `${Math.max(8, Math.round(amp * 92))}%` }}
+              className={cn("flex-1 rounded-[1px] transition-all", barColor)}
+              style={{ height: `${Math.max(8, Math.round(amp * 90))}%` }}
             />
           ))}
         </div>
 
-        {/* Clickable Segment Overlay */}
         {children}
 
-        {/* Playhead Needle */}
         <div
-          className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-cyan-400/90 shadow-[0_0_6px_#22d3ee]"
+          className="pointer-events-none absolute top-0 bottom-0 w-px bg-[#4CD7F6] glow-cyan"
           style={{ left: `${playheadPct}%` }}
         />
       </div>
@@ -493,11 +513,11 @@ function SegmentBar({
   const widthPct = Math.max(1.2, ((seg.end_sec - seg.start_sec) / safeDuration) * 100);
 
   const toneStyles: Record<typeof tone, string> = {
-    emerald: "border-emerald-400/70 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/35",
-    amber: "border-amber-400/70 bg-amber-500/20 text-amber-100 hover:bg-amber-500/35",
-    violet: "border-violet-400/70 bg-violet-500/25 text-violet-100 hover:bg-violet-500/40",
-    neutral: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
-    muted: "border-zinc-700 bg-zinc-800/50 text-zinc-400",
+    emerald: "border-[#10B981]/70 bg-[#10B981]/20 text-[#6FFBBE] hover:bg-[#10B981]/35",
+    amber: "border-[#F59E0B]/70 bg-[#F59E0B]/20 text-[#FFDDB8] hover:bg-[#F59E0B]/35",
+    violet: "border-[#8B5CF6]/70 bg-[#8B5CF6]/25 text-[#DDD6FE] hover:bg-[#8B5CF6]/40",
+    neutral: "border-[#06B6D4]/45 bg-[#06B6D4]/15 text-[#ACEDFF]",
+    muted: "border-[#242933] bg-[#181C24]/70 text-[#94A3B8]",
   };
 
   return (
@@ -507,9 +527,9 @@ function SegmentBar({
       style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
       title={`${seg.segment_type.toUpperCase()} (${formatTimecode(seg.start_sec)} - ${formatTimecode(seg.end_sec)})`}
       className={cn(
-        "absolute top-1 bottom-1 flex items-center gap-1 overflow-hidden rounded border px-1.5 text-[10px] font-medium backdrop-blur-[1px] transition-all cursor-pointer",
+        "absolute top-1.5 bottom-1.5 flex items-center gap-1 overflow-hidden rounded-[3px] border px-1.5 font-mono text-[10px] font-medium backdrop-blur-[1px] transition-all cursor-pointer",
         toneStyles[tone],
-        isSelected && "ring-1 ring-white"
+        isSelected && "ring-1 ring-[#4CD7F6]"
       )}
     >
       {seg.skip_dub && <Lock className="h-2.5 w-2.5 shrink-0" />}

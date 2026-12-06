@@ -36,3 +36,4 @@ mediapipe>=0.10.18
 
 # Optional Milestone 2/3 LLM Refinement & Zero-Shot Cloning:
 # llama-cpp-python>=0.3.0
+google-genai>=1.0.0

@@ -1,4 +1,4 @@
-import { CheckCircle2, Cpu, FastForward, Layers, Music, PlayCircle } from "lucide-react";
+import { CheckCircle2, Cpu, FastForward, Layers, Music, PlayCircle, Users } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,6 +16,16 @@ interface ChunkProgressQueueProps {
   statusMessage?: string;
 }
 
+function getChunkStagePercent(stage: string, isRendered: boolean): number {
+  if (stage === "completed" || isRendered) return 100;
+  if (stage === "translated") return 82;
+  if (stage === "transcribed") return 65;
+  if (stage === "diarized") return 55;
+  if (stage === "separated") return 45;
+  if (stage === "split") return 15;
+  return 0;
+}
+
 export function ChunkProgressQueue({
   chunks,
   speakers,
@@ -25,96 +35,120 @@ export function ChunkProgressQueue({
   statusMessage,
 }: ChunkProgressQueueProps) {
   return (
-    <Card className="flex flex-col overflow-hidden">
+    <Card className="flex h-full flex-col overflow-hidden">
       <CardHeader>
         <div className="flex items-center gap-2">
-          <Layers className="h-3.5 w-3.5 text-cyan-400" />
-          <CardTitle>Chunk Progress Queue</CardTitle>
+          <Layers className="h-3.5 w-3.5 text-[#06B6D4]" />
+          <CardTitle>Scene-Aware Chunk Progress Queue</CardTitle>
         </div>
-        <Badge variant="secondary">{chunks.length} Chunks</Badge>
+        <span className="font-mono text-[10px] font-medium uppercase tracking-[0.05em] text-[#4CD7F6] tabular-nums">
+          {chunks.length} CHUNK{chunks.length === 1 ? "" : "S"}
+        </span>
       </CardHeader>
 
-      <CardContent className="flex flex-1 flex-col gap-3 p-3 min-h-0">
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
-            <span className="truncate text-zinc-300">
+      <CardContent className="flex flex-1 flex-col gap-2.5 p-2.5 min-h-0">
+        {/* Global Pipeline Bar */}
+        <div className="rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2.5 py-2 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="truncate font-medium text-[#E1E2EB]">
               {statusMessage || "SQLite WAL Checkpoint Pipeline"}
             </span>
-            <span className="shrink-0 font-mono text-cyan-300">{Math.round(jobProgress)}%</span>
+            <span className="shrink-0 font-mono font-semibold text-[#4CD7F6] tabular-nums">
+              {Math.round(jobProgress)}%
+            </span>
           </div>
           <Progress value={jobProgress} />
         </div>
 
-        <ScrollArea className="h-[220px] pr-2">
-          <div className="space-y-2">
+        <ScrollArea className="h-[220px] pr-1.5">
+          <div className="space-y-1.5">
             {chunks.map((chunk) => {
               const isSelected = chunk.chunk_index === selectedChunkIdx;
+              const chunkPct = getChunkStagePercent(
+                chunk.checkpoint_stage,
+                Boolean(chunk.rendered_video_path)
+              );
+              const isDone = chunk.checkpoint_stage === "completed" || Boolean(chunk.rendered_video_path);
+
               return (
                 <button
                   key={chunk.chunk_index}
                   type="button"
                   onClick={() => onSelectChunk(chunk.chunk_index)}
                   className={cn(
-                    "w-full rounded-md border p-2.5 text-left transition-colors cursor-pointer",
+                    "w-full rounded-[4px] border p-2 text-left transition-colors cursor-pointer",
                     isSelected
-                      ? "border-cyan-500/60 bg-cyan-500/10"
-                      : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                      ? "border-[#06B6D4]/70 bg-[#181C24] glow-cyan"
+                      : "border-[#242933] bg-[#0B0D10] hover:border-[#3D494C] hover:bg-[#181C24]/70"
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <PlayCircle className="h-3.5 w-3.5 text-cyan-400" />
-                      <span className="text-xs font-semibold text-zinc-100">
-                        Part {chunk.chunk_index + 1}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <PlayCircle
+                        className={cn(
+                          "h-3.5 w-3.5 shrink-0",
+                          isSelected ? "text-[#4CD7F6]" : "text-[#94A3B8]"
+                        )}
+                      />
+                      <span
+                        className={cn(
+                          "text-[11px] font-semibold tracking-[0.02em]",
+                          isSelected ? "text-[#4CD7F6]" : "text-[#E1E2EB]"
+                        )}
+                      >
+                        Chunk {String(chunk.chunk_index + 1).padStart(2, "0")}
                       </span>
-                      <span className="font-mono text-[11px] text-zinc-400">
+                      <span className="truncate font-mono text-[10px] text-[#94A3B8] tabular-nums">
                         {formatTimecode(chunk.start_sec)} – {formatTimecode(chunk.end_sec)}
                       </span>
                     </div>
-                    <Badge
-                      variant={
-                        chunk.checkpoint_stage === "completed"
-                          ? "emerald"
-                          : chunk.checkpoint_stage === "diarized"
-                            ? "emerald"
-                            : "default"
-                      }
-                    >
+                    <Badge variant={isDone ? "emerald" : "default"}>
                       <CheckCircle2 className="h-2.5 w-2.5" />
                       {chunk.rendered_video_path ? "Playable" : chunk.checkpoint_stage}
                     </Badge>
                   </div>
 
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+                  {/* Per-chunk mini bar */}
+                  <div className="my-1.5 h-1 w-full overflow-hidden rounded-[2px] bg-[#181C24]">
+                    <div
+                      className={cn(
+                        "h-full transition-all duration-300",
+                        isDone ? "bg-[#10B981]" : "bg-[#06B6D4]"
+                      )}
+                      style={{ width: `${chunkPct}%` }}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1 text-[10px]">
                     {chunk.bypass_stem_sep ? (
                       <Badge variant="emerald">
                         <FastForward className="h-2.5 w-2.5" />
-                        Gate 1 Clean-Speech Bypass
+                        Gate-1 Bypass
                       </Badge>
                     ) : (
                       <Badge variant="secondary">
                         <Cpu className="h-2.5 w-2.5" />
-                        3-Stem Separated
+                        3-Stem Split
                       </Badge>
                     )}
-                    <Badge variant="secondary">
+                    <Badge variant="secondary" className="tabular-nums">
                       Dialogue {Math.round(chunk.speech_ratio * 100)}%
                     </Badge>
                     {chunk.singing_locked_sec > 0 && (
-                      <Badge variant="amber">
+                      <Badge variant="amber" className="tabular-nums">
                         <Music className="h-2.5 w-2.5" />
-                        {chunk.singing_locked_sec.toFixed(1)}s Song Locked
+                        {chunk.singing_locked_sec.toFixed(1)}s Locked
                       </Badge>
                     )}
                     {typeof chunk.metadata?.pass_through_ratio === "number" && (
-                      <Badge variant="emerald">
-                        4K Pass-Through {Math.round(chunk.metadata.pass_through_ratio * 100)}%
+                      <Badge variant="emerald" className="tabular-nums">
+                        4K Pass {Math.round(chunk.metadata.pass_through_ratio * 100)}%
                       </Badge>
                     )}
                     {typeof chunk.metadata?.active_frames === "number" &&
                       typeof chunk.metadata?.total_frames === "number" && (
-                        <Badge variant="secondary">
-                          Synced {chunk.metadata.active_frames}/{chunk.metadata.total_frames}f
+                        <Badge variant="secondary" className="tabular-nums">
+                          {chunk.metadata.active_frames}/{chunk.metadata.total_frames}f Sync
                         </Badge>
                       )}
                   </div>
@@ -124,20 +158,51 @@ export function ChunkProgressQueue({
           </div>
         </ScrollArea>
 
-        {/* Global Speaker Bank Summary */}
-        <div className="border-t border-zinc-800/80 pt-2.5">
-          <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-zinc-400">
-            <span>Global Speaker Bank (8s Solo Refs)</span>
-            <span className="font-mono text-zinc-500">speakers.json</span>
+        {/* Global Speaker Bank Pills */}
+        <div className="border-t border-[#242933] pt-2">
+          <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
+            <span className="flex items-center gap-1.5">
+              <Users className="h-3 w-3 text-[#4EDEA3]" />
+              Global Speaker Bank (8s Solo Refs)
+            </span>
+            <span className="font-mono text-[#64748B] tabular-nums">
+              {speakers.length} DETECTED
+            </span>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
             {speakers.length === 0 ? (
-              <span className="text-[11px] text-zinc-500">No speakers extracted yet.</span>
+              <div className="col-span-full rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2.5 py-2 text-[11px] text-[#64748B]">
+                No solo speaker references extracted yet.
+              </div>
             ) : (
-              speakers.map((spk) => (
-                <Badge key={spk.speaker_label} variant="default">
-                  {spk.speaker_label} · {Math.round(spk.pitch_median_hz)}Hz · {spk.snr_db.toFixed(0)}dB
-                </Badge>
+              speakers.map((spk, idx) => (
+                <div
+                  key={spk.speaker_label}
+                  className="flex items-center justify-between gap-2 rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2 py-1.5"
+                >
+                  <div className="min-w-0">
+                    <div
+                      className={cn(
+                        "truncate text-[11px] font-semibold tracking-[0.03em]",
+                        idx === 0
+                          ? "text-[#4CD7F6]"
+                          : idx === 1
+                            ? "text-[#4EDEA3]"
+                            : idx === 2
+                              ? "text-[#FFB95F]"
+                              : "text-[#E1E2EB]"
+                      )}
+                    >
+                      {spk.display_name || spk.speaker_label}
+                    </div>
+                    <div className="font-mono text-[10px] text-[#94A3B8] tabular-nums">
+                      {Math.round(spk.pitch_median_hz)}Hz · {spk.snr_db.toFixed(0)}dB SNR
+                    </div>
+                  </div>
+                  <Badge variant={idx === 0 ? "default" : idx === 1 ? "emerald" : "secondary"} className="tabular-nums shrink-0">
+                    {spk.total_speaking_sec.toFixed(1)}s
+                  </Badge>
+                </div>
               ))
             )}
           </div>

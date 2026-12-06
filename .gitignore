@@ -47,5 +47,6 @@ tmp/
 Thumbs.db
 .vscode/
 .idea/
+.stitch/
 .env
 .env.local

@@ -15,6 +15,15 @@ interface SegmentScriptEditorProps {
   onRegenerate: (segmentId: string, translatedText: string) => Promise<void>;
 }
 
+function estimateDraftSyllables(text: string): number {
+  const cleaned = text.trim();
+  if (!cleaned) return 0;
+  // Rough multi-script syllable proxy for live cue sheet meter feedback
+  const latinVowels = cleaned.match(/[aeiouy]+/gi)?.length ?? 0;
+  const indicVowels = (cleaned.match(/[\u0900-\u0D7F]/g)?.length ?? 0) * 0.55;
+  return Math.max(1, Math.round(latinVowels + indicVowels));
+}
+
 export function SegmentScriptEditor({
   segments,
   selectedSegmentId,
@@ -38,79 +47,102 @@ export function SegmentScriptEditor({
     <Card className="flex flex-col overflow-hidden">
       <CardHeader>
         <div className="flex items-center gap-2">
-          <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
-          <CardTitle>Segment Script Editor</CardTitle>
+          <Sparkles className="h-3.5 w-3.5 text-[#06B6D4]" />
+          <CardTitle>Segment Script &amp; Cue Sheet Editor</CardTitle>
         </div>
-        <Badge variant="secondary">
-          {segments.filter((s) => !s.skip_dub).length} Dialogue ·{" "}
-          {segments.filter((s) => s.skip_dub).length} Locked
-        </Badge>
+        <div className="flex items-center gap-1.5 font-mono text-[10px] tabular-nums">
+          <Badge variant="emerald">
+            {segments.filter((s) => !s.skip_dub).length} Dialogue
+          </Badge>
+          <Badge variant="amber">
+            {segments.filter((s) => s.skip_dub).length} Locked
+          </Badge>
+        </div>
       </CardHeader>
 
-      <CardContent className="p-3 flex-1 min-h-0">
-        <ScrollArea className="h-[340px] pr-2">
-          <div className="space-y-2.5">
+      <CardContent className="p-0 flex-1 min-h-0">
+        <ScrollArea className="h-[340px]">
+          <div className="divide-y divide-[#242933]">
             {segments.map((seg) => {
               const isSelected = seg.id === selectedSegmentId;
               const currentText = drafts[seg.id] ?? seg.translated_text;
+              const isSfx = seg.segment_type === "sfx";
+              const draftSyls = estimateDraftSyllables(currentText);
+              const budget = seg.syllable_budget || 0;
+              const overBudget = budget > 0 && draftSyls > Math.round(budget * 1.15);
 
               return (
                 <div
                   key={seg.id}
                   onClick={() => onSelectSegment(seg)}
                   className={cn(
-                    "rounded-md border p-2.5 transition-colors cursor-pointer",
+                    "px-3 py-2.5 transition-colors cursor-pointer",
                     seg.skip_dub
-                      ? "border-amber-500/25 bg-amber-950/15"
+                      ? isSfx
+                        ? "bg-[#8B5CF6]/[0.06] hover:bg-[#8B5CF6]/10"
+                        : "bg-[#F59E0B]/[0.06] hover:bg-[#F59E0B]/10"
                       : isSelected
-                        ? "border-cyan-500/60 bg-cyan-950/20"
-                        : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                        ? "bg-[#06B6D4]/[0.09]"
+                        : "bg-[#0B0D10]/70 hover:bg-[#181C24]"
                   )}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-2">
                       {seg.skip_dub ? (
-                        <Badge variant="amber">
+                        <Badge variant={isSfx ? "violet" : "amber"}>
                           <Lock className="h-2.5 w-2.5" />
                           {seg.segment_type.toUpperCase()} LOCKED
                         </Badge>
                       ) : (
-                        <Badge variant="default">{seg.speaker_label}</Badge>
+                        <>
+                          <Badge variant="default">{seg.speaker_label}</Badge>
+                          <Badge variant="emerald">DUB ACTIVE</Badge>
+                        </>
                       )}
-                      <span className="font-mono text-[11px] text-zinc-400">
+                      <span className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
                         {formatTimecode(seg.start_sec)} → {formatTimecode(seg.end_sec)}
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+                    <div className="flex items-center gap-2 font-mono text-[10px] text-[#94A3B8] tabular-nums">
                       {!seg.skip_dub && (
                         <>
                           <span>atempo {seg.atempo_factor.toFixed(2)}x</span>
-                          <span>·</span>
-                          <span>budget {seg.syllable_budget || "auto"} syl</span>
+                          <Badge variant={overBudget ? "amber" : "emerald"}>
+                            {budget ? `${draftSyls}/${budget} syl` : "auto budget"}
+                          </Badge>
                         </>
                       )}
                       {seg.lock_reason && (
-                        <span className="text-amber-300/90">{seg.lock_reason}</span>
+                        <span className={isSfx ? "text-[#A78BFA]" : "text-[#FFB95F]"}>
+                          {seg.lock_reason}
+                        </span>
                       )}
                     </div>
                   </div>
 
                   {seg.skip_dub ? (
-                    <div className="mt-2 flex items-center gap-2 rounded bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-amber-200/80">
-                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    <div
+                      className={cn(
+                        "mt-2 flex items-center gap-2 rounded-[4px] border px-2.5 py-1.5 text-[11px]",
+                        isSfx
+                          ? "border-[#8B5CF6]/30 bg-[#181C24] text-[#A78BFA]"
+                          : "border-[#F59E0B]/30 bg-[#181C24] text-[#FFB95F]"
+                      )}
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
                       <span>
                         {seg.source_text ||
                           `Gate 3 locked (${seg.lock_reason ?? seg.segment_type}) — preserved untouched in final mix.`}
                       </span>
                     </div>
                   ) : (
-                    <div className="mt-2 space-y-2">
-                      <p className="text-[11px] text-zinc-400">
+                    <div className="mt-2 grid grid-cols-1 gap-2 lg:grid-cols-12 lg:items-center">
+                      <div className="lg:col-span-5 rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2.5 py-1.5 text-[12px] text-[#94A3B8]">
                         {seg.source_text ||
-                          "Detected speech interval ready for Milestone 2 ASR & isochronous translation."}
-                      </p>
-                      <div className="flex gap-2">
+                          "Detected speech interval ready for ASR & isochronous translation."}
+                      </div>
+                      <div className="lg:col-span-7 flex gap-2">
                         <textarea
                           rows={2}
                           value={currentText}
@@ -118,7 +150,7 @@ export function SegmentScriptEditor({
                             setDrafts((prev) => ({ ...prev, [seg.id]: e.target.value }))
                           }
                           placeholder="Translated dialogue script (edit & regenerate segment)..."
-                          className="flex-1 resize-none rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-cyan-500 focus:outline-none"
+                          className="flex-1 resize-none rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2.5 py-1.5 text-[12px] text-[#E1E2EB] placeholder:text-[#64748B] focus:border-[#06B6D4] focus:outline-none"
                         />
                         <Button
                           size="sm"
@@ -128,12 +160,12 @@ export function SegmentScriptEditor({
                             e.stopPropagation();
                             void handleRegenerate(seg);
                           }}
-                          className="self-end"
+                          className="self-end shrink-0 border-[#242933] hover:border-[#06B6D4]/60"
                         >
                           <RefreshCw
-                            className={cn("h-3 w-3", busyId === seg.id && "animate-spin")}
+                            className={cn("h-3 w-3 text-[#4CD7F6]", busyId === seg.id && "animate-spin")}
                           />
-                          {busyId === seg.id ? "Synthesizing..." : "Regenerate Line"}
+                          {busyId === seg.id ? "Synthesizing..." : "<3s Regenerate"}
                         </Button>
                       </div>
                     </div>

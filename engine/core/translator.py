@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import logging
 import re
 import threading
@@ -13,9 +14,11 @@ from typing import Any, Callable, Sequence
 
 import ctranslate2
 import sentencepiece as spm
+from pydantic import BaseModel, Field
 
 from engine.config import DubForgeSettings
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord
+from engine.settings_store import DEFAULT_GEMINI_MODEL, load_runtime_settings
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,21 @@ class TranslatorBackend(str, Enum):
 
     INDICTRANS2_200M_CT2 = "indictrans2-200m-int8"
     QWEN25_CT2 = "qwen2.5-3b-int8"
+
+
+class _GeminiPolishedLine(BaseModel):
+    """Single refined dialogue line returned by Google AI Studio."""
+
+    segment_id: str = Field(description="Exact segment_id from the input cue list")
+    polished_text: str = Field(
+        description="Natural spoken dubbed line preserving emotion, idioms, and syllable budget"
+    )
+
+
+class _GeminiPolishedBatch(BaseModel):
+    """Structured batch output matching the input cues for one video chunk."""
+
+    lines: list[_GeminiPolishedLine] = Field(default_factory=list)
 
 
 # BCP-47 / ISO-639 short code -> FLORES-200 / IndicTrans2 language tag
@@ -508,6 +526,97 @@ class IsochronousTranslator:
             f"Source: {source_text}"
         )
 
+    def refine_batch_with_gemini(
+        self,
+        items: list[dict[str, Any]],
+        source_language: str,
+        target_language: str,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_MODEL,
+        timeout_ms: int = 18000,
+    ) -> dict[str, str]:
+        """
+        Optional Google AI Studio (Gemini Flash) dialogue & idiom refiner.
+
+        Runs once per chunk on translated dialogue cues so spoken emotion, idioms,
+        cultural honorifics, and strict lip-sync syllable budgets improve without
+        altering offline fallback safety: any network/quota/SDK failure returns {}.
+        """
+        clean_key = (api_key or "").strip()
+        if not items or not clean_key:
+            return {}
+
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError:
+            logger.warning("google-genai SDK not installed; keeping local IndicTrans2 output.")
+            return {}
+
+        chosen_model = (model or DEFAULT_GEMINI_MODEL).strip()
+        system_instruction = (
+            f"You are an expert cinema dubbing script adapter refining neural draft translations "
+            f"from {source_language} into natural, expressive spoken {target_language}. "
+            "Preserve dramatic subtext, idioms, character register, and cultural honorifics while keeping each "
+            "polished_text tightly matched to its syllable_budget (+/- 15%) for frame-accurate lip sync. "
+            "Never translate speaker names or output markdown commentary. "
+            "Return valid JSON matching the schema with one polished_text for every segment_id."
+        )
+        payload = json.dumps(
+            {
+                "source_language": source_language,
+                "target_language": target_language,
+                "cues": items,
+            },
+            ensure_ascii=False,
+        )
+
+        try:
+            client = genai.Client(
+                api_key=clean_key,
+                http_options=types.HttpOptions(timeout=timeout_ms),
+            )
+            response = client.models.generate_content(
+                model=chosen_model,
+                contents=payload,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.25,
+                    response_mime_type="application/json",
+                    response_schema=_GeminiPolishedBatch,
+                ),
+            )
+            parsed = getattr(response, "parsed", None)
+            if isinstance(parsed, _GeminiPolishedBatch):
+                batch = parsed
+            else:
+                raw_text = (getattr(response, "text", None) or "").strip()
+                if not raw_text:
+                    return {}
+                batch = _GeminiPolishedBatch.model_validate_json(raw_text)
+        except Exception as exc:
+            logger.warning(
+                "Google AI Studio refinement failed (%s); falling back to local IndicTrans2.",
+                exc,
+            )
+            return {}
+
+        by_id_budget = {str(it["segment_id"]): int(it.get("syllable_budget", 8)) for it in items}
+        by_id_draft = {str(it["segment_id"]): str(it.get("draft_text", "")) for it in items}
+        refined: dict[str, str] = {}
+        for entry in batch.lines:
+            sid = str(entry.segment_id).strip()
+            candidate = re.sub(r"\s+", " ", (entry.polished_text or "").strip())
+            if sid not in by_id_budget or not candidate:
+                continue
+            budget = max(2, by_id_budget[sid])
+            draft = by_id_draft[sid]
+            cand_syls = count_syllables(candidate, target_language)
+            max_allowed = max(budget + 4, int(round(budget * 1.35)))
+            if cand_syls <= max_allowed and len(candidate) <= max(140, int(len(draft) * 2.2)):
+                refined[sid] = candidate
+        return refined
+
     def translate_segments(
         self,
         segments: Sequence[SegmentRecord],
@@ -517,6 +626,9 @@ class IsochronousTranslator:
         job_id: str | None = None,
         chunk: ChunkRecord | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        gemini_api_key: str | None = None,
+        ai_studio_polish: bool | None = None,
+        gemini_model: str | None = None,
     ) -> list[TranslatedSegmentResult]:
         """Translate all unlocked dialogue segments and optionally persist to SQLite."""
         results: list[TranslatedSegmentResult] = []
@@ -550,6 +662,50 @@ class IsochronousTranslator:
                     backend=backend,
                 )
             )
+
+        runtime_cfg = load_runtime_settings(self.settings)
+        eff_key = (runtime_cfg.gemini_api_key if gemini_api_key is None else gemini_api_key).strip()
+        eff_polish = runtime_cfg.ai_studio_polish if ai_studio_polish is None else bool(ai_studio_polish)
+        eff_model = (gemini_model or runtime_cfg.gemini_model or DEFAULT_GEMINI_MODEL).strip()
+
+        if eff_polish and eff_key and results and source_language != target_language:
+            if progress_callback is not None:
+                progress_callback(total_eligible, total_eligible, f"AI Studio ({eff_model})")
+            batch_items = [
+                {
+                    "segment_id": seg.id,
+                    "speaker_label": seg.speaker_label,
+                    "source_text": seg.source_text,
+                    "draft_text": seg.translated_text,
+                    "syllable_budget": res.syllable_budget,
+                    "duration_sec": round(max(0.25, seg.end_sec - seg.start_sec), 2),
+                }
+                for seg, res in zip(eligible, results)
+            ]
+            polished = self.refine_batch_with_gemini(
+                batch_items,
+                source_language=source_language,
+                target_language=target_language,
+                api_key=eff_key,
+                model=eff_model,
+            )
+            if polished:
+                logger.info(
+                    "Refined %d/%d dialogue segments via Google AI Studio (%s).",
+                    len(polished),
+                    len(eligible),
+                    eff_model,
+                )
+                for seg, res in zip(eligible, results):
+                    better = polished.get(seg.id)
+                    if better:
+                        seg.translated_text = better
+                        res.translated_text = better
+                        res.estimated_syllables = count_syllables(better, target_language)
+                        res.duration_ratio = round(
+                            res.estimated_syllables / max(1, res.syllable_budget), 3
+                        )
+                        res.backend = f"{res.backend}+gemini"
 
         if db is not None and job_id is not None and chunk is not None:
             db.replace_chunk_segments(job_id, chunk.chunk_index, list(segments))
