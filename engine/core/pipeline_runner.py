@@ -11,6 +11,11 @@ from typing import Any, Awaitable, Callable
 from engine.config import DubForgeSettings
 from engine.core.asr_engine import ASREngine
 from engine.core.chunker import SceneAwareChunker
+from engine.core.lipsync_compositor import (
+    LipSyncCompositor,
+    LipSyncMode,
+    RemoteWorkerConfig,
+)
 from engine.core.speaker_bank import SpeakerBankBuilder
 from engine.core.stem_separator import ThreeGateStemSeparator
 from engine.core.translator import IsochronousTranslator
@@ -46,6 +51,16 @@ class RollingPipelineRunner:
         mode = str(job_config.get("voice_mode") or self.settings.default_voice_mode)
         return VoiceCloner(self.settings, mode=mode)
 
+    def _compositor_for_job(self, job_config: dict[str, Any]) -> LipSyncCompositor:
+        mode_raw = str(job_config.get("lipsync_mode") or self.settings.default_lipsync_mode)
+        worker_url = job_config.get("remote_worker_url") or self.settings.remote_worker_url
+        remote_cfg = RemoteWorkerConfig(worker_url=str(worker_url)) if worker_url else None
+        return LipSyncCompositor(
+            self.settings,
+            mode=LipSyncMode(mode_raw),
+            remote_worker=remote_cfg,
+        )
+
     @staticmethod
     def _stage_lt(chunk: ChunkRecord, stage: str) -> bool:
         return (
@@ -69,6 +84,7 @@ class RollingPipelineRunner:
         job_ws = Path(job.workspace_dir)
         job_ws.mkdir(parents=True, exist_ok=True)
         cloner = self._cloner_for_job(job.config)
+        compositor = self._compositor_for_job(job.config)
 
         try:
             # 1. Lossless scene-aware chunking
@@ -220,6 +236,43 @@ class RollingPipelineRunner:
                         job_ws,
                         self.db,
                     )
+                    chunk = self.db.get_chunk(job_id, chunk.chunk_index) or chunk
+
+                    # 3e. Milestone 3 Visual Lip-Sync Compositor (active-speaker gated + 4K Laplacian)
+                    if compositor.mode != LipSyncMode.OFF and chunk.dubbed_audio_path:
+                        self.db.update_job_status(
+                            job_id,
+                            f"lipsync_chunk_{chunk.chunk_index}",
+                            progress=chunk_base + 0.92 * span_per_chunk,
+                        )
+                        comp_res = await asyncio.to_thread(
+                            compositor.composite_chunk,
+                            chunk,
+                            chunk_segs,
+                            rendered_mp4,
+                            Path(chunk.dubbed_audio_path),
+                            job_ws,
+                        )
+                        rendered_mp4 = comp_res.output_video_path
+                        chunk.rendered_video_path = str(rendered_mp4)
+                        chunk.metadata = {
+                            **(chunk.metadata or {}),
+                            "lipsync_mode": comp_res.mode,
+                            "pass_through_ratio": comp_res.pass_through_ratio,
+                            "active_frames": comp_res.active_frames,
+                            "total_frames": comp_res.total_frames,
+                            "detector_backend": comp_res.detector_backend,
+                            "compositor_backend": comp_res.compositor_backend,
+                        }
+                        self.db.upsert_chunk(chunk)
+                    else:
+                        chunk.metadata = {
+                            **(chunk.metadata or {}),
+                            "lipsync_mode": "off",
+                            "pass_through_ratio": 1.0,
+                        }
+                        self.db.upsert_chunk(chunk)
+
                     done_pct = base_pct + (idx + 1) * span_per_chunk
                     self.db.update_job_status(job_id, "dubbing", progress=done_pct)
                     await emit(
@@ -229,6 +282,7 @@ class RollingPipelineRunner:
                             "chunk_index": chunk.chunk_index,
                             "rendered_video_path": str(rendered_mp4),
                             "preview_url": f"/jobs/{job_id}/chunks/{chunk.chunk_index}/preview",
+                            "pass_through_ratio": chunk.metadata.get("pass_through_ratio", 1.0),
                             "progress": round(done_pct, 1),
                         },
                     )

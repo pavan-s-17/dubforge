@@ -62,11 +62,12 @@ class DubForgeSettings(BaseSettings):
     whisper_compute_type: str = "int8"
     ct2_compute_type: str = "int8"
     default_voice_mode: str = "fast_cpu"  # "fast_cpu" | "cloned"
+    default_lipsync_mode: str = "off"  # "off" | "draft_musetalk" | "master_latentsync" | "remote_t4"
     cpu_threads: int = Field(default_factory=lambda: max(2, min(8, os.cpu_count() or 4)))
 
     # FastAPI server
     host: str = "127.0.0.1"
-    port: int = 8420
+    port: int = 8000
 
     # Optional free GPU bridge (Google Colab / Kaggle T4) for Milestone 4 lip-sync
     remote_worker_url: str | None = None

@@ -9,7 +9,7 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 use std::os::windows::process::CommandExt;
 
 const ENGINE_HOST: &str = "127.0.0.1";
-const ENGINE_PORT: u16 = 8420;
+const ENGINE_PORT: u16 = 8000;
 
 #[derive(Default)]
 struct SidecarState {

@@ -1,9 +1,15 @@
-import type { HealthStatus, JobBundle, SegmentInfo } from "@/types/studio";
+import type { HealthStatus, JobBundle, LipSyncMode, SegmentInfo } from "@/types/studio";
 
-export const DEFAULT_ENGINE_URL = "http://127.0.0.1:8420";
+export const DEFAULT_ENGINE_URL = "http://127.0.0.1:8000";
+
+export function sanitizeLocalPath(rawPath: string): string {
+  return rawPath.trim().replace(/^["']+|["']+$/g, "").trim();
+}
 
 export async function resolveEngineUrl(): Promise<string> {
-  const isTauri = Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+  const isTauri = Boolean(
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+  );
   if (isTauri) {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -12,11 +18,31 @@ export async function resolveEngineUrl(): Promise<string> {
       return DEFAULT_ENGINE_URL;
     }
   }
+  // In Vite dev server (localhost:5173), prefer Vite's /api proxy to avoid IPv6/CORS issues;
+  // fall back to direct IPv4 127.0.0.1:8000 when served statically.
+  if (import.meta.env.DEV) {
+    try {
+      const res = await fetch("/api/health");
+      if (res.ok) return "/api";
+    } catch {
+      // fall back to direct 127.0.0.1:8000
+    }
+  }
   return DEFAULT_ENGINE_URL;
 }
 
+export function resolveWsUrl(baseUrl: string, path: string): string {
+  if (baseUrl.startsWith("/")) {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}${baseUrl}${path}`;
+  }
+  return baseUrl.replace(/^http/, "ws") + path;
+}
+
 export async function pickNativeVideoFile(): Promise<string | null> {
-  const isTauri = Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+  const isTauri = Boolean(
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+  );
   if (!isTauri) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return await invoke<string | null>("pick_video_file");
@@ -28,6 +54,27 @@ export async function fetchHealth(baseUrl: string): Promise<HealthStatus> {
   return (await res.json()) as HealthStatus;
 }
 
+export async function uploadVideoFile(
+  baseUrl: string,
+  file: File
+): Promise<{ uploaded_path: string; filename: string; size_bytes: number }> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${baseUrl}/jobs/upload`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `Upload failed (${res.status})`);
+  }
+  return (await res.json()) as {
+    uploaded_path: string;
+    filename: string;
+    size_bytes: number;
+  };
+}
+
 export async function createDubJob(
   baseUrl: string,
   payload: {
@@ -35,18 +82,31 @@ export async function createDubJob(
     source_language: string;
     target_language: string;
     voice_mode?: "fast_cpu" | "cloned";
+    lipsync_mode?: LipSyncMode;
+    remote_worker_url?: string | null;
     min_chunk_sec?: number;
     max_chunk_sec?: number;
   }
 ): Promise<{ job: JobBundle["job"] }> {
+  const cleanPayload = {
+    ...payload,
+    source_path: sanitizeLocalPath(payload.source_path),
+  };
   const res = await fetch(`${baseUrl}/jobs/create`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(cleanPayload),
   });
   if (!res.ok) {
-    const err = await res.text();
-    throw new Error(err || `Create job failed (${res.status})`);
+    let message = `Create job failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) message = body.detail;
+    } catch {
+      const text = await res.text();
+      if (text) message = text;
+    }
+    throw new Error(message);
   }
   return (await res.json()) as { job: JobBundle["job"] };
 }

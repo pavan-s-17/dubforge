@@ -53,6 +53,12 @@ def _build_minimal_manifest() -> list[DownloadItem]:
             dest_rel="yamnet_class_map.csv",
             min_bytes=5_000,
         ),
+        DownloadItem(
+            name="MediaPipe FaceLandmarker",
+            url="https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+            dest_rel="face_landmarker.task",
+            min_bytes=1_000_000,
+        ),
         # Kokoro-82M INT8 ONNX + voice pack (Apache-2.0 / MIT)
         DownloadItem(
             name="Kokoro v1.0 INT8 ONNX",

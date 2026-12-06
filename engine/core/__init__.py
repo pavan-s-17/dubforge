@@ -2,7 +2,14 @@
 
 from engine.core.asr_engine import ASRChunkResult, ASREngine
 from engine.core.chunker import ChunkPlan, SceneAwareChunker
+from engine.core.lipsync_compositor import (
+    LipSyncCompositeResult,
+    LipSyncCompositor,
+    LipSyncMode,
+    RemoteWorkerConfig,
+)
 from engine.core.pipeline_runner import RollingPipelineRunner
+from engine.core.remote_worker import RemoteSyncResult, RemoteWorkerClient
 from engine.core.speaker_bank import SpeakerBankBuilder
 from engine.core.stem_separator import (
     ChunkSeparationResult,
@@ -19,6 +26,12 @@ __all__ = [
     "ChunkSeparationResult",
     "CleanSpeechReport",
     "IsochronousTranslator",
+    "LipSyncCompositeResult",
+    "LipSyncCompositor",
+    "LipSyncMode",
+    "RemoteSyncResult",
+    "RemoteWorkerClient",
+    "RemoteWorkerConfig",
     "RollingPipelineRunner",
     "SceneAwareChunker",
     "SpeakerBankBuilder",

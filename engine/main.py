@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -24,16 +24,29 @@ from engine.db.database import DatabaseManager, JobRecord
 logger = logging.getLogger("dubforge.engine")
 
 
+def sanitize_local_path(raw_path: str | None) -> str:
+    """Strip surrounding quotes and whitespace from pasted Windows file paths."""
+    if not raw_path:
+        return ""
+    return raw_path.strip().strip('"').strip("'").strip()
+
+
 # ----------------------------------------------------------------------
 # Pydantic API Schemas
 # ----------------------------------------------------------------------
 class CreateJobRequest(BaseModel):
     """Payload to create and launch a dubbing job on a local media path."""
 
-    source_path: str = Field(..., min_length=1, description="Local path to input video/audio file")
+    source_path: str | None = Field(default=None, description="Local path to input video/audio file")
+    video_path: str | None = Field(default=None, description="Alias for source_path")
     source_language: str = Field(default="auto", max_length=16)
     target_language: str = Field(default="hi", min_length=2, max_length=16)
     voice_mode: str = Field(default="fast_cpu", pattern="^(fast_cpu|cloned)$")
+    lipsync_mode: str = Field(
+        default="off",
+        pattern="^(off|draft_musetalk|master_latentsync|remote_t4)$",
+    )
+    remote_worker_url: str | None = Field(default=None, max_length=512)
     min_chunk_sec: float | None = Field(default=None, ge=5.0, le=600.0)
     max_chunk_sec: float | None = Field(default=None, ge=10.0, le=900.0)
     auto_start: bool = Field(default=True)
@@ -174,6 +187,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             "http://localhost:5173",
             "http://127.0.0.1:5173",
             "http://localhost:1420",
+            "http://127.0.0.1:1420",
             "tauri://localhost",
             "http://tauri.localhost",
             "https://tauri.localhost",
@@ -213,13 +227,48 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             "workspace_dir": str(settings.workspace_dir),
         }
 
+    @app.post("/jobs/upload", status_code=status.HTTP_201_CREATED)
+    async def upload_media_file(file: UploadFile = File(...)) -> dict[str, Any]:
+        """Stream browser-picked video/audio files to workspace/uploads/ with no size cap."""
+        uploads_dir = settings.workspace_dir / "uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        raw_name = Path(file.filename or "uploaded_media.mp4").name
+        safe_name = "".join(
+            ch if (ch.isalnum() or ch in "._-") else "_" for ch in raw_name
+        ) or "uploaded_media.mp4"
+        dest = uploads_dir / f"{str(uuid.uuid4())[:8]}_{safe_name}"
+
+        total_bytes = 0
+        try:
+            with open(dest, "wb") as out_fp:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_fp.write(chunk)
+                    total_bytes += len(chunk)
+        finally:
+            await file.close()
+
+        return {
+            "uploaded_path": str(dest.resolve()),
+            "filename": safe_name,
+            "size_bytes": total_bytes,
+        }
+
     @app.post("/jobs/create", status_code=status.HTTP_201_CREATED)
     async def create_job(payload: CreateJobRequest) -> dict[str, Any]:
-        source = Path(payload.source_path)
+        cleaned_path = sanitize_local_path(payload.source_path or payload.video_path)
+        if not cleaned_path:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="source_path (or video_path) is required and cannot be empty.",
+            )
+        source = Path(cleaned_path)
         if not source.exists() or not source.is_file():
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Source file does not exist: {payload.source_path}",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Source file does not exist or is not a file: {cleaned_path}",
             )
 
         job_id = str(uuid.uuid4())[:12]
@@ -244,6 +293,8 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             workspace_dir=str(job_workspace),
             config={
                 "voice_mode": payload.voice_mode,
+                "lipsync_mode": payload.lipsync_mode,
+                "remote_worker_url": sanitize_local_path(payload.remote_worker_url) or None,
                 "min_chunk_sec": payload.min_chunk_sec or settings.target_chunk_min_sec,
                 "max_chunk_sec": payload.max_chunk_sec or settings.target_chunk_max_sec,
             },

@@ -102,6 +102,17 @@ export function ChunkProgressQueue({
                         {chunk.singing_locked_sec.toFixed(1)}s Song Locked
                       </Badge>
                     )}
+                    {typeof chunk.metadata?.pass_through_ratio === "number" && (
+                      <Badge variant="emerald">
+                        4K Pass-Through {Math.round(chunk.metadata.pass_through_ratio * 100)}%
+                      </Badge>
+                    )}
+                    {typeof chunk.metadata?.active_frames === "number" &&
+                      typeof chunk.metadata?.total_frames === "number" && (
+                        <Badge variant="secondary">
+                          Synced {chunk.metadata.active_frames}/{chunk.metadata.total_frames}f
+                        </Badge>
+                      )}
                   </div>
                 </button>
               );

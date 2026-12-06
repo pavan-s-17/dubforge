@@ -1,5 +1,5 @@
-import { FolderOpen, Play, Radio, ShieldCheck, Sparkles } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Cloud, FolderOpen, Play, Radio, ShieldCheck, Sparkles, Upload } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ChunkProgressQueue } from "@/components/studio/ChunkProgressQueue";
 import { SegmentScriptEditor } from "@/components/studio/SegmentScriptEditor";
@@ -17,8 +17,11 @@ import {
   pickNativeVideoFile,
   regenerateSegment,
   resolveEngineUrl,
+  resolveWsUrl,
+  sanitizeLocalPath,
+  uploadVideoFile,
 } from "@/lib/api";
-import type { HealthStatus, JobBundle, SegmentInfo } from "@/types/studio";
+import type { HealthStatus, JobBundle, LipSyncMode, SegmentInfo } from "@/types/studio";
 
 export function App() {
   const [engineUrl, setEngineUrl] = useState(DEFAULT_ENGINE_URL);
@@ -29,6 +32,10 @@ export function App() {
   const [sourcePathInput, setSourcePathInput] = useState("");
   const [targetLang, setTargetLang] = useState("hi");
   const [voiceMode, setVoiceMode] = useState<"fast_cpu" | "cloned">("fast_cpu");
+  const [lipsyncMode, setLipsyncMode] = useState<LipSyncMode>("off");
+  const [remoteWorkerUrl, setRemoteWorkerUrl] = useState("");
+  const [uploading, setUploading] = useState(false);
+
   const [selectedChunkIdx, setSelectedChunkIdx] = useState(0);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(
     DEMO_STUDIO_BUNDLE.segments[1]?.id ?? null
@@ -36,6 +43,8 @@ export function App() {
   const [playheadSec, setPlayheadSec] = useState(2.5);
   const [previewCacheBust, setPreviewCacheBust] = useState(1);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -55,7 +64,7 @@ export function App() {
   useEffect(() => {
     if (!isLiveJob) return;
     const jobId = bundle.job.id;
-    const wsUrl = engineUrl.replace(/^http/, "ws") + `/ws/jobs/${jobId}`;
+    const wsUrl = resolveWsUrl(engineUrl, `/ws/jobs/${jobId}`);
     const ws = new WebSocket(wsUrl);
 
     const refresh = () => {
@@ -103,17 +112,41 @@ export function App() {
   const handlePickFile = async () => {
     const picked = await pickNativeVideoFile();
     if (picked) {
-      setSourcePathInput(picked);
-      setStatusBanner(`Selected native file: ${picked}`);
-    } else {
-      setStatusBanner("Enter a local Windows file path (e.g. D:\\Videos\\film.mkv) in web mode.");
+      const cleaned = sanitizeLocalPath(picked);
+      setSourcePathInput(cleaned);
+      setStatusBanner(`Selected native file: ${cleaned}`);
+      return;
+    }
+    // In browser mode outside Tauri, open native browser file picker -> POST /jobs/upload
+    fileInputRef.current?.click();
+  };
+
+  const handleBrowserFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      setUploading(true);
+      setStatusBanner(`Uploading ${file.name} (${(file.size / 1e6).toFixed(1)} MB) to local sidecar...`);
+      const res = await uploadVideoFile(engineUrl, file);
+      setSourcePathInput(res.uploaded_path);
+      setStatusBanner(`Uploaded ${res.filename} -> ${res.uploaded_path}`);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : "Failed to upload video file");
+    } finally {
+      setUploading(false);
     }
   };
 
   const handleStartJob = async () => {
-    const cleanPath = sourcePathInput.trim();
+    const cleanPath = sanitizeLocalPath(sourcePathInput);
+    setSourcePathInput(cleanPath);
     if (!cleanPath) {
-      setStatusBanner("Provide a local media file path first.");
+      setStatusBanner("Provide or browse a local video file first.");
+      return;
+    }
+    if (lipsyncMode === "remote_t4" && !remoteWorkerUrl.trim()) {
+      setStatusBanner("Enter your Kaggle / Colab T4 trycloudflare.com URL before starting Remote T4 mode.");
       return;
     }
     try {
@@ -123,6 +156,8 @@ export function App() {
         source_language: "auto",
         target_language: targetLang,
         voice_mode: voiceMode,
+        lipsync_mode: lipsyncMode,
+        remote_worker_url: lipsyncMode === "remote_t4" ? remoteWorkerUrl.trim() : null,
       });
       const initial = await fetchJobStatus(engineUrl, created.job.id);
       setBundle(initial);
@@ -130,7 +165,9 @@ export function App() {
       setSelectedChunkIdx(0);
       setPlayheadSec(0);
       setPreviewCacheBust(Date.now());
-      setStatusBanner(`Running rolling dubbing pipeline (${voiceMode}) on job ${created.job.id}`);
+      setStatusBanner(
+        `Running dubbing (${voiceMode}, lipsync=${lipsyncMode}) on job ${created.job.id}`
+      );
     } catch (err) {
       setStatusBanner(err instanceof Error ? err.message : "Failed to start job");
     }
@@ -166,65 +203,123 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
+      {/* Hidden browser file picker for standard browser mode */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*,audio/*"
+        className="hidden"
+        onChange={(e) => void handleBrowserFileSelected(e)}
+      />
+
       {/* Studio Top Bar */}
       <header className="border-b border-zinc-800/90 bg-zinc-900/75 px-4 py-2.5 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-400">
-              <Sparkles className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm font-bold tracking-tight text-zinc-100">DubForge Studio</h1>
-                <Badge variant="emerald">₹0 Local-First</Badge>
-                <Badge variant={health ? "default" : "secondary"}>
-                  <Radio className="h-2.5 w-2.5" />
-                  {health ? `Sidecar Online (${health.sqlite_journal_mode.toUpperCase()})` : "Demo Preview Mode"}
-                </Badge>
+        <div className="mx-auto flex max-w-[1600px] flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-8 w-8 items-center justify-center rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-400">
+                <Sparkles className="h-4 w-4" />
               </div>
-              <p className="text-[11px] text-zinc-400">
-                Scene-Aware 4K Pass-Through · 3-Gate Dialogue Isolation · Global Speaker Bank
-              </p>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h1 className="text-sm font-bold tracking-tight text-zinc-100">DubForge Studio</h1>
+                  <Badge variant="emerald">₹0 Local-First</Badge>
+                  <Badge variant={health ? "default" : "secondary"}>
+                    <Radio className="h-2.5 w-2.5" />
+                    {health
+                      ? `Sidecar Online (${health.sqlite_journal_mode.toUpperCase()})`
+                      : "Demo Preview Mode"}
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-zinc-400">
+                  Scene-Aware 4K Pass-Through · 3-Gate Dialogue Isolation · Jawline Laplacian Lip-Sync
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={sourcePathInput}
+                onChange={(e) => setSourcePathInput(e.target.value)}
+                onBlur={() => setSourcePathInput((prev) => sanitizeLocalPath(prev))}
+                placeholder="Local video path (e.g. D:\Media\movie_4k.mkv) or Browse"
+                className="h-8 w-72 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-cyan-500 focus:outline-none"
+              />
+              <Button
+                variant="secondary"
+                size="default"
+                disabled={uploading}
+                onClick={() => void handlePickFile()}
+              >
+                {uploading ? (
+                  <Upload className="h-3.5 w-3.5 animate-pulse" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5" />
+                )}
+                {uploading ? "Uploading..." : "Browse"}
+              </Button>
+
+              <Button size="default" disabled={uploading} onClick={() => void handleStartJob()}>
+                <Play className="h-3.5 w-3.5" />
+                Process Video
+              </Button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={sourcePathInput}
-              onChange={(e) => setSourcePathInput(e.target.value)}
-              placeholder="Local video path (e.g. D:\Media\movie_4k.mkv)"
-              className="h-8 w-72 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-cyan-500 focus:outline-none"
-            />
-            <Button variant="secondary" size="default" onClick={() => void handlePickFile()}>
-              <FolderOpen className="h-3.5 w-3.5" />
-              Browse
-            </Button>
+          {/* Pipeline Controls Row */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/60 pt-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-medium text-zinc-400">Target:</span>
+              <Tabs value={targetLang} onValueChange={setTargetLang}>
+                <TabsList>
+                  <TabsTrigger value="hi">Hindi</TabsTrigger>
+                  <TabsTrigger value="kn">Kannada</TabsTrigger>
+                  <TabsTrigger value="te">Telugu</TabsTrigger>
+                  <TabsTrigger value="ta">Tamil</TabsTrigger>
+                  <TabsTrigger value="es">Spanish</TabsTrigger>
+                </TabsList>
+              </Tabs>
 
-            <Tabs value={targetLang} onValueChange={setTargetLang}>
-              <TabsList>
-                <TabsTrigger value="hi">Hindi</TabsTrigger>
-                <TabsTrigger value="kn">Kannada</TabsTrigger>
-                <TabsTrigger value="te">Telugu</TabsTrigger>
-                <TabsTrigger value="ta">Tamil</TabsTrigger>
-                <TabsTrigger value="es">Spanish</TabsTrigger>
-              </TabsList>
-            </Tabs>
+              <span className="ml-1 text-[11px] font-medium text-zinc-400">Voice:</span>
+              <Tabs
+                value={voiceMode}
+                onValueChange={(v) => setVoiceMode(v as "fast_cpu" | "cloned")}
+              >
+                <TabsList>
+                  <TabsTrigger value="fast_cpu">Fast CPU</TabsTrigger>
+                  <TabsTrigger value="cloned">Cloned</TabsTrigger>
+                </TabsList>
+              </Tabs>
+            </div>
 
-            <Tabs
-              value={voiceMode}
-              onValueChange={(v) => setVoiceMode(v as "fast_cpu" | "cloned")}
-            >
-              <TabsList>
-                <TabsTrigger value="fast_cpu">Fast CPU</TabsTrigger>
-                <TabsTrigger value="cloned">Cloned</TabsTrigger>
-              </TabsList>
-            </Tabs>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-medium text-zinc-400">Lip-Sync:</span>
+              <Tabs
+                value={lipsyncMode}
+                onValueChange={(v) => setLipsyncMode(v as LipSyncMode)}
+              >
+                <TabsList>
+                  <TabsTrigger value="off">Off (-c:v copy)</TabsTrigger>
+                  <TabsTrigger value="draft_musetalk">Draft 256</TabsTrigger>
+                  <TabsTrigger value="master_latentsync">Master 512</TabsTrigger>
+                  <TabsTrigger value="remote_t4">
+                    <Cloud className="mr-1 h-3 w-3" />
+                    T4 Worker
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
 
-            <Button size="default" onClick={() => void handleStartJob()}>
-              <Play className="h-3.5 w-3.5" />
-              Process Video
-            </Button>
+              {lipsyncMode === "remote_t4" && (
+                <input
+                  type="url"
+                  value={remoteWorkerUrl}
+                  onChange={(e) => setRemoteWorkerUrl(e.target.value)}
+                  placeholder="https://xxxx.trycloudflare.com"
+                  className="h-8 w-56 rounded-md border border-cyan-500/40 bg-zinc-950 px-2.5 text-xs text-cyan-100 placeholder:text-zinc-600 focus:border-cyan-400 focus:outline-none"
+                />
+              )}
+            </div>
           </div>
         </div>
       </header>

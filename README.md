@@ -57,14 +57,18 @@ DubForge/
 │       ├── translator.py       # CTranslate2 IndicTrans2-200M isochronous translator
 │       ├── voice_cloner.py     # Kokoro-82M INT8 / Qwen3-TTS + atempo + ducked mux
 │       ├── pipeline_runner.py  # Rolling progressive chunk worker + <3s line regen
-│       └── lipsync_compositor.py # FaceMesh gating + 4K Laplacian blend interface (M4)
+│       ├── remote_worker.py    # ₹0 Kaggle/Colab T4 cropped-face bridge client
+│       └── lipsync_compositor.py # MediaPipe/OpenCV gate + jawline 4K Laplacian blend
 ├── frontend/                   # React 19 + Vite + Tailwind v4 + shadcn/ui dark studio
 ├── src-tauri/                  # Tauri v2 desktop shell (com.pavans.dubforge)
+├── notebooks/
+│   └── dubforge_t4_worker.ipynb # Free Kaggle/Colab T4 remote GPU worker notebook
 ├── models/                     # Local ONNX/CTranslate2 weights directory (gitignored)
 └── scripts/
     ├── download_models.py      # Resumable HuggingFace/GitHub model downloader
     ├── verify_milestone1.py    # End-to-end Milestone 1 synthetic video verification
-    └── verify_milestone2.py    # End-to-end Milestone 2 real neural pipeline test
+    ├── verify_milestone2.py    # End-to-end Milestone 2 real neural pipeline test
+    └── verify_milestone3.py    # End-to-end Milestone 3 lip-sync + T4 worker test
 ```
 
 ---
@@ -94,8 +98,8 @@ python -u scripts/verify_milestone2.py
 
 ### 3. Start the Local Sidecar & Studio UI
 ```powershell
-# Terminal 1: FastAPI AI Sidecar (http://127.0.0.1:8420)
-python -m uvicorn engine.main:app --host 127.0.0.1 --port 8420
+# Terminal 1: FastAPI AI Sidecar (http://127.0.0.1:8000)
+python -m uvicorn engine.main:app --host 127.0.0.1 --port 8000
 
 # Terminal 2: React Studio Frontend (http://localhost:5173)
 cd frontend
@@ -114,6 +118,6 @@ cargo tauri dev
 
 - **Milestone 1 (Done — `v0.1-milestone1`):** Monorepo scaffold, SQLite WAL persistence & resume, lossless scene-aware video chunker, 3-Gate dialogue-only stem separator, global speaker bank extractor, FastAPI sidecar, Tauri v2 + React dark studio shell.
 - **Milestone 2 (Done — `v0.2-milestone2`):** Resumable model downloader (`download_models.py`), `faster-whisper` `int8` ASR, `CTranslate2` (`IndicTrans2-200M`) isochronous syllable-budgeted translation, `kokoro-onnx` multi-speaker synthesis + `atempo` lock + ducked mastering, rolling chunk worker, and `<3s` single-segment regeneration.
-- **Milestone 3 (Next):** Full zero-shot `Qwen3-TTS-0.6B` / `Indic-Parler-TTS` cloning preset & voice tuning controls.
+- **Milestone 3 (Done — `v0.3-milestone3`):** Active-speaker face-crop gating (`MediaPipe` / OpenCV MAR), Brahma jawline masking + 2-band 4K Laplacian blend (`off`, `draft_musetalk`, `master_latentsync`, `remote_t4`), streaming `/jobs/upload`, Vite `/api` proxy (`127.0.0.1:8000`), and ₹0 Kaggle/Colab T4 worker notebook.
 - **Milestone 4:** `MediaPipe FaceMesh` active-speaker gating, `BiSeNet` jawline blending, `MuseTalk 1.5` / `LatentSync 1.6` lip-sync, and optional free Colab/Kaggle T4 remote worker bridge.
 - **Milestone 5:** Live waveform scrubbing, segment re-dubbing, and packaged Windows `.msi` / `.exe` installer.

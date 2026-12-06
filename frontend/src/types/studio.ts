@@ -1,4 +1,5 @@
 export type SegmentType = "dialogue" | "singing" | "music" | "sfx" | "silence";
+export type LipSyncMode = "off" | "draft_musetalk" | "master_latentsync" | "remote_t4";
 
 export interface JobInfo {
   id: string;
@@ -39,7 +40,14 @@ export interface ChunkInfo {
   music_ratio: number;
   singing_locked_sec: number;
   checkpoint_stage: string;
-  metadata: Record<string, unknown>;
+  metadata: Record<string, unknown> & {
+    pass_through_ratio?: number;
+    active_frames?: number;
+    total_frames?: number;
+    lipsync_mode?: string;
+    detector_backend?: string;
+    compositor_backend?: string;
+  };
 }
 
 export interface SpeakerInfo {
