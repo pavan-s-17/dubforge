@@ -131,11 +131,16 @@ def main() -> None:
         assert results_ok[0].translated_text == "स्टूडियो में स्वागत है।"
         assert results_ok[0].backend.endswith("+gemini")
 
-        # 3. Verify AQ. Vertex AI Express auto-detection, quote/whitespace stripping & persistence
+        # 3. Verify AQ. Vertex AI Express auto-detection, quote/whitespace stripping & >=15s timeout guard
         with patch("google.genai.Client") as mock_cli:
             c0 = create_gemini_client('  "AQ.Ab8QuotedExpressKey1234"  ')
             assert c0 is not None
             mock_cli.assert_called_once_with(api_key="AQ.Ab8QuotedExpressKey1234")
+            mock_cli.reset_mock()
+            c_clamp = create_gemini_client("AQ.Ab8ShortTimeoutKey", timeout_ms=8000)
+            assert c_clamp is not None
+            passed_opts = mock_cli.call_args.kwargs.get("http_options")
+            assert passed_opts is not None and passed_opts.timeout == 15_000 and passed_opts.timeout >= 10_000, passed_opts
 
         with TestClient(app) as client:
             # Simulate AI Studio rejecting AQ. key with 400 INVALID_ARGUMENT, Vertex Express succeeding
@@ -166,6 +171,10 @@ def main() -> None:
                 assert "Vertex AI Express Mode" in td["message"]
                 assert any(not c.get("vertexai") for c in call_log)
                 assert any(c.get("vertexai") is True and c.get("api_key") == "AQ.Ab8ExpressKey9999" for c in call_log)
+                assert all(
+                    c.get("http_options") is not None and c["http_options"].timeout == 30_000
+                    for c in call_log
+                ), call_log
 
                 saved_json = json.loads((tmp_ws / "settings.json").read_text(encoding="utf-8"))
                 assert saved_json["use_vertexai"] is True
@@ -212,8 +221,11 @@ def main() -> None:
                 dlg_wav = fresh_ws / "dialogue.wav"
                 write_wav_pcm16(dlg_wav, np.zeros(16000, dtype=np.float32), 16000)
 
+                asr_calls: list[dict] = []
+
                 class _FakeAsrClient:
                     def __init__(self, **kwargs):
+                        asr_calls.append(kwargs)
                         self.vertexai = bool(kwargs.get("vertexai", False))
                         self.models = self
 
@@ -243,6 +255,10 @@ def main() -> None:
                     )
                 assert "seg_fallback_01" in asr_out
                 assert load_runtime_settings(asr_settings).use_vertexai is True
+                assert all(
+                    c.get("http_options") is not None and c["http_options"].timeout == 180_000
+                    for c in asr_calls
+                ), asr_calls
 
                 # 4. NEVER misroute 503 / 429 to Vertex AI + auto-retry (1.5s, 3.0s) & failover model
                 from engine.settings_store import execute_gemini_generation, verify_gemini_api_key
@@ -319,6 +335,11 @@ def main() -> None:
                         assert res_503 == {"seg_fallback_01": "स्टूडियो में जल्दी स्वागत है!"}
                         assert sleep_delays == [1.5, 3.0], f"Expected [1.5, 3.0] backoff, got {sleep_delays}"
                         assert all(not c.get("vertexai") for c in misroute_calls)
+                        assert all(
+                            c.get("http_options") is not None and c["http_options"].timeout >= 10_000
+                            for c in misroute_calls
+                        ), f"Found timeout < 10_000 ms in {misroute_calls}"
+                        assert misroute_calls[0]["http_options"].timeout == 90_000
 
                 # 5. If Vertex fallback returns 403 PERMISSION_DENIED, surface ORIGINAL AI Studio error
                 class _FakeVertex403Client:

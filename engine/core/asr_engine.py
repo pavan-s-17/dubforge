@@ -227,7 +227,7 @@ class ASREngine:
         target_language: str,
         api_key: str,
         gemini_model: str = DEFAULT_GEMINI_MODEL,
-        timeout_ms: int = 30000,
+        timeout_ms: int = 180_000,
     ) -> dict[str, _GeminiCinemaLine]:
         """
         Optional AI Studio Multimodal Cinema Audio Mode:

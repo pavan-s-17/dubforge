@@ -31,6 +31,7 @@ FALLBACK_FLASH_MODELS = [
     "gemini-2.0-flash",
 ]
 DEFAULT_RETRY_BACKOFFS: tuple[float, ...] = (1.5, 3.0)
+MIN_GEMINI_TIMEOUT_MS = 15_000
 
 _SETTINGS_LOCK = threading.Lock()
 _TESTED_VERTEXAI_CACHE: dict[str, bool] = {}
@@ -108,6 +109,8 @@ def _is_vertex_express_fallback_error(exc: Exception) -> bool:
         return False
 
     num_code, status, msg = _err_meta(exc)
+    if "DEADLINE" in msg and "API_KEY" not in msg and "API KEY" not in msg:
+        return False
     is_400_invalid_key = _has_http_code(num_code, msg, 400) and (
         "INVALID_ARGUMENT" in status
         or "INVALID_ARGUMENT" in msg
@@ -236,7 +239,8 @@ def create_gemini_client(
     if vertexai:
         kwargs["vertexai"] = True
     if timeout_ms is not None:
-        kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
+        safe_timeout_ms = max(int(timeout_ms), MIN_GEMINI_TIMEOUT_MS)
+        kwargs["http_options"] = types.HttpOptions(timeout=safe_timeout_ms)
     return genai.Client(**kwargs)
 
 
@@ -462,7 +466,7 @@ def fetch_live_gemini_models(
             clean_key,
             lambda client: list_gemini_models_from_client(client, raise_on_error=True),
             settings=settings,
-            timeout_ms=8000,
+            timeout_ms=30_000,
         )
         if models:
             return models, "live", used_vertex, None
@@ -508,7 +512,7 @@ def verify_gemini_api_key(
             _probe_model,
             settings=settings,
             use_vertexai=False,
-            timeout_ms=8000,
+            timeout_ms=30_000,
         )
         if settings is not None:
             save_runtime_settings(settings, use_vertexai=used_vertex)
@@ -528,7 +532,7 @@ def verify_gemini_api_key(
                     lambda client: list_gemini_models_from_client(client, raise_on_error=True),
                     settings=settings,
                     use_vertexai=False,
-                    timeout_ms=8000,
+                    timeout_ms=30_000,
                 )
                 if settings is not None:
                     save_runtime_settings(settings, use_vertexai=used_vertex)

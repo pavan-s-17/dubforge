@@ -539,7 +539,7 @@ class IsochronousTranslator:
         target_language: str,
         api_key: str,
         model: str = DEFAULT_GEMINI_MODEL,
-        timeout_ms: int = 18000,
+        timeout_ms: int = 90_000,
     ) -> dict[str, str]:
         """
         Optional Google AI Studio (Gemini Flash) dialogue & idiom refiner.
