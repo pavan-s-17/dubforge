@@ -1,4 +1,18 @@
-import { AudioWaveform, Cloud, Film, FolderOpen, Play, RotateCcw, Settings, ShieldCheck, Upload } from "lucide-react";
+import {
+  AudioWaveform,
+  Cloud,
+  Download,
+  Film,
+  FolderOpen,
+  Languages,
+  Loader2,
+  Play,
+  RotateCcw,
+  ScanSearch,
+  Settings,
+  ShieldCheck,
+  Upload,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ChunkProgressQueue } from "@/components/studio/ChunkProgressQueue";
@@ -9,8 +23,10 @@ import { WaveformTimelinePanel } from "@/components/studio/WaveformTimelinePanel
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { DEMO_STUDIO_BUNDLE } from "@/data/demoStudioState";
+import { createEmptyStudioBundle } from "@/data/demoStudioState";
 import {
+  analyzeVideoLanguages,
+  buildLocalMediaStreamUrl,
   createDubJob,
   DEFAULT_ENGINE_URL,
   fetchAIStudioSettings,
@@ -25,21 +41,50 @@ import {
   sanitizeLocalPath,
   uploadVideoFile,
 } from "@/lib/api";
-import type { AIStudioSettings, HealthStatus, JobBundle, LipSyncMode, SegmentInfo } from "@/types/studio";
+import { cn } from "@/lib/utils";
+import type {
+  AIStudioSettings,
+  HealthStatus,
+  JobBundle,
+  LanguageAnalysisResult,
+  LipSyncMode,
+  SegmentInfo,
+} from "@/types/studio";
+
+const BASE_SOURCE_LANG_OPTIONS: Array<{ code: string; label: string }> = [
+  { code: "auto", label: "AUTO" },
+  { code: "en", label: "EN · English" },
+  { code: "hi", label: "HI · Hindi" },
+  { code: "kn", label: "KN · Kannada" },
+  { code: "te", label: "TE · Telugu" },
+  { code: "ta", label: "TA · Tamil" },
+  { code: "ml", label: "ML · Malayalam" },
+  { code: "bn", label: "BN · Bengali" },
+  { code: "mr", label: "MR · Marathi" },
+  { code: "es", label: "ES · Spanish" },
+  { code: "fr", label: "FR · French" },
+  { code: "ja", label: "JA · Japanese" },
+];
 
 export function App() {
   const [engineUrl, setEngineUrl] = useState(DEFAULT_ENGINE_URL);
   const [health, setHealth] = useState<HealthStatus | null>(null);
-  const [bundle, setBundle] = useState<JobBundle>(DEMO_STUDIO_BUNDLE);
+  const [bundle, setBundle] = useState<JobBundle>(() => createEmptyStudioBundle(""));
   const [isLiveJob, setIsLiveJob] = useState(false);
 
   const [sourcePathInput, setSourcePathInput] = useState("");
-  const [targetLang, setTargetLang] = useState("hi");
+  const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null);
   const [sourceLang, setSourceLang] = useState("auto");
+  const [targetLang, setTargetLang] = useState("hi");
+  const [dubOnlySourceLang, setDubOnlySourceLang] = useState(true);
   const [voiceMode, setVoiceMode] = useState<"fast_cpu" | "cloned">("fast_cpu");
   const [lipsyncMode, setLipsyncMode] = useState<LipSyncMode>("off");
   const [remoteWorkerUrl, setRemoteWorkerUrl] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  const [scanningLangs, setScanningLangs] = useState(false);
+  const [langAnalysis, setLangAnalysis] = useState<LanguageAnalysisResult | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aiSettings, setAiSettings] = useState<AIStudioSettings>({
@@ -52,10 +97,9 @@ export function App() {
   });
 
   const [selectedChunkIdx, setSelectedChunkIdx] = useState(0);
-  const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(
-    DEMO_STUDIO_BUNDLE.segments[1]?.id ?? null
-  );
-  const [playheadSec, setPlayheadSec] = useState(2.5);
+  const [viewMode, setViewMode] = useState<"master" | "chunk">("chunk");
+  const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
+  const [playheadSec, setPlayheadSec] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [muteMuxedAudio, setMuteMuxedAudio] = useState(false);
   const [previewCacheBust, setPreviewCacheBust] = useState(1);
@@ -63,6 +107,21 @@ export function App() {
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+  const completedSwitchRef = useRef<string | null>(null);
+
+  const clearObjectPreviewUrl = () => {
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      clearObjectPreviewUrl();
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -84,19 +143,26 @@ export function App() {
             .catch(() => undefined);
           return fetchJobs(url).then((jobs) => {
             if (!active || jobs.length === 0) return;
-            const pausedOrActive = jobs.find(
-              (j) => j.status === "paused" || !["completed", "failed", "ready_for_dub"].includes(j.status)
-            );
-            if (pausedOrActive) {
-              return fetchJobStatus(url, pausedOrActive.id).then((loaded) => {
+            const candidate =
+              jobs.find(
+                (j) =>
+                  j.status === "paused" ||
+                  !["completed", "failed", "ready_for_dub"].includes(j.status)
+              ) ?? jobs.find((j) => j.status === "completed");
+            if (candidate) {
+              return fetchJobStatus(url, candidate.id).then((loaded) => {
                 if (!active) return;
                 setBundle(loaded);
                 setIsLiveJob(true);
                 setSourcePathInput(loaded.job.source_path);
+                if (loaded.job.status === "completed") {
+                  completedSwitchRef.current = loaded.job.id;
+                  setViewMode("master");
+                }
                 const msg =
                   loaded.status_message ||
                   loaded.job.config?.status_message ||
-                  `Recovered job ${loaded.job.id} (${loaded.job.status})`;
+                  `Loaded job ${loaded.job.id} (${loaded.job.status})`;
                 setLiveMessage(String(msg));
                 if (loaded.job.status === "paused") {
                   setStatusBanner(
@@ -116,7 +182,7 @@ export function App() {
 
   // Poll / subscribe via WebSocket when running a live job
   useEffect(() => {
-    if (!isLiveJob) return;
+    if (!isLiveJob || !bundle.job.id) return;
     const jobId = bundle.job.id;
     const wsUrl = resolveWsUrl(engineUrl, `/ws/jobs/${jobId}`);
     const ws = new WebSocket(wsUrl);
@@ -125,6 +191,12 @@ export function App() {
       fetchJobStatus(engineUrl, jobId)
         .then((fresh) => {
           setBundle(fresh);
+          if (fresh.job.status === "completed" && completedSwitchRef.current !== fresh.job.id) {
+            completedSwitchRef.current = fresh.job.id;
+            setViewMode("master");
+            setPlayheadSec(0);
+            setPreviewCacheBust(Date.now());
+          }
           const msg = fresh.status_message || fresh.job.config?.status_message;
           if (typeof msg === "string" && msg) {
             setLiveMessage(msg);
@@ -152,7 +224,13 @@ export function App() {
             },
           }));
         }
-        if (msg.event === "chunk_ready" || msg.event === "segment_regenerated" || msg.event === "job_completed") {
+        if (msg.event === "job_completed") {
+          completedSwitchRef.current = jobId;
+          setViewMode("master");
+          setPlayheadSec(0);
+          setPreviewCacheBust(Date.now());
+          refresh();
+        } else if (msg.event === "chunk_ready" || msg.event === "segment_regenerated") {
           setPreviewCacheBust(Date.now());
           refresh();
         } else if (
@@ -193,12 +271,88 @@ export function App() {
     [bundle.segments, playheadSec, selectedSegmentId]
   );
 
+  const sourceLangOptions = useMemo(() => {
+    const existingCodes = new Set(BASE_SOURCE_LANG_OPTIONS.map((o) => o.code));
+    const extras = (langAnalysis?.languages ?? [])
+      .filter((l) => !existingCodes.has(l.lang))
+      .map((l) => ({ code: l.lang, label: `${l.lang.toUpperCase()} · ${l.label}` }));
+    return [...BASE_SOURCE_LANG_OPTIONS, ...extras];
+  }, [langAnalysis]);
+
+  const runLanguageScan = async (targetPath: string, baseUrl = engineUrl) => {
+    const clean = sanitizeLocalPath(targetPath);
+    if (!clean) {
+      setStatusBanner("Select or enter a video file path first to scan languages.");
+      return;
+    }
+    setScanningLangs(true);
+    try {
+      const result = await analyzeVideoLanguages(baseUrl, clean, 8);
+      setLangAnalysis(result);
+      if (result.recommended_major_lang) {
+        setSourceLang(result.recommended_major_lang);
+      }
+      if (result.languages.length > 0) {
+        const summary = result.languages
+          .map((l) => `${l.label} ${Math.round(l.share * 100)}%`)
+          .join(", ");
+        setStatusBanner(
+          `Detected speech languages: ${summary}. Recommended major input: ${result.recommended_major_lang.toUpperCase()}.`
+        );
+      } else {
+        setStatusBanner("Scan finished — no clear spoken intervals detected; using AUTO.");
+      }
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : "Audio language scan failed");
+    } finally {
+      setScanningLangs(false);
+    }
+  };
+
+  const resetWorkspaceForNewMedia = (cleanPath: string, nextPreviewUrl: string | null) => {
+    setBundle(createEmptyStudioBundle(cleanPath));
+    setIsLiveJob(false);
+    completedSwitchRef.current = null;
+    setSelectedChunkIdx(0);
+    setSelectedSegmentId(null);
+    setViewMode("chunk");
+    setPlayheadSec(0);
+    setIsPlaying(false);
+    setLangAnalysis(null);
+    setLiveMessage(cleanPath ? "Source video loaded — ready to dub" : "");
+    setLocalPreviewUrl(nextPreviewUrl);
+  };
+
+  const handleFileObject = async (file: File) => {
+    clearObjectPreviewUrl();
+    const objectUrl = URL.createObjectURL(file);
+    blobUrlRef.current = objectUrl;
+    resetWorkspaceForNewMedia(file.name, objectUrl);
+
+    try {
+      setUploading(true);
+      setStatusBanner(`Uploading ${file.name} (${(file.size / 1e6).toFixed(1)} MB) to local sidecar...`);
+      const res = await uploadVideoFile(engineUrl, file);
+      setSourcePathInput(res.uploaded_path);
+      setBundle(createEmptyStudioBundle(res.uploaded_path));
+      setStatusBanner(`Loaded ${res.filename} — scanning spoken languages...`);
+      await runLanguageScan(res.uploaded_path, engineUrl);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : "Failed to upload video file");
+    } finally {
+      setUploading(false);
+    }
+  };
+
   const handlePickFile = async () => {
     const picked = await pickNativeVideoFile();
     if (picked) {
+      clearObjectPreviewUrl();
       const cleaned = sanitizeLocalPath(picked);
       setSourcePathInput(cleaned);
-      setStatusBanner(`Selected native file: ${cleaned}`);
+      resetWorkspaceForNewMedia(cleaned, buildLocalMediaStreamUrl(engineUrl, cleaned));
+      setStatusBanner(`Selected ${cleaned} — scanning spoken languages...`);
+      await runLanguageScan(cleaned, engineUrl);
       return;
     }
     fileInputRef.current?.click();
@@ -208,17 +362,7 @@ export function App() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    try {
-      setUploading(true);
-      setStatusBanner(`Uploading ${file.name} (${(file.size / 1e6).toFixed(1)} MB) to local sidecar...`);
-      const res = await uploadVideoFile(engineUrl, file);
-      setSourcePathInput(res.uploaded_path);
-      setStatusBanner(`Uploaded ${res.filename} -> ${res.uploaded_path}`);
-    } catch (err) {
-      setStatusBanner(err instanceof Error ? err.message : "Failed to upload video file");
-    } finally {
-      setUploading(false);
-    }
+    await handleFileObject(file);
   };
 
   const handleStartJob = async () => {
@@ -233,12 +377,16 @@ export function App() {
       return;
     }
     try {
+      clearObjectPreviewUrl();
+      setLocalPreviewUrl(null);
+      completedSwitchRef.current = null;
       setLiveMessage("Submitting job...");
       setStatusBanner("Submitting job to local FastAPI sidecar...");
       const created = await createDubJob(engineUrl, {
         source_path: cleanPath,
         source_language: sourceLang,
         target_language: targetLang,
+        dub_only_source_lang: dubOnlySourceLang,
         voice_mode: voiceMode,
         lipsync_mode: lipsyncMode,
         remote_worker_url: lipsyncMode === "remote_t4" ? remoteWorkerUrl.trim() : null,
@@ -246,12 +394,15 @@ export function App() {
       const initial = await fetchJobStatus(engineUrl, created.job.id);
       setBundle(initial);
       setIsLiveJob(true);
+      setViewMode("chunk");
       setSelectedChunkIdx(0);
       setPlayheadSec(0);
       setIsPlaying(false);
       setPreviewCacheBust(Date.now());
       setStatusBanner(
-        `Running dubbing (${voiceMode}, lipsync=${lipsyncMode}) on job ${created.job.id}`
+        `Running dubbing (${sourceLang.toUpperCase()} → ${targetLang.toUpperCase()}, ${
+          sourceLang !== "auto" && dubOnlySourceLang ? "Major-Lang Lock ON" : "All Dialogue"
+        }, lipsync=${lipsyncMode}) on job ${created.job.id}`
       );
     } catch (err) {
       setStatusBanner(err instanceof Error ? err.message : "Failed to start job");
@@ -285,7 +436,7 @@ export function App() {
           s.id === segmentId ? { ...s, translated_text: translatedText, status: "edited" } : s
         ),
       }));
-      setStatusBanner("Demo edit saved locally. Connect live Python sidecar to persist to SQLite WAL.");
+      setStatusBanner("Start processing a job before regenerating audio segments.");
       return;
     }
     const res = await regenerateSegment(engineUrl, segmentId, { translated_text: translatedText });
@@ -300,10 +451,35 @@ export function App() {
   };
 
   const isPausedJob = isLiveJob && bundle.job.status === "paused";
+  const isMasterReady = Boolean(
+    isLiveJob &&
+      bundle.job.id &&
+      (bundle.final_master_ready ||
+        bundle.job.final_master_ready ||
+        bundle.job.status === "completed")
+  );
   const aiPolishActive = Boolean(aiSettings.ai_studio_polish && aiSettings.has_api_key);
 
   return (
-    <div className="min-h-screen bg-[#0B0D10] text-[#E1E2EB] flex flex-col">
+    <div
+      className={cn(
+        "min-h-screen bg-[#0B0D10] text-[#E1E2EB] flex flex-col transition-colors",
+        isDraggingFile && "ring-2 ring-inset ring-[#06B6D4]"
+      )}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(true);
+      }}
+      onDragLeave={() => setIsDraggingFile(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(false);
+        const file = e.dataTransfer.files?.[0];
+        if (file) {
+          void handleFileObject(file);
+        }
+      }}
+    >
       <input
         ref={fileInputRef}
         type="file"
@@ -357,7 +533,7 @@ export function App() {
                   <span className={health ? "text-[#4EDEA3]" : "text-[#94A3B8]"}>
                     {health
                       ? `Sidecar Online (${health.sqlite_journal_mode.toUpperCase()})`
-                      : "Demo Preview"}
+                      : "Sidecar Offline"}
                   </span>
                 </div>
                 <button
@@ -382,8 +558,14 @@ export function App() {
                   type="text"
                   value={sourcePathInput}
                   onChange={(e) => setSourcePathInput(e.target.value)}
-                  onBlur={() => setSourcePathInput((prev) => sanitizeLocalPath(prev))}
-                  placeholder="D:\Media\movie_4k.mkv or Browse"
+                  onBlur={() => {
+                    const cleaned = sanitizeLocalPath(sourcePathInput);
+                    setSourcePathInput(cleaned);
+                    if (cleaned && !isLiveJob && !blobUrlRef.current) {
+                      setLocalPreviewUrl(buildLocalMediaStreamUrl(engineUrl, cleaned));
+                    }
+                  }}
+                  placeholder="Select or drop a video file to begin..."
                   className="h-7 w-64 bg-transparent px-2 font-mono text-[11px] text-[#E1E2EB] placeholder:text-[#64748B] focus:outline-none"
                 />
                 <button
@@ -422,6 +604,27 @@ export function App() {
                 <Play className="h-3.5 w-3.5" />
                 Process Video
               </Button>
+
+              {isMasterReady ? (
+                <a
+                  href={`${engineUrl}/jobs/${bundle.job.id}/output?download=1`}
+                  download="final_master_dubbed.mp4"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-[#10B981] bg-[#10B981] px-3 text-[11px] font-bold uppercase tracking-[0.03em] text-[#0B0D10] hover:bg-[#4EDEA3] glow-emerald transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export Master MP4
+                </a>
+              ) : (
+                <Button
+                  size="default"
+                  variant="secondary"
+                  disabled
+                  title="Completes once final_master_dubbed.mp4 is ready"
+                >
+                  <Download className="h-3.5 w-3.5 text-[#64748B]" />
+                  Export Master MP4
+                </Button>
+              )}
             </div>
           </div>
 
@@ -438,15 +641,48 @@ export function App() {
                   onChange={(e) => setSourceLang(e.target.value)}
                   className="bg-transparent font-mono text-[11px] text-[#E1E2EB] focus:outline-none cursor-pointer"
                 >
-                  <option value="auto" className="bg-[#13171E]">AUTO</option>
-                  <option value="en" className="bg-[#13171E]">EN</option>
-                  <option value="hi" className="bg-[#13171E]">HI</option>
-                  <option value="kn" className="bg-[#13171E]">KN</option>
-                  <option value="te" className="bg-[#13171E]">TE</option>
-                  <option value="ta" className="bg-[#13171E]">TA</option>
+                  {sourceLangOptions.map((opt) => (
+                    <option key={opt.code} value={opt.code} className="bg-[#13171E]">
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
                 <span className="font-mono text-[11px] text-[#06B6D4]">→</span>
               </div>
+
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={scanningLangs || !sourcePathInput.trim()}
+                onClick={() => void runLanguageScan(sourcePathInput)}
+                title="Sample Silero VAD speech intervals to detect all spoken languages"
+              >
+                {scanningLangs ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-[#4CD7F6]" />
+                ) : (
+                  <ScanSearch className="h-3 w-3 text-[#4CD7F6]" />
+                )}
+                {scanningLangs ? "Scanning..." : "Scan Audio"}
+              </Button>
+
+              {sourceLang !== "auto" && (
+                <button
+                  type="button"
+                  onClick={() => setDubOnlySourceLang((v) => !v)}
+                  title="Preserve secondary languages untouched while dubbing only the selected major language"
+                  className={cn(
+                    "inline-flex h-7 items-center gap-1 rounded-[4px] border px-2 font-mono text-[10px] uppercase tracking-[0.04em] transition-colors cursor-pointer",
+                    dubOnlySourceLang
+                      ? "border-[#8B5CF6]/60 bg-[#8B5CF6]/20 text-[#A78BFA]"
+                      : "border-[#242933] bg-[#0B0D10] text-[#94A3B8] hover:text-[#E1E2EB]"
+                  )}
+                >
+                  <Languages className="h-3 w-3" />
+                  {dubOnlySourceLang
+                    ? `Only ${sourceLang.toUpperCase()} Dubbed`
+                    : "Dub All Spoken"}
+                </button>
+              )}
 
               <Tabs value={targetLang} onValueChange={setTargetLang}>
                 <TabsList>
@@ -502,6 +738,40 @@ export function App() {
               )}
             </div>
           </div>
+
+          {/* Detected Multi-Language Telemetry Strip */}
+          {langAnalysis && langAnalysis.languages.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-[#242933] pt-1.5 text-[10px]">
+              <span className="font-mono uppercase tracking-[0.05em] text-[#94A3B8]">
+                Detected Speech ({langAnalysis.sampled_intervals} VAD intervals):
+              </span>
+              {langAnalysis.languages.map((item) => {
+                const isMajor = item.lang === langAnalysis.recommended_major_lang;
+                const isSelected = item.lang === sourceLang;
+                return (
+                  <button
+                    key={item.lang}
+                    type="button"
+                    onClick={() => setSourceLang(item.lang)}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-[3px] border px-2 py-0.5 font-mono transition-colors cursor-pointer tabular-nums",
+                      isSelected
+                        ? "border-[#06B6D4] bg-[#06B6D4]/20 text-[#4CD7F6]"
+                        : "border-[#242933] bg-[#0B0D10] text-[#94A3B8] hover:text-[#E1E2EB]"
+                    )}
+                  >
+                    <span>{item.label}</span>
+                    <span className="font-semibold">{Math.round(item.share * 100)}%</span>
+                    {isMajor && (
+                      <span className="rounded-[2px] bg-[#10B981]/20 px-1 text-[9px] text-[#4EDEA3]">
+                        MAJOR
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </header>
 
@@ -540,17 +810,26 @@ export function App() {
               activeSegment={activeSegment}
               engineUrl={engineUrl}
               isLiveJob={isLiveJob}
+              localPreviewUrl={localPreviewUrl}
+              finalMasterReady={bundle.final_master_ready}
+              viewMode={viewMode}
               playheadSec={playheadSec}
               isPlaying={isPlaying}
               muteMuxedAudio={muteMuxedAudio}
               previewCacheBust={previewCacheBust}
+              onSelectMasterView={() => {
+                setViewMode("master");
+                setPlayheadSec(0);
+              }}
               onSelectChunk={(idx) => {
                 setSelectedChunkIdx(idx);
+                setViewMode("chunk");
                 const c = bundle.chunks.find((ch) => ch.chunk_index === idx);
                 if (c) setPlayheadSec(c.start_sec);
               }}
               onPlayheadChange={setPlayheadSec}
               onPlayingChange={setIsPlaying}
+              onRequestBrowse={() => void handlePickFile()}
             />
           </div>
           <div className="lg:col-span-5">
@@ -558,8 +837,12 @@ export function App() {
               chunks={bundle.chunks}
               speakers={bundle.speakers}
               selectedChunkIdx={selectedChunkIdx}
+              engineUrl={engineUrl}
+              isLiveJob={isLiveJob}
+              previewCacheBust={previewCacheBust}
               onSelectChunk={(idx) => {
                 setSelectedChunkIdx(idx);
+                setViewMode("chunk");
                 const c = bundle.chunks.find((ch) => ch.chunk_index === idx);
                 if (c) setPlayheadSec(c.start_sec);
               }}

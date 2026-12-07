@@ -133,6 +133,7 @@ class SegmentRecord:
     tts_audio_path: str | None = None
     has_visible_face: bool = False
     lipsync_applied: bool = False
+    detected_lang: str = ""
     status: str = "detected"
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -257,6 +258,7 @@ class DatabaseManager:
                     tts_audio_path TEXT,
                     has_visible_face INTEGER NOT NULL DEFAULT 0,
                     lipsync_applied INTEGER NOT NULL DEFAULT 0,
+                    detected_lang TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'detected',
                     updated_at TEXT NOT NULL,
                     UNIQUE(job_id, chunk_index, segment_index)
@@ -272,6 +274,14 @@ class DatabaseManager:
                     ON segments(job_id, segment_type, skip_dub);
                 """
             )
+            seg_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(segments);").fetchall()
+            }
+            if "detected_lang" not in seg_cols:
+                conn.execute(
+                    "ALTER TABLE segments ADD COLUMN detected_lang TEXT NOT NULL DEFAULT '';"
+                )
 
     def get_journal_mode(self) -> str:
         """Return active SQLite journal mode (expected: 'wal')."""
@@ -614,8 +624,8 @@ class DatabaseManager:
                             segment_type, skip_dub, lock_reason, confidence,
                             source_text, translated_text, syllable_budget,
                             atempo_factor, tts_audio_path, has_visible_face,
-                            lipsync_applied, status, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            lipsync_applied, detected_lang, status, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             seg.id,
@@ -638,6 +648,7 @@ class DatabaseManager:
                             seg.tts_audio_path,
                             int(seg.has_visible_face),
                             int(seg.lipsync_applied),
+                            seg.detected_lang,
                             seg.status,
                             seg.updated_at,
                         ),
@@ -825,6 +836,11 @@ class DatabaseManager:
             tts_audio_path=row["tts_audio_path"],
             has_visible_face=bool(row["has_visible_face"]),
             lipsync_applied=bool(row["lipsync_applied"]),
+            detected_lang=(
+                str(row["detected_lang"])
+                if "detected_lang" in row.keys() and row["detected_lang"]
+                else ""
+            ),
             status=row["status"],
             updated_at=row["updated_at"],
         )

@@ -532,7 +532,11 @@ class VoiceCloner:
         mixed_pcm, mixed_sr = read_wav_float32(ducked_wav)
         if chunk.audio_path and Path(chunk.audio_path).exists():
             orig_pcm, orig_sr = read_wav_float32(Path(chunk.audio_path))
-            if orig_pcm.shape[1] == 1:
+            if orig_sr != mixed_sr and orig_pcm.size > 0:
+                ch0 = resample_mono(orig_pcm[:, 0], orig_sr, mixed_sr)
+                ch1 = resample_mono(orig_pcm[:, 1], orig_sr, mixed_sr) if orig_pcm.shape[1] > 1 else ch0
+                orig_pcm = np.stack([ch0, ch1], axis=1)
+            elif orig_pcm.shape[1] == 1:
                 orig_pcm = np.repeat(orig_pcm, 2, axis=1)
             if mixed_pcm.shape[1] == 1:
                 mixed_pcm = np.repeat(mixed_pcm, 2, axis=1)
@@ -569,36 +573,39 @@ class VoiceCloner:
         rendered_dir.mkdir(parents=True, exist_ok=True)
         out_video = rendered_dir / f"chunk_{chunk.chunk_index:04d}_dubbed{ext}"
 
-        run_media_cmd(
-            [
-                self.settings.ffmpeg_bin,
-                "-y",
-                "-nostdin",
-                "-v",
-                "error",
-                "-i",
-                str(src_video),
-                "-i",
-                str(master_wav),
-                "-i",
-                str(srt_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-map",
-                "2:s:0",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-c:s",
-                sub_codec,
-                str(out_video),
-            ]
-        )
+        mux_cmd = [
+            self.settings.ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(src_video),
+            "-i",
+            str(master_wav),
+            "-i",
+            str(srt_path),
+            "-map",
+            "0:v:0?",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "192k",
+            "-c:s",
+            sub_codec,
+        ]
+        if ext == ".mp4":
+            mux_cmd.extend(["-movflags", "+faststart"])
+        mux_cmd.append(str(out_video))
+        run_media_cmd(mux_cmd)
         return out_video
 
     def regenerate_single_segment(

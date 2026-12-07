@@ -1,5 +1,34 @@
 import type { JobBundle } from "@/types/studio";
 
+export function createEmptyStudioBundle(sourcePath = ""): JobBundle {
+  return {
+    job: {
+      id: "",
+      source_path: sourcePath,
+      source_language: "auto",
+      target_language: "hi",
+      status: "idle",
+      progress: 0,
+      duration_sec: 0,
+      width: 0,
+      height: 0,
+      fps: 0,
+      audio_sample_rate: 48000,
+      has_video: true,
+      output_path: null,
+      final_master_ready: false,
+      workspace_dir: "",
+      created_at: "",
+      updated_at: "",
+    },
+    final_master_ready: false,
+    status_message: sourcePath ? "Ready to scan & dub" : "Select or drop a video file to begin",
+    chunks: [],
+    speakers: [],
+    segments: [],
+  };
+}
+
 export const DEMO_STUDIO_BUNDLE: JobBundle = {
   job: {
     id: "demo-showcase",

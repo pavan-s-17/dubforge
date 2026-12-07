@@ -485,7 +485,9 @@ class SceneAwareChunker:
         if video_copy:
             cmd.extend(["-c", "copy"])
         else:
-            cmd.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"])
+            cmd.extend(["-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+        if output_path.suffix.lower() == ".mp4":
+            cmd.extend(["-movflags", "+faststart"])
         cmd.append(str(output_path))
 
         run_media_cmd(cmd)

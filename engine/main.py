@@ -45,6 +45,10 @@ class CreateJobRequest(BaseModel):
     video_path: str | None = Field(default=None, description="Alias for source_path")
     source_language: str = Field(default="auto", max_length=16)
     target_language: str = Field(default="hi", min_length=2, max_length=16)
+    dub_only_source_lang: bool = Field(
+        default=True,
+        description="When source_language is concrete (not 'auto'), lock secondary languages untouched",
+    )
     voice_mode: str = Field(default="fast_cpu", pattern="^(fast_cpu|cloned)$")
     lipsync_mode: str = Field(
         default="off",
@@ -54,6 +58,14 @@ class CreateJobRequest(BaseModel):
     min_chunk_sec: float | None = Field(default=None, ge=5.0, le=600.0)
     max_chunk_sec: float | None = Field(default=None, ge=10.0, le=900.0)
     auto_start: bool = Field(default=True)
+
+
+class AnalyzeLanguagesRequest(BaseModel):
+    """Payload for fast pre-dub multi-language distribution scanning."""
+
+    source_path: str | None = Field(default=None, description="Local path to input video/audio file")
+    video_path: str | None = Field(default=None, description="Alias for source_path")
+    max_samples: int = Field(default=8, ge=1, le=20)
 
 
 class RegenerateSegmentRequest(BaseModel):
@@ -360,6 +372,52 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             "size_bytes": total_bytes,
         }
 
+    @app.post("/jobs/analyze-languages")
+    async def analyze_languages(payload: AnalyzeLanguagesRequest) -> dict[str, Any]:
+        """Sample Silero VAD speech intervals and report detected language shares."""
+        cleaned_path = sanitize_local_path(payload.source_path or payload.video_path)
+        if not cleaned_path:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="source_path (or video_path) is required and cannot be empty.",
+            )
+        source = Path(cleaned_path)
+        if not source.exists() or not source.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Source file does not exist or is not a file: {cleaned_path}",
+            )
+        return await asyncio.to_thread(
+            coordinator.runner.asr.analyze_languages,
+            source,
+            payload.max_samples,
+        )
+
+    @app.get("/media/stream")
+    def stream_local_media(path: str = Query(..., min_length=1)) -> FileResponse:
+        """Byte-range stream a local media file for pre-dub preview in the browser."""
+        cleaned = sanitize_local_path(path)
+        target = Path(cleaned)
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Media file not found: {cleaned}")
+        allowed = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wav", ".mp3", ".m4a", ".aac", ".flac"}
+        ext = target.suffix.lower()
+        if ext not in allowed:
+            raise HTTPException(status_code=400, detail=f"Unsupported media extension: {ext}")
+        media_map = {
+            ".mkv": "video/x-matroska",
+            ".webm": "video/webm",
+            ".mov": "video/quicktime",
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+        }
+        return FileResponse(
+            path=str(target),
+            media_type=media_map.get(ext, "video/mp4"),
+            filename=target.name,
+            content_disposition_type="inline",
+        )
+
     @app.post("/jobs/create", status_code=status.HTTP_201_CREATED)
     async def create_job(payload: CreateJobRequest) -> dict[str, Any]:
         cleaned_path = sanitize_local_path(payload.source_path or payload.video_path)
@@ -398,6 +456,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             config={
                 "voice_mode": payload.voice_mode,
                 "lipsync_mode": payload.lipsync_mode,
+                "dub_only_source_lang": payload.dub_only_source_lang,
                 "remote_worker_url": (
                     sanitize_local_path(payload.remote_worker_url)
                     or load_runtime_settings(settings).remote_worker_url
@@ -421,7 +480,14 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
     @app.get("/jobs")
     def list_jobs() -> dict[str, Any]:
         jobs = db.list_jobs()
-        return {"jobs": [j.to_dict() for j in jobs]}
+        out = []
+        for j in jobs:
+            d = j.to_dict()
+            d["final_master_ready"] = bool(
+                j.status == "completed" and j.output_path and Path(j.output_path).exists()
+            )
+            out.append(d)
+        return {"jobs": out}
 
     @app.get("/jobs/{job_id}/status")
     def get_job_status(job_id: str) -> dict[str, Any]:
@@ -431,8 +497,14 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         chunks = db.get_chunks(job_id)
         speakers = db.get_speakers(job_id)
         segments = db.get_segments(job_id)
+        final_ready = bool(
+            job.status == "completed" and job.output_path and Path(job.output_path).exists()
+        )
+        job_dict = job.to_dict()
+        job_dict["final_master_ready"] = final_ready
         return {
-            "job": job.to_dict(),
+            "job": job_dict,
+            "final_master_ready": final_ready,
             "status_message": job.config.get("status_message", ""),
             "chunks": [c.to_dict() for c in chunks],
             "speakers": [s.to_dict() for s in speakers],
@@ -449,8 +521,25 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         coordinator.start_job(job_id, min_chunk_sec=min_c, max_chunk_sec=max_c)
         return {"status": "resuming", "job_id": job_id}
 
+    @app.get("/jobs/{job_id}/source")
+    def stream_source_video(job_id: str) -> FileResponse:
+        """Byte-range stream the original untouched source video for Master A/B comparison."""
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        src_path = Path(job.source_path)
+        if not src_path.exists():
+            raise HTTPException(status_code=404, detail="Original source file no longer on disk.")
+        media_type = "video/x-matroska" if src_path.suffix.lower() == ".mkv" else "video/mp4"
+        return FileResponse(
+            path=str(src_path),
+            media_type=media_type,
+            filename=src_path.name,
+            content_disposition_type="inline",
+        )
+
     @app.get("/jobs/{job_id}/output")
-    def download_final_output(job_id: str) -> FileResponse:
+    def download_final_output(job_id: str, download: bool = Query(default=False)) -> FileResponse:
         job = db.get_job(job_id)
         if not job or not job.output_path:
             raise HTTPException(status_code=404, detail=f"Output not found for job {job_id}")
@@ -458,28 +547,48 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         if not out_path.exists():
             raise HTTPException(status_code=404, detail="Final dubbed master not ready yet.")
         media_type = "video/x-matroska" if out_path.suffix.lower() == ".mkv" else "video/mp4"
-        return FileResponse(path=str(out_path), media_type=media_type, filename=out_path.name)
+        return FileResponse(
+            path=str(out_path),
+            media_type=media_type,
+            filename=out_path.name,
+            content_disposition_type="attachment" if download else "inline",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/jobs/{job_id}/chunks/{chunk_idx}/preview")
-    def preview_chunk(job_id: str, chunk_idx: int) -> FileResponse:
+    def preview_chunk(
+        job_id: str,
+        chunk_idx: int,
+        variant: str = Query(default="dubbed", pattern="^(dubbed|original)$"),
+        download: bool = Query(default=False),
+    ) -> FileResponse:
         chunk = db.get_chunk(job_id, chunk_idx)
         if not chunk:
             raise HTTPException(
                 status_code=404,
                 detail=f"Chunk {chunk_idx} not found for job {job_id}",
             )
-        target = (
-            Path(chunk.rendered_video_path)
-            if chunk.rendered_video_path and Path(chunk.rendered_video_path).exists()
-            else Path(chunk.video_path)
-        )
+        if variant == "original":
+            target = Path(chunk.video_path)
+        else:
+            target = (
+                Path(chunk.rendered_video_path)
+                if chunk.rendered_video_path and Path(chunk.rendered_video_path).exists()
+                else Path(chunk.video_path)
+            )
         if not target.exists():
             raise HTTPException(
                 status_code=404,
                 detail=f"Chunk video file missing on disk: {target}",
             )
         media_type = "video/x-matroska" if target.suffix.lower() == ".mkv" else "video/mp4"
-        return FileResponse(path=str(target), media_type=media_type, filename=target.name)
+        return FileResponse(
+            path=str(target),
+            media_type=media_type,
+            filename=target.name,
+            content_disposition_type="attachment" if download else "inline",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/jobs/{job_id}/chunks/{chunk_idx}/stems/{stem_name}")
     def get_chunk_stem(job_id: str, chunk_idx: int, stem_name: str) -> FileResponse:

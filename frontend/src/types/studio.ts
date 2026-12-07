@@ -15,6 +15,7 @@ export interface JobInfo {
   audio_sample_rate: number;
   has_video: boolean;
   output_path: string | null;
+  final_master_ready?: boolean;
   workspace_dir: string;
   config?: Record<string, unknown> & { status_message?: string };
   created_at: string;
@@ -84,7 +85,21 @@ export interface SegmentInfo {
   atempo_factor: number;
   has_visible_face: boolean;
   lipsync_applied: boolean;
+  detected_lang?: string;
   status: string;
+}
+
+export interface DetectedLanguageShare {
+  lang: string;
+  label: string;
+  share: number;
+}
+
+export interface LanguageAnalysisResult {
+  languages: DetectedLanguageShare[];
+  recommended_major_lang: string;
+  duration_sec: number;
+  sampled_intervals: number;
 }
 
 export interface HealthStatus {
@@ -127,6 +142,7 @@ export interface RemoteWorkerTestResult {
 
 export interface JobBundle {
   job: JobInfo;
+  final_master_ready?: boolean;
   status_message?: string;
   chunks: ChunkInfo[];
   speakers: SpeakerInfo[];

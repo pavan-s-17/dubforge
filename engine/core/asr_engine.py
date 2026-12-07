@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,7 +14,16 @@ from typing import Any, Callable
 import numpy as np
 
 from engine.config import DubForgeSettings
-from engine.core.media_utils import read_wav_float32, resample_mono, slice_audio, to_mono
+from engine.core.media_utils import (
+    detect_vad_intervals,
+    extract_wav,
+    probe_media,
+    read_wav_float32,
+    resample_mono,
+    run_media_cmd,
+    slice_audio,
+    to_mono,
+)
 from engine.core.speaker_bank import SpeakerBankBuilder
 from engine.core.translator import estimate_syllable_budget
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord, SpeakerRecord
@@ -66,7 +77,35 @@ _WHISPER_LANG_ALIASES: dict[str, str] = {
     "urdu": "ur",
     "spanish": "es",
     "french": "fr",
+    "german": "de",
     "japanese": "ja",
+    "korean": "ko",
+    "portuguese": "pt",
+    "italian": "it",
+    "chinese": "zh",
+}
+
+LANGUAGE_LABELS: dict[str, str] = {
+    "en": "English",
+    "hi": "Hindi",
+    "kn": "Kannada",
+    "te": "Telugu",
+    "ta": "Tamil",
+    "ml": "Malayalam",
+    "bn": "Bengali",
+    "mr": "Marathi",
+    "gu": "Gujarati",
+    "pa": "Punjabi",
+    "or": "Odia",
+    "ur": "Urdu",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "pt": "Portuguese",
+    "it": "Italian",
+    "zh": "Chinese",
 }
 
 
@@ -118,6 +157,157 @@ class ASREngine:
                 )
             return self._MODEL_CACHE[key], f"faster-whisper:{model_dir.name}:{compute_type}"
 
+    def analyze_languages(
+        self,
+        source_path: Path,
+        max_samples: int = 8,
+    ) -> dict[str, Any]:
+        """
+        Pre-dub language auto-scanner:
+        Samples active speech intervals (Silero VAD) from source_path and runs fast
+        Whisper language detection to report detected language shares & recommend major language.
+        """
+        media = probe_media(source_path, self.settings.ffprobe_bin)
+        if not media.has_audio or media.duration_sec <= 0.1:
+            return {
+                "languages": [],
+                "recommended_major_lang": "en",
+                "duration_sec": round(media.duration_sec, 3),
+                "sampled_intervals": 0,
+            }
+
+        model, _ = self._get_model()
+        silero_path = self.settings.model_path("silero_vad.onnx")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="dubforge_lang_scan_"))
+        try:
+            candidate_slices: list[tuple[float, np.ndarray]] = []
+            if media.duration_sec <= 120.0:
+                wav_path = tmp_dir / "full_16k.wav"
+                extract_wav(
+                    source_path,
+                    wav_path,
+                    sample_rate=16000,
+                    channels=1,
+                    ffmpeg_bin=self.settings.ffmpeg_bin,
+                )
+                pcm, _ = read_wav_float32(wav_path)
+                mono = to_mono(pcm)
+                ivs, _ = detect_vad_intervals(
+                    mono,
+                    sample_rate=16000,
+                    silero_onnx_path=silero_path,
+                    min_speech_sec=0.45,
+                    min_silence_sec=0.25,
+                )
+                for iv in ivs:
+                    seg_audio = slice_audio(mono, 16000, iv.start_sec, min(iv.end_sec, iv.start_sec + 12.0))
+                    if seg_audio.size >= 4000:
+                        candidate_slices.append((max(0.25, iv.end_sec - iv.start_sec), seg_audio))
+            else:
+                # Sample evenly distributed 25s windows across long movies so scan takes seconds
+                n_win = 4
+                for w_idx in range(n_win):
+                    start_t = max(
+                        0.0,
+                        (media.duration_sec - 25.0) * (w_idx / max(1, n_win - 1)),
+                    )
+                    win_wav = tmp_dir / f"win_{w_idx}.wav"
+                    run_media_cmd(
+                        [
+                            self.settings.ffmpeg_bin,
+                            "-y",
+                            "-nostdin",
+                            "-v",
+                            "error",
+                            "-ss",
+                            f"{start_t:.3f}",
+                            "-t",
+                            "25",
+                            "-i",
+                            str(source_path),
+                            "-vn",
+                            "-acodec",
+                            "pcm_s16le",
+                            "-ar",
+                            "16000",
+                            "-ac",
+                            "1",
+                            str(win_wav),
+                        ]
+                    )
+                    pcm, _ = read_wav_float32(win_wav)
+                    mono = to_mono(pcm)
+                    ivs, _ = detect_vad_intervals(
+                        mono,
+                        sample_rate=16000,
+                        silero_onnx_path=silero_path,
+                        min_speech_sec=0.45,
+                        min_silence_sec=0.25,
+                    )
+                    for iv in ivs:
+                        seg_audio = slice_audio(mono, 16000, iv.start_sec, min(iv.end_sec, iv.start_sec + 12.0))
+                        if seg_audio.size >= 4000:
+                            candidate_slices.append((max(0.25, iv.end_sec - iv.start_sec), seg_audio))
+
+            # Fall back to whole extracted 16k slice if VAD found sparse intervals
+            if not candidate_slices:
+                fallback_wav = tmp_dir / "fallback_16k.wav"
+                extract_wav(
+                    source_path,
+                    fallback_wav,
+                    sample_rate=16000,
+                    channels=1,
+                    ffmpeg_bin=self.settings.ffmpeg_bin,
+                )
+                pcm, _ = read_wav_float32(fallback_wav)
+                mono = to_mono(pcm)
+                if mono.size >= 3200:
+                    candidate_slices.append((min(15.0, len(mono) / 16000.0), mono[: 16000 * 15]))
+
+            if not candidate_slices:
+                return {
+                    "languages": [],
+                    "recommended_major_lang": "en",
+                    "duration_sec": round(media.duration_sec, 3),
+                    "sampled_intervals": 0,
+                }
+
+            # Pick evenly across time/duration while honoring max_samples budget
+            if len(candidate_slices) > max_samples:
+                step = len(candidate_slices) / float(max_samples)
+                picked = [candidate_slices[int(i * step)] for i in range(max_samples)]
+            else:
+                picked = candidate_slices
+
+            pad_samples = int(0.15 * 16000)
+            lang_weights: dict[str, float] = {}
+            for dur_sec, audio_slice in picked:
+                padded = np.pad(audio_slice, (pad_samples, pad_samples), mode="constant").astype(
+                    np.float32
+                )
+                raw_lang, prob, _ = model.detect_language(audio=padded)
+                norm = normalize_whisper_language(raw_lang)
+                lang_weights[norm] = lang_weights.get(norm, 0.0) + dur_sec * max(0.25, float(prob))
+
+            total_w = sum(lang_weights.values()) or 1.0
+            ordered = sorted(lang_weights.items(), key=lambda kv: kv[1], reverse=True)
+            languages = [
+                {
+                    "lang": code,
+                    "label": LANGUAGE_LABELS.get(code, code.upper()),
+                    "share": round(w / total_w, 3),
+                }
+                for code, w in ordered
+            ]
+            return {
+                "languages": languages,
+                "recommended_major_lang": languages[0]["lang"] if languages else "en",
+                "duration_sec": round(media.duration_sec, 3),
+                "sampled_intervals": len(picked),
+            }
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def transcribe_chunk(
         self,
         job_id: str,
@@ -129,6 +319,7 @@ class ASREngine:
         db: DatabaseManager,
         job_workspace: Path | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        dub_only_source_lang: bool = True,
     ) -> ASRChunkResult:
         """
         Transcribe unlocked dialogue segments in a chunk using faster-whisper INT8,
@@ -163,9 +354,12 @@ class ASREngine:
         pcm, sr = read_wav_float32(Path(chunk.dialogue_stem_path))
         dlg_16k = resample_mono(to_mono(pcm), sr, 16000)
 
-        lang_hint: str | None = (
-            None if source_language in ("", "auto", None) else source_language[:2].lower()
+        concrete_src = (
+            None
+            if source_language in ("", "auto", None)
+            else normalize_whisper_language(source_language)
         )
+        lang_hint: str | None = concrete_src
 
         lang_votes: dict[str, float] = {}
         words_by_segment: dict[str, list[dict[str, Any]]] = {}
@@ -185,10 +379,29 @@ class ASREngine:
                 np.float32
             )
 
+            # Check per-segment language before locking to lang_hint when selective major-lang dubbing is enabled
+            seg_transcribe_lang = lang_hint
+            locked_secondary = False
+            seg_dur = max(0.0, seg.chunk_end_sec - seg.chunk_start_sec)
+
+            if concrete_src is not None and dub_only_source_lang and seg_dur >= 0.65:
+                det_raw, det_lang_prob, _ = model.detect_language(audio=padded)
+                seg_det_norm = normalize_whisper_language(det_raw)
+                if seg_det_norm != concrete_src and float(det_lang_prob) >= 0.55:
+                    locked_secondary = True
+                    seg.detected_lang = seg_det_norm
+                    seg.skip_dub = True
+                    seg.lock_reason = "secondary_language_locked"
+                    seg.syllable_budget = 0
+                    seg.status = "locked"
+                    seg_transcribe_lang = seg_det_norm
+                else:
+                    seg.detected_lang = concrete_src
+
             wh_segments, info = model.transcribe(
                 padded,
-                language=lang_hint,
-                beam_size=4,
+                language=seg_transcribe_lang,
+                beam_size=2 if locked_secondary else 4,
                 vad_filter=False,  # Gate 3 Silero VAD + singing lock already filtered segments
                 word_timestamps=True,
                 condition_on_previous_text=False,
@@ -220,18 +433,25 @@ class ASREngine:
 
             full_text = " ".join(collected_texts).strip()
             det_lang = normalize_whisper_language(
-                getattr(info, "language", None) or (lang_hint or "en")
+                seg.detected_lang or getattr(info, "language", None) or (lang_hint or "en")
             )
             det_prob = float(getattr(info, "language_probability", 0.9))
             lang_votes[det_lang] = lang_votes.get(det_lang, 0.0) + det_prob * max(
                 0.2, seg.end_sec - seg.start_sec
             )
 
+            seg.detected_lang = det_lang
             seg.source_text = full_text
-            seg.syllable_budget = estimate_syllable_budget(
-                max(0.25, seg.end_sec - seg.start_sec), target_language
-            )
-            seg.status = "transcribed"
+            if locked_secondary:
+                seg.skip_dub = True
+                seg.lock_reason = "secondary_language_locked"
+                seg.status = "locked"
+                seg.syllable_budget = 0
+            else:
+                seg.syllable_budget = estimate_syllable_budget(
+                    max(0.25, seg.end_sec - seg.start_sec), target_language
+                )
+                seg.status = "transcribed"
             words_by_segment[seg.id] = seg_words
 
         # Persist updated segments & word timestamps metadata

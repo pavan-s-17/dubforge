@@ -1,4 +1,4 @@
-import { CheckCircle2, Cpu, FastForward, Layers, Music, PlayCircle, Users } from "lucide-react";
+import { CheckCircle2, Cpu, Download, FastForward, Layers, Music, PlayCircle, Users } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -11,6 +11,9 @@ interface ChunkProgressQueueProps {
   chunks: ChunkInfo[];
   speakers: SpeakerInfo[];
   selectedChunkIdx: number;
+  engineUrl?: string;
+  isLiveJob?: boolean;
+  previewCacheBust?: number;
   onSelectChunk: (chunkIdx: number) => void;
   jobProgress: number;
   statusMessage?: string;
@@ -22,7 +25,7 @@ function getChunkStagePercent(stage: string, isRendered: boolean): number {
   if (stage === "transcribed") return 65;
   if (stage === "diarized") return 55;
   if (stage === "separated") return 45;
-  if (stage === "split") return 15;
+  if (stage === "split" || stage === "chunked") return 15;
   return 0;
 }
 
@@ -30,6 +33,9 @@ export function ChunkProgressQueue({
   chunks,
   speakers,
   selectedChunkIdx,
+  engineUrl = "",
+  isLiveJob = false,
+  previewCacheBust = 1,
   onSelectChunk,
   jobProgress,
   statusMessage,
@@ -51,7 +57,7 @@ export function ChunkProgressQueue({
         <div className="rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2.5 py-2 space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-[11px]">
             <span className="truncate font-medium text-[#E1E2EB]">
-              {statusMessage || "SQLite WAL Checkpoint Pipeline"}
+              {statusMessage || "Select or drop a video file to begin"}
             </span>
             <span className="shrink-0 font-mono font-semibold text-[#4CD7F6] tabular-nums">
               {Math.round(jobProgress)}%
@@ -61,101 +67,130 @@ export function ChunkProgressQueue({
         </div>
 
         <ScrollArea className="h-[220px] pr-1.5">
-          <div className="space-y-1.5">
-            {chunks.map((chunk) => {
-              const isSelected = chunk.chunk_index === selectedChunkIdx;
-              const chunkPct = getChunkStagePercent(
-                chunk.checkpoint_stage,
-                Boolean(chunk.rendered_video_path)
-              );
-              const isDone = chunk.checkpoint_stage === "completed" || Boolean(chunk.rendered_video_path);
+          {chunks.length === 0 ? (
+            <div className="flex h-[200px] items-center justify-center rounded-[4px] border border-dashed border-[#242933] bg-[#0B0D10]/70 px-4 text-center text-[11px] text-[#64748B]">
+              Scene-aware chunks and per-part MP4 downloads will appear here once processing starts.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {chunks.map((chunk) => {
+                const isSelected = chunk.chunk_index === selectedChunkIdx;
+                const chunkPct = getChunkStagePercent(
+                  chunk.checkpoint_stage,
+                  Boolean(chunk.rendered_video_path)
+                );
+                const isDone =
+                  chunk.checkpoint_stage === "completed" || Boolean(chunk.rendered_video_path);
 
-              return (
-                <button
-                  key={chunk.chunk_index}
-                  type="button"
-                  onClick={() => onSelectChunk(chunk.chunk_index)}
-                  className={cn(
-                    "w-full rounded-[4px] border p-2 text-left transition-colors cursor-pointer",
-                    isSelected
-                      ? "border-[#06B6D4]/70 bg-[#181C24] glow-cyan"
-                      : "border-[#242933] bg-[#0B0D10] hover:border-[#3D494C] hover:bg-[#181C24]/70"
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <PlayCircle
-                        className={cn(
-                          "h-3.5 w-3.5 shrink-0",
-                          isSelected ? "text-[#4CD7F6]" : "text-[#94A3B8]"
+                return (
+                  <div
+                    key={chunk.chunk_index}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onSelectChunk(chunk.chunk_index)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectChunk(chunk.chunk_index);
+                      }
+                    }}
+                    className={cn(
+                      "w-full rounded-[4px] border p-2 text-left transition-colors cursor-pointer",
+                      isSelected
+                        ? "border-[#06B6D4]/70 bg-[#181C24] glow-cyan"
+                        : "border-[#242933] bg-[#0B0D10] hover:border-[#3D494C] hover:bg-[#181C24]/70"
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <PlayCircle
+                          className={cn(
+                            "h-3.5 w-3.5 shrink-0",
+                            isSelected ? "text-[#4CD7F6]" : "text-[#94A3B8]"
+                          )}
+                        />
+                        <span
+                          className={cn(
+                            "text-[11px] font-semibold tracking-[0.02em]",
+                            isSelected ? "text-[#4CD7F6]" : "text-[#E1E2EB]"
+                          )}
+                        >
+                          Chunk {String(chunk.chunk_index + 1).padStart(2, "0")}
+                        </span>
+                        <span className="truncate font-mono text-[10px] text-[#94A3B8] tabular-nums">
+                          {formatTimecode(chunk.start_sec)} – {formatTimecode(chunk.end_sec)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <Badge variant={isDone ? "emerald" : "default"}>
+                          <CheckCircle2 className="h-2.5 w-2.5" />
+                          {chunk.rendered_video_path ? "Playable" : chunk.checkpoint_stage}
+                        </Badge>
+
+                        {isLiveJob && engineUrl && chunk.rendered_video_path && (
+                          <a
+                            href={`${engineUrl}/jobs/${chunk.job_id}/chunks/${chunk.chunk_index}/preview?download=1&t=${previewCacheBust}`}
+                            download={`chunk_${chunk.chunk_index + 1}_dubbed.mp4`}
+                            onClick={(e) => e.stopPropagation()}
+                            title={`Download Chunk #${chunk.chunk_index + 1} Dubbed MP4`}
+                            className="inline-flex h-5 w-5 items-center justify-center rounded-[3px] border border-[#10B981]/50 bg-[#10B981]/15 text-[#4EDEA3] hover:bg-[#10B981]/30 transition-colors"
+                          >
+                            <Download className="h-3 w-3" />
+                          </a>
                         )}
-                      />
-                      <span
-                        className={cn(
-                          "text-[11px] font-semibold tracking-[0.02em]",
-                          isSelected ? "text-[#4CD7F6]" : "text-[#E1E2EB]"
-                        )}
-                      >
-                        Chunk {String(chunk.chunk_index + 1).padStart(2, "0")}
-                      </span>
-                      <span className="truncate font-mono text-[10px] text-[#94A3B8] tabular-nums">
-                        {formatTimecode(chunk.start_sec)} – {formatTimecode(chunk.end_sec)}
-                      </span>
+                      </div>
                     </div>
-                    <Badge variant={isDone ? "emerald" : "default"}>
-                      <CheckCircle2 className="h-2.5 w-2.5" />
-                      {chunk.rendered_video_path ? "Playable" : chunk.checkpoint_stage}
-                    </Badge>
-                  </div>
 
-                  {/* Per-chunk mini bar */}
-                  <div className="my-1.5 h-1 w-full overflow-hidden rounded-[2px] bg-[#181C24]">
-                    <div
-                      className={cn(
-                        "h-full transition-all duration-300",
-                        isDone ? "bg-[#10B981]" : "bg-[#06B6D4]"
-                      )}
-                      style={{ width: `${chunkPct}%` }}
-                    />
-                  </div>
+                    {/* Per-chunk mini bar */}
+                    <div className="my-1.5 h-1 w-full overflow-hidden rounded-[2px] bg-[#181C24]">
+                      <div
+                        className={cn(
+                          "h-full transition-all duration-300",
+                          isDone ? "bg-[#10B981]" : "bg-[#06B6D4]"
+                        )}
+                        style={{ width: `${chunkPct}%` }}
+                      />
+                    </div>
 
-                  <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                    {chunk.bypass_stem_sep ? (
-                      <Badge variant="emerald">
-                        <FastForward className="h-2.5 w-2.5" />
-                        Gate-1 Bypass
-                      </Badge>
-                    ) : (
-                      <Badge variant="secondary">
-                        <Cpu className="h-2.5 w-2.5" />
-                        3-Stem Split
-                      </Badge>
-                    )}
-                    <Badge variant="secondary" className="tabular-nums">
-                      Dialogue {Math.round(chunk.speech_ratio * 100)}%
-                    </Badge>
-                    {chunk.singing_locked_sec > 0 && (
-                      <Badge variant="amber" className="tabular-nums">
-                        <Music className="h-2.5 w-2.5" />
-                        {chunk.singing_locked_sec.toFixed(1)}s Locked
-                      </Badge>
-                    )}
-                    {typeof chunk.metadata?.pass_through_ratio === "number" && (
-                      <Badge variant="emerald" className="tabular-nums">
-                        4K Pass {Math.round(chunk.metadata.pass_through_ratio * 100)}%
-                      </Badge>
-                    )}
-                    {typeof chunk.metadata?.active_frames === "number" &&
-                      typeof chunk.metadata?.total_frames === "number" && (
-                        <Badge variant="secondary" className="tabular-nums">
-                          {chunk.metadata.active_frames}/{chunk.metadata.total_frames}f Sync
+                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                      {chunk.bypass_stem_sep ? (
+                        <Badge variant="emerald">
+                          <FastForward className="h-2.5 w-2.5" />
+                          Gate-1 Bypass
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary">
+                          <Cpu className="h-2.5 w-2.5" />
+                          3-Stem Split
                         </Badge>
                       )}
+                      <Badge variant="secondary" className="tabular-nums">
+                        Dialogue {Math.round(chunk.speech_ratio * 100)}%
+                      </Badge>
+                      {chunk.singing_locked_sec > 0 && (
+                        <Badge variant="amber" className="tabular-nums">
+                          <Music className="h-2.5 w-2.5" />
+                          {chunk.singing_locked_sec.toFixed(1)}s Locked
+                        </Badge>
+                      )}
+                      {typeof chunk.metadata?.pass_through_ratio === "number" && (
+                        <Badge variant="emerald" className="tabular-nums">
+                          4K Pass {Math.round(chunk.metadata.pass_through_ratio * 100)}%
+                        </Badge>
+                      )}
+                      {typeof chunk.metadata?.active_frames === "number" &&
+                        typeof chunk.metadata?.total_frames === "number" && (
+                          <Badge variant="secondary" className="tabular-nums">
+                            {chunk.metadata.active_frames}/{chunk.metadata.total_frames}f Sync
+                          </Badge>
+                        )}
+                    </div>
                   </div>
-                </button>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </ScrollArea>
 
         {/* Global Speaker Bank Pills */}

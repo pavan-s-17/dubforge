@@ -4,6 +4,7 @@ import type {
   HealthStatus,
   JobBundle,
   JobInfo,
+  LanguageAnalysisResult,
   LipSyncMode,
   RemoteWorkerTestResult,
   SegmentInfo,
@@ -91,6 +92,7 @@ export async function createDubJob(
     source_path: string;
     source_language: string;
     target_language: string;
+    dub_only_source_lang?: boolean;
     voice_mode?: "fast_cpu" | "cloned";
     lipsync_mode?: LipSyncMode;
     remote_worker_url?: string | null;
@@ -214,6 +216,37 @@ export async function testAIStudioKey(
     throw new Error(err || `AI Studio test failed (${res.status})`);
   }
   return (await res.json()) as AIStudioTestResult;
+}
+
+export async function analyzeVideoLanguages(
+  baseUrl: string,
+  sourcePath: string,
+  maxSamples = 8
+): Promise<LanguageAnalysisResult> {
+  const res = await fetch(`${baseUrl}/jobs/analyze-languages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      source_path: sanitizeLocalPath(sourcePath),
+      max_samples: maxSamples,
+    }),
+  });
+  if (!res.ok) {
+    let message = `Language scan failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) message = body.detail;
+    } catch {
+      const txt = await res.text();
+      if (txt) message = txt;
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as LanguageAnalysisResult;
+}
+
+export function buildLocalMediaStreamUrl(baseUrl: string, localPath: string): string {
+  return `${baseUrl}/media/stream?path=${encodeURIComponent(sanitizeLocalPath(localPath))}`;
 }
 
 export async function testRemoteWorker(

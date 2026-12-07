@@ -273,6 +273,7 @@ class RollingPipelineRunner:
                         self.db,
                         job_ws,
                         on_asr_step,
+                        bool(job.config.get("dub_only_source_lang", True)),
                     )
                     if detected_source_lang in ("", "auto") and asr_res.detected_language:
                         detected_source_lang = asr_res.detected_language
