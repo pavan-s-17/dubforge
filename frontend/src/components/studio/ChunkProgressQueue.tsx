@@ -229,6 +229,7 @@ export function ChunkProgressQueue({
                       )}
                     >
                       {spk.display_name || spk.speaker_label}
+                      {spk.gender === "male" ? " · ♂" : spk.gender === "female" ? " · ♀" : ""}
                     </div>
                     <div className="font-mono text-[10px] text-[#94A3B8] tabular-nums">
                       {Math.round(spk.pitch_median_hz)}Hz · {spk.snr_db.toFixed(0)}dB SNR

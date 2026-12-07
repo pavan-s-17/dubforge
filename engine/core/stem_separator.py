@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import csv
 import logging
+import shutil
+import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,7 +69,10 @@ class ChunkSeparationResult:
 
 
 class ThreeGateStemSeparator:
-    """Isolates spoken dialogue while strictly locking songs, BGM, and fight SFX."""
+    """Isolates spoken dialogue via MDX-Net ONNX while locking songs, BGM, and fight SFX."""
+
+    _MDX_LOCK = threading.Lock()
+    _MDX_SESSION_CACHE: dict[str, Any] = {}
 
     def __init__(self, settings: DubForgeSettings) -> None:
         self.settings = settings
@@ -206,9 +212,17 @@ class ThreeGateStemSeparator:
                 write_wav_pcm16(dialogue_path, dialogue, sample_rate)
                 write_wav_pcm16(music_path, music, sample_rate)
                 write_wav_pcm16(effects_path, effects, sample_rate)
-                return dialogue_path, music_path, effects_path, f"onnx:{onnx_model.name}"
+                return dialogue_path, music_path, effects_path, f"mdx_net_onnx:{onnx_model.name}"
             except Exception as exc:
-                logger.warning("ONNX stem separation failed (%s); falling back to DSP.", exc)
+                logger.warning("ONNX neural stem separation failed (%s); checking audio-separator.", exc)
+
+        sep_res = self._try_audio_separator_pkg(arr, sample_rate)
+        if sep_res is not None:
+            dialogue, music, effects, sep_tag = sep_res
+            write_wav_pcm16(dialogue_path, dialogue, sample_rate)
+            write_wav_pcm16(music_path, music, sample_rate)
+            write_wav_pcm16(effects_path, effects, sample_rate)
+            return dialogue_path, music_path, effects_path, sep_tag
 
         dialogue, music, effects = self._separate_stems_dsp(arr, sample_rate)
         write_wav_pcm16(dialogue_path, dialogue, sample_rate)
@@ -217,36 +231,200 @@ class ThreeGateStemSeparator:
         return dialogue_path, music_path, effects_path, "dsp_mid_side_hpss_wiener"
 
     def _find_stem_onnx_model(self) -> Path | None:
-        for name in ("roformer_vocals.onnx", "bs_roformer.onnx", "mdx_net_vocals.onnx"):
-            candidate = self.settings.model_path(name)
-            if candidate.exists():
-                return candidate
+        stems_dir = self.settings.models_dir / "stems"
+        preferred = [
+            stems_dir / "UVR-MDX-NET-Voc_FT.onnx",
+            stems_dir / "Kim_Vocal_2.onnx",
+            self.settings.model_path("roformer_vocals.onnx"),
+            self.settings.model_path("bs_roformer.onnx"),
+            self.settings.model_path("mdx_net_vocals.onnx"),
+        ]
+        for cand in preferred:
+            if cand.exists():
+                return cand
+        if stems_dir.exists():
+            any_onnx = sorted(stems_dir.glob("*.onnx"))
+            if any_onnx:
+                return any_onnx[0]
         return None
+
+    def _get_mdx_session(self, model_path: Path) -> "ort.InferenceSession":
+        key = str(model_path.resolve())
+        with self._MDX_LOCK:
+            if key not in self._MDX_SESSION_CACHE:
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = max(2, self.settings.cpu_threads)
+                providers = [
+                    p
+                    for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
+                    if p in ort.get_available_providers()
+                ] or ["CPUExecutionProvider"]
+                logger.info("Loading neural vocal separator ONNX: %s (%s)", model_path.name, providers[0])
+                self._MDX_SESSION_CACHE[key] = ort.InferenceSession(
+                    key, sess_options=opts, providers=providers
+                )
+            return self._MDX_SESSION_CACHE[key]
+
+    def _try_audio_separator_pkg(
+        self, audio: np.ndarray, sample_rate: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str] | None:
+        """Optional fallback to python `audio-separator` package if installed in environment."""
+        try:
+            from audio_separator.separator import Separator  # type: ignore
+        except ImportError:
+            return None
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="dubforge_audio_sep_"))
+        try:
+            in_wav = tmp_dir / "mix_in.wav"
+            write_wav_pcm16(in_wav, audio, sample_rate)
+            stems_dir = self.settings.models_dir / "stems"
+            stems_dir.mkdir(parents=True, exist_ok=True)
+            sep = Separator(
+                model_file_dir=str(stems_dir),
+                output_dir=str(tmp_dir),
+                output_format="WAV",
+            )
+            sep.load_model(model_filename="UVR-MDX-NET-Voc_FT.onnx")
+            files = sep.separate(str(in_wav))
+            voc_file = next((tmp_dir / Path(f).name for f in files if "vocals" in str(f).lower()), None)
+            inst_file = next((tmp_dir / Path(f).name for f in files if "instrumental" in str(f).lower()), None)
+            if not voc_file or not voc_file.exists():
+                return None
+            voc_pcm, v_sr = read_wav_float32(voc_file)
+            if v_sr != sample_rate:
+                c0 = resample_mono(voc_pcm[:, 0], v_sr, sample_rate)
+                c1 = resample_mono(voc_pcm[:, 1], v_sr, sample_rate) if voc_pcm.shape[1] > 1 else c0
+                voc_pcm = np.stack([c0, c1], axis=1)
+            n = min(audio.shape[0], voc_pcm.shape[0])
+            stereo = np.repeat(audio[:n], 2, axis=1) if audio.shape[1] == 1 else audio[:n, :2]
+            voc_stereo = np.repeat(voc_pcm[:n], 2, axis=1) if voc_pcm.shape[1] == 1 else voc_pcm[:n, :2]
+            if inst_file and inst_file.exists():
+                inst_pcm, i_sr = read_wav_float32(inst_file)
+                if i_sr != sample_rate:
+                    c0 = resample_mono(inst_pcm[:, 0], i_sr, sample_rate)
+                    c1 = resample_mono(inst_pcm[:, 1], i_sr, sample_rate) if inst_pcm.shape[1] > 1 else c0
+                    inst_pcm = np.stack([c0, c1], axis=1)
+                residual = np.repeat(inst_pcm[:n], 2, axis=1) if inst_pcm.shape[1] == 1 else inst_pcm[:n, :2]
+            else:
+                residual = stereo - voc_stereo
+            music, effects = self._split_residual_music_effects(residual, sample_rate)
+            return voc_stereo, music, effects, "audio_separator:UVR-MDX-NET-Voc_FT.onnx"
+        except Exception as exc:
+            logger.debug("audio-separator package fallback skipped: %s", exc)
+            return None
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def _separate_stems_onnx(
         self, audio: np.ndarray, sample_rate: int, model_path: Path
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Run overlap-add ONNX vocal extraction and split residual into music + effects."""
-        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        """Run neural MDX-Net STFT or time-domain ONNX vocal separation + residual HPSS split."""
+        session = self._get_mdx_session(model_path)
         inp = session.get_inputs()[0]
         inp_shape = inp.shape
 
-        # Stereo conversion for standard MDX/RoFormer models
-        if audio.shape[1] == 1:
-            stereo = np.repeat(audio, 2, axis=1)
+        # Normalize to stereo 44.1 kHz for trained UVR MDX-Net frequency bins
+        target_sr = 44100 if len(inp_shape) == 4 else sample_rate
+        if sample_rate != target_sr and audio.size > 0:
+            c0 = resample_mono(audio[:, 0], sample_rate, target_sr)
+            c1 = resample_mono(audio[:, 1], sample_rate, target_sr) if audio.shape[1] > 1 else c0
+            work_stereo = np.stack([c0, c1], axis=1).astype(np.float32)
         else:
-            stereo = audio[:, :2]
+            work_stereo = (
+                np.repeat(audio, 2, axis=1) if audio.shape[1] == 1 else audio[:, :2]
+            ).astype(np.float32)
 
-        # Standard MDX-Net STFT tensor input [batch, 4, F, T] or time-domain [batch, 2, samples]
-        if len(inp_shape) == 3:
+        if len(inp_shape) == 4:
+            # 4D MDX-Net STFT tensor: [batch, 4, dim_f, dim_t] (e.g. [batch, 4, 3072, 256])
+            dim_f = int(inp_shape[2]) if isinstance(inp_shape[2], int) else 3072
+            dim_t = int(inp_shape[3]) if isinstance(inp_shape[3], int) else 256
+            n_fft = dim_f * 2
+            n_bins = n_fft // 2 + 1
+            hop = 1024
+            win = np.hanning(n_fft).astype(np.float32)
+            win2 = win * win
+            pad_half = n_fft // 2
+            chunk_samples = hop * (dim_t - 1)
+            step = max(hop, chunk_samples // 2)
+
+            total_len = work_stereo.shape[0]
+            out_vocals = np.zeros((total_len, 2), dtype=np.float32)
+            out_weights = np.zeros((total_len, 1), dtype=np.float32)
+            overlap_win = np.hanning(chunk_samples).astype(np.float32)[:, np.newaxis]
+
+            def _istft_segment(S: np.ndarray) -> np.ndarray:
+                frames_t = np.fft.irfft(S.T, n=n_fft, axis=1).astype(np.float32) * win
+                buf_len = (dim_t - 1) * hop + n_fft
+                y = np.zeros(buf_len, dtype=np.float32)
+                ws = np.zeros(buf_len, dtype=np.float32)
+                for fi in range(dim_t):
+                    pos = fi * hop
+                    y[pos : pos + n_fft] += frames_t[fi]
+                    ws[pos : pos + n_fft] += win2
+                y = y / np.maximum(ws, 1e-8)
+                return y[pad_half : pad_half + chunk_samples]
+
+            for start in range(0, max(1, total_len), step):
+                end = min(total_len, start + chunk_samples)
+                seg = work_stereo[start:end]
+                orig_len = seg.shape[0]
+                if orig_len < chunk_samples:
+                    seg = np.pad(seg, ((0, chunk_samples - orig_len), (0, 0)))
+
+                padded = np.pad(seg, ((pad_half, pad_half), (0, 0)), mode="reflect")
+                fl = (
+                    np.lib.stride_tricks.sliding_window_view(padded[:, 0], n_fft)[::hop][:dim_t]
+                    * win
+                )
+                fr = (
+                    np.lib.stride_tricks.sliding_window_view(padded[:, 1], n_fft)[::hop][:dim_t]
+                    * win
+                )
+                sl = np.fft.rfft(fl, axis=1).T[:dim_f, :]
+                sr_spec = np.fft.rfft(fr, axis=1).T[:dim_f, :]
+                x = np.stack([sl.real, sl.imag, sr_spec.real, sr_spec.imag], axis=0)[
+                    np.newaxis, :, :, :
+                ].astype(np.float32)
+                pred = session.run(None, {inp.name: x})[0][0]
+
+                cplx_l = np.zeros((n_bins, dim_t), dtype=np.complex64)
+                cplx_r = np.zeros((n_bins, dim_t), dtype=np.complex64)
+                cplx_l[:dim_f, :] = pred[0] + 1j * pred[1]
+                cplx_r[:dim_f, :] = pred[2] + 1j * pred[3]
+                voc_seg = np.stack([_istft_segment(cplx_l), _istft_segment(cplx_r)], axis=1)
+
+                w_slice = overlap_win[:orig_len]
+                # Keep full unity weights near boundaries when only 1 window covers edges
+                if start == 0:
+                    w_slice = np.maximum(w_slice, overlap_win[chunk_samples // 2 : chunk_samples // 2 + 1])
+                out_vocals[start : start + orig_len] += voc_seg[:orig_len] * w_slice
+                out_weights[start : start + orig_len] += w_slice
+                if end >= total_len:
+                    break
+
+            dialogue_work = out_vocals / np.maximum(out_weights, 1e-6)
+            if sample_rate != target_sr and audio.size > 0:
+                n_orig = audio.shape[0]
+                c0 = resample_mono(dialogue_work[:, 0], target_sr, sample_rate)[:n_orig]
+                c1 = resample_mono(dialogue_work[:, 1], target_sr, sample_rate)[:n_orig]
+                dialogue = np.stack([c0, c1], axis=1).astype(np.float32)
+                stereo_orig = np.repeat(audio, 2, axis=1) if audio.shape[1] == 1 else audio[:, :2]
+                if dialogue.shape[0] < n_orig:
+                    dialogue = np.pad(dialogue, ((0, n_orig - dialogue.shape[0]), (0, 0)))
+                residual = stereo_orig - dialogue
+            else:
+                dialogue = dialogue_work
+                residual = work_stereo - dialogue
+        elif len(inp_shape) == 3:
             win_samples = int(inp_shape[2]) if isinstance(inp_shape[2], int) else sample_rate * 6
             hop = max(win_samples // 2, 1)
-            out_vocals = np.zeros_like(stereo)
-            weights = np.zeros((stereo.shape[0], 1), dtype=np.float32)
+            out_vocals = np.zeros_like(work_stereo)
+            weights = np.zeros((work_stereo.shape[0], 1), dtype=np.float32)
             window = np.hanning(win_samples).astype(np.float32)[:, np.newaxis]
 
-            for start in range(0, stereo.shape[0], hop):
-                chunk = stereo[start : start + win_samples]
+            for start in range(0, work_stereo.shape[0], hop):
+                chunk = work_stereo[start : start + win_samples]
                 orig_len = chunk.shape[0]
                 if orig_len < win_samples:
                     chunk = np.pad(chunk, ((0, win_samples - orig_len), (0, 0)))
@@ -256,10 +434,10 @@ class ThreeGateStemSeparator:
                 weights[start : start + orig_len] += window[:orig_len]
 
             dialogue = out_vocals / np.maximum(weights, 1e-6)
+            residual = work_stereo - dialogue
         else:
             raise ValueError(f"Unsupported ONNX stem tensor shape: {inp_shape}")
 
-        residual = stereo - dialogue
         music, effects = self._split_residual_music_effects(residual, sample_rate)
         if audio.shape[1] == 1:
             return (
@@ -444,6 +622,7 @@ class ThreeGateStemSeparator:
         raw_labeled.sort(key=lambda x: x[0])
 
         merged = self._merge_adjacent_segments(raw_labeled)
+        merged = self._pad_dialogue_tails(merged, total_dur=total_dur, pad_sec=0.18)
 
         records: list[SegmentRecord] = []
         for seg_idx, (s_t, e_t, seg_type, conf, lock_reason) in enumerate(merged):
@@ -857,6 +1036,59 @@ class ThreeGateStemSeparator:
             else:
                 merged.append((s_t, e_t, stype, conf, reason))
         return merged
+
+    @staticmethod
+    def _pad_dialogue_tails(
+        segments: list[tuple[float, float, str, float, str | None]],
+        total_dur: float,
+        pad_sec: float = 0.18,
+    ) -> list[tuple[float, float, str, float, str | None]]:
+        """Add +180ms speech-tail pre/post padding so trailing shout syllables never bleed back."""
+        if not segments or pad_sec <= 0.0:
+            return segments
+        mutable = [list(item) for item in segments]
+        for idx, cur in enumerate(mutable):
+            if cur[2] != "dialogue":
+                continue
+            new_s = max(0.0, float(cur[0]) - pad_sec)
+            new_e = min(total_dur, float(cur[1]) + pad_sec)
+
+            if idx > 0:
+                prev = mutable[idx - 1]
+                if prev[2] == "dialogue":
+                    new_s = max(new_s, float(prev[1]))
+                elif prev[2] == "singing":
+                    # Never overwrite vocal singing verses
+                    new_s = max(new_s, float(prev[1]))
+                else:
+                    # Trim non-singing music/SFX gap boundary cleanly to claim dialogue tail
+                    prev_len = float(prev[1]) - float(prev[0])
+                    if new_s < float(prev[1]):
+                        trim = min(pad_sec, max(0.0, prev_len - 0.12))
+                        prev[1] = max(float(prev[0]), float(prev[1]) - trim)
+                        new_s = max(new_s, float(prev[1]))
+
+            if idx + 1 < len(mutable):
+                nxt = mutable[idx + 1]
+                if nxt[2] == "dialogue":
+                    new_e = min(new_e, float(nxt[0]))
+                elif nxt[2] == "singing":
+                    new_e = min(new_e, float(nxt[0]))
+                else:
+                    nxt_len = float(nxt[1]) - float(nxt[0])
+                    if new_e > float(nxt[0]):
+                        trim = min(pad_sec, max(0.0, nxt_len - 0.12))
+                        nxt[0] = min(float(nxt[1]), float(nxt[0]) + trim)
+                        new_e = min(new_e, float(nxt[0]))
+
+            cur[0] = round(new_s, 3)
+            cur[1] = round(max(new_s, new_e), 3)
+
+        return [
+            (round(float(s[0]), 3), round(float(s[1]), 3), str(s[2]), float(s[3]), s[4])
+            for s in mutable
+            if float(s[1]) - float(s[0]) >= 0.08
+        ]
 
     # ------------------------------------------------------------------
     # Orchestrator per chunk (with SQLite checkpoint resume)

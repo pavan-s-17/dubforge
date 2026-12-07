@@ -1,9 +1,10 @@
 """Download open-source, commercial-safe ONNX and CTranslate2 weights into models/.
 
 Supports:
-  --preset minimal  CPU-fast stack (Silero VAD, YAMNet, faster-whisper-small,
-                    IndicTrans2 CT2 en-indic + indic-en, Kokoro INT8 + voices)
-  --preset full     Minimal stack + faster-whisper-large-v3-turbo-ct2 +
+  --preset minimal  CPU-fast stack (Silero VAD, YAMNet, UVR-MDX-NET-Voc_FT ONNX,
+                    faster-whisper-small, IndicTrans2 CT2 en-indic + indic-en,
+                    Kokoro INT8 + voices)
+  --preset full     Minimal stack + faster-whisper-large-v3 + whisper-large-v3-turbo +
                     Qwen3-TTS-12Hz-0.6B-Base (if desired for full local cloning)
 """
 
@@ -58,6 +59,13 @@ def _build_minimal_manifest() -> list[DownloadItem]:
             url="https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
             dest_rel="face_landmarker.task",
             min_bytes=1_000_000,
+        ),
+        # Neural Vocal/Dialogue Separation: UVR-MDX-NET-Voc_FT ONNX (MIT)
+        DownloadItem(
+            name="UVR MDX-Net Vocals FT ONNX",
+            url="https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx",
+            dest_rel="stems/UVR-MDX-NET-Voc_FT.onnx",
+            min_bytes=50_000_000,
         ),
         # Kokoro-82M INT8 ONNX + voice pack (Apache-2.0 / MIT)
         DownloadItem(
@@ -226,6 +234,7 @@ def _download_full_extras(models_dir: Path) -> None:
     """Download optional large models for --preset full."""
     api = HfApi()
     optional_repos = [
+        ("Systran/faster-whisper-large-v3", models_dir / "whisper-large-v3"),
         ("deepdml/faster-whisper-large-v3-turbo-ct2", models_dir / "whisper-turbo"),
         ("Qwen/Qwen3-TTS-12Hz-0.6B-Base", models_dir / "qwen3-tts"),
     ]

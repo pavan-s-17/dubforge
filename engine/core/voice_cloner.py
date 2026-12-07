@@ -3,31 +3,40 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from kokoro_onnx import Kokoro
 
 from engine.config import DubForgeSettings
+from engine.core.emotion_analyzer import (
+    build_indic_parler_description,
+    map_emotion_to_synthesis_controls,
+)
 from engine.core.media_utils import (
     read_wav_float32,
     resample_mono,
     run_media_cmd,
+    slice_audio,
     to_mono,
     write_wav_pcm16,
 )
+from engine.core.remote_worker import RemoteWorkerClient
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord, SpeakerRecord
 
 logger = logging.getLogger(__name__)
 
 
 class VoiceClonerEngine(str, Enum):
-    """Zero-cost permissive-license local TTS engines."""
+    """Zero-cost permissive-license local & T4 emotional TTS engines."""
 
+    CHATTERBOX_HI = "chatterbox-multilingual-hi"
+    INDIC_PARLER = "indic-parler-tts"
     KOKORO_82M_ONNX = "kokoro-82m-onnx"
     QWEN3_TTS_06B = "qwen3-tts-0.6b"
 
@@ -137,7 +146,7 @@ def build_sidechain_duck_command(
     """
     post_filter = (
         f"[0:a][ducked_music][2:a]amix=inputs=3:duration=longest:normalize=0,"
-        f"loudnorm=I=-16:TP=-1.5:LRA=11[mix]"
+        f"loudnorm=I=-16:TP=-1.0:LRA=16:linear=true[mix]"
         if include_loudnorm
         else f"[0:a][ducked_music][2:a]amix=inputs=3:duration=longest:normalize=0[mix]"
     )
@@ -206,25 +215,30 @@ def _write_chunk_srt(segments: Sequence[SegmentRecord], srt_path: Path) -> Path:
 
 class VoiceCloner:
     """
-    Milestone 2/3 Voice Synthesis & Mastering Engine:
-    - fast_cpu: Kokoro-82M INT8 ONNX with pitch-matched speaker voice assignment.
-    - cloned: Qwen3-TTS-0.6B when --preset full weights exist, else Kokoro with
-      reference pitch-contour alignment.
-    Applies FFmpeg atempo (0.88x-1.12x), sidechain ducking + loudnorm, preserves
-    untouched original audio on locked singing/music/SFX intervals, and muxes
-    -c:v copy chunk MP4 + soft SRT subtitles.
+    v2.0 Cinema Emotional Voice Cloning & Audio Mastering Engine:
+    - chatterbox_hi (default): ResembleAI Chatterbox-Multilingual-hi (MIT) with per-line
+      dynamic reference cloning & emotion exaggeration, via local GPU/CPU or free T4 worker.
+    - indic_parler: ai4bharat/indic-parler-tts (Apache-2.0) caption-driven emotional synthesis
+      across 23 Indian languages.
+    - fast_cpu: Kokoro-82M INT8 ONNX using formant-verified speaker gender (fixing shouting males).
+    Applies dynamic source RMS loudness matching, cinema stage EQ/reverb, atempo timing lock,
+    sidechain ducking, and +180ms mute clearance around locked audio/music/SFX.
     """
 
     _MODEL_LOCK = threading.Lock()
     _KOKORO_CACHE: dict[tuple[str, str], Kokoro] = {}
+    _CHATTERBOX_CACHE: dict[str, Any] = {}
+    _PARLER_CACHE: dict[str, Any] = {}
 
     def __init__(
         self,
         settings: DubForgeSettings,
         mode: str | None = None,
+        remote_worker_url: str | None = None,
     ) -> None:
         self.settings = settings
         self.mode = mode or settings.default_voice_mode
+        self.remote_worker_url = (remote_worker_url or settings.remote_worker_url or "").strip() or None
 
     def _get_kokoro(self) -> Kokoro:
         onnx_path = self.settings.kokoro_onnx_path
@@ -241,32 +255,69 @@ class VoiceCloner:
                 self._KOKORO_CACHE[key] = Kokoro(str(onnx_path), str(voices_path))
             return self._KOKORO_CACHE[key]
 
+    @classmethod
+    def _get_chatterbox_local(cls) -> Any | None:
+        try:
+            import torch  # type: ignore
+            from chatterbox.mtl_tts import ChatterboxMultilingualTTS  # type: ignore
+        except ImportError:
+            return None
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        with cls._MODEL_LOCK:
+            if dev not in cls._CHATTERBOX_CACHE:
+                logger.info("Loading local ChatterboxMultilingualTTS on %s", dev)
+                cls._CHATTERBOX_CACHE[dev] = ChatterboxMultilingualTTS.from_pretrained(device=dev)
+            return cls._CHATTERBOX_CACHE[dev]
+
+    @classmethod
+    def _get_indic_parler_local(cls) -> tuple[Any, Any, Any, Any] | None:
+        try:
+            import torch  # type: ignore
+            from parler_tts import ParlerTTSForConditionalGeneration  # type: ignore
+            from transformers import AutoTokenizer  # type: ignore
+        except ImportError:
+            return None
+        dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+        model_id = "ai4bharat/indic-parler-tts"
+        with cls._MODEL_LOCK:
+            if dev not in cls._PARLER_CACHE:
+                logger.info("Loading local ai4bharat/indic-parler-tts on %s", dev)
+                model = ParlerTTSForConditionalGeneration.from_pretrained(model_id).to(dev)
+                tok = AutoTokenizer.from_pretrained(model_id)
+                desc_tok = AutoTokenizer.from_pretrained(model.config.text_encoder._name_or_path)
+                cls._PARLER_CACHE[dev] = (model, tok, desc_tok, torch, dev)
+            return cls._PARLER_CACHE[dev]
+
     @staticmethod
     def select_kokoro_voice(
         speaker: SpeakerRecord | None,
         speaker_label: str,
         target_language: str,
         available_voices: Sequence[str] | None = None,
+        segment_gender: str | None = None,
     ) -> tuple[str, str]:
-        """Map a SPEAKER_XX pitch profile to a distinct matched Kokoro voice & lang code."""
+        """Map verified formant/speaker gender cleanly to a matched Kokoro voice & lang code."""
         short_lang = (target_language or "en").lower()[:2]
         kokoro_lang = _KOKORO_LANG_MAP.get(short_lang, "hi" if short_lang in {"kn", "te", "ta", "ml", "bn", "mr", "gu", "pa"} else "en-us")
         pool_key = short_lang if short_lang in _KOKORO_VOICE_POOLS else ("hi" if kokoro_lang == "hi" else "en")
         pools = _KOKORO_VOICE_POOLS[pool_key]
 
         pitch = speaker.pitch_median_hz if speaker else 0.0
-        # Derive deterministic index from SPEAKER_XX suffix
         try:
             spk_num = int(speaker_label.split("_")[-1])
         except ValueError:
             spk_num = 0
 
-        if pitch > 0.0:
+        if segment_gender in ("male", "female"):
+            gender = segment_gender
+        elif speaker and speaker.gender in ("male", "female"):
+            gender = speaker.gender
+        elif pitch > 0.0:
             gender = "female" if pitch >= 165.0 else "male"
         else:
             gender = "female" if spk_num % 2 == 1 else "male"
 
-        candidates = pools.get(gender) or pools["female"]
+        candidates = pools.get(gender) or pools["male"]
         if available_voices:
             avail_set = set(available_voices)
             filtered = [v for v in candidates if v in avail_set]
@@ -276,14 +327,93 @@ class VoiceCloner:
         voice = candidates[spk_num % len(candidates)]
         return voice, kokoro_lang
 
+    @staticmethod
+    def _prepare_segment_reference_prompt(
+        segment: SegmentRecord,
+        speaker: SpeakerRecord | None,
+        dialogue_wav_path: Path | None,
+        output_dir: Path,
+    ) -> Path | None:
+        """
+        Build a >=3s clean dynamic vocal reference WAV for this specific segment:
+        uses the actor's own separated vocal slice when >=3s, else pads seamlessly
+        with the speaker's cleanest 8s solo reference clip.
+        """
+        prompt_path = output_dir / f"{segment.id}_prompt.wav"
+        target_sr = 24000
+        min_samples = int(3.0 * target_sr)
+        max_samples = int(8.0 * target_sr)
+
+        chunks_24k: list[np.ndarray] = []
+        if dialogue_wav_path is not None and dialogue_wav_path.exists():
+            try:
+                pcm, sr = read_wav_float32(dialogue_wav_path)
+                sl = slice_audio(to_mono(pcm), sr, segment.chunk_start_sec, segment.chunk_end_sec)
+                if len(sl) >= int(0.6 * sr):
+                    sl_24k = resample_mono(sl, sr, target_sr)
+                    chunks_24k.append(sl_24k[:max_samples])
+            except Exception:
+                pass
+
+        cur_len = sum(len(x) for x in chunks_24k)
+        if cur_len < min_samples and speaker and speaker.ref_wav_path:
+            ref_p = Path(speaker.ref_wav_path)
+            if ref_p.exists():
+                try:
+                    rpcm, rsr = read_wav_float32(ref_p)
+                    r24 = resample_mono(to_mono(rpcm), rsr, target_sr)
+                    need = min(len(r24), max_samples - cur_len)
+                    if need > 0:
+                        chunks_24k.append(r24[:need])
+                except Exception:
+                    pass
+
+        if not chunks_24k:
+            return Path(speaker.ref_wav_path) if speaker and speaker.ref_wav_path and Path(speaker.ref_wav_path).exists() else None
+
+        combined = np.concatenate(chunks_24k).astype(np.float32)
+        peak = float(np.max(np.abs(combined))) if combined.size else 0.0
+        if peak > 1e-5:
+            combined = combined * (0.707 / peak)
+        write_wav_pcm16(prompt_path, combined, target_sr)
+        return prompt_path
+
+    @staticmethod
+    def _apply_dynamic_rms_match(samples: np.ndarray, target_rms_db: float) -> np.ndarray:
+        """
+        Match synthesized speech active RMS to the original actor's loudness (dBFS)
+        so shouting/angry scenes hit louder than soft romantic/intimate whispers.
+        """
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.size < 64:
+            return arr
+        abs_a = np.abs(arr)
+        peak = float(np.max(abs_a))
+        if peak < 1e-5:
+            return arr
+        # Active samples above -42 dB below peak
+        mask = abs_a >= (peak * 0.015)
+        active = arr[mask] if np.any(mask) else arr
+        cur_rms = float(np.sqrt(np.mean(active * active) + 1e-12))
+        target_amp = 10.0 ** (float(np.clip(target_rms_db, -24.0, -5.5)) / 20.0)
+        gain = float(np.clip(target_amp / max(cur_rms, 1e-5), 0.18, 4.5))
+        scaled = arr * gain
+        # Soft peak protection preserves perceived loudness contrast without hard digital clipping
+        max_s = float(np.max(np.abs(scaled)))
+        if max_s > 0.94:
+            scaled = np.tanh(scaled * (0.94 / max_s) * 1.15) * 0.94
+        return scaled.astype(np.float32)
+
     def synthesize_segment(
         self,
         segment: SegmentRecord,
         speaker: SpeakerRecord | None,
         target_language: str,
         output_dir: Path,
+        dialogue_wav_path: Path | None = None,
+        cinema_reverb: bool = False,
     ) -> VoiceSynthesisResult:
-        """Synthesize one dialogue segment and time-fit via FFmpeg atempo (0.88x-1.12x)."""
+        """Synthesize one dialogue segment with emotion, dynamic loudness matching & FFmpeg atempo."""
         if segment.skip_dub:
             raise ValueError(
                 f"Segment {segment.id} is locked (skip_dub=True, reason={segment.lock_reason})."
@@ -296,38 +426,168 @@ class VoiceCloner:
         raw_wav = output_dir / f"{segment.id}_raw.wav"
         fitted_wav = output_dir / f"{segment.id}.wav"
 
-        kokoro = self._get_kokoro()
-        available = kokoro.get_voices()
-        voice_name, kokoro_lang = self.select_kokoro_voice(
-            speaker=speaker,
-            speaker_label=segment.speaker_label,
+        eff_gender = (
+            segment.gender
+            if segment.gender in ("male", "female")
+            else (speaker.gender if speaker and speaker.gender in ("male", "female") else "male")
+        )
+        controls = map_emotion_to_synthesis_controls(
+            emotion=segment.emotion,
+            intensity=segment.intensity,
+            source_rms_db=segment.source_rms_db,
+            source_language=segment.detected_lang,
             target_language=target_language,
-            available_voices=available,
+        )
+        exag = controls["chatterbox_exaggeration"]
+        cfg_w = controls["chatterbox_cfg_weight"]
+        target_rms_db = controls["target_rms_db"]
+        parler_desc = segment.delivery_style.strip() or build_indic_parler_description(
+            gender=eff_gender,
+            emotion=segment.emotion,
+            intensity=segment.intensity,
+            speaker_label=segment.speaker_label,
+            speaking_rate=segment.speaking_rate,
         )
 
-        # In cloned mode, check optional Qwen3-TTS weights first; else fall back to Kokoro + pitch alignment
-        engine_used = VoiceClonerEngine.KOKORO_82M_ONNX.value
-        if self.mode == "cloned" and (self.settings.models_dir / "qwen3-tts" / "config.json").exists():
-            logger.info("Qwen3-TTS weights detected; using Kokoro CPU bridge with pitch contour match for %s.", segment.speaker_label)
+        prompt_wav = self._prepare_segment_reference_prompt(
+            segment=segment,
+            speaker=speaker,
+            dialogue_wav_path=dialogue_wav_path,
+            output_dir=output_dir,
+        )
 
-        samples, sr = self._run_kokoro_safe(kokoro, text, voice_name, kokoro_lang, target_language)
+        samples: np.ndarray | None = None
+        sr = 24000
+        engine_used = VoiceClonerEngine.KOKORO_82M_ONNX.value
+        voice_name = f"{eff_gender}_dynamic"
+
+        # Route 1: Chatterbox-Multilingual-hi (default cinema voice cloning)
+        if self.mode in ("chatterbox_hi", "cloned"):
+            cb_model = self._get_chatterbox_local()
+            if cb_model is not None:
+                try:
+                    kwargs: dict[str, Any] = {
+                        "text": text,
+                        "language_id": (target_language or "hi")[:2].lower(),
+                        "exaggeration": exag,
+                        "cfg_weight": cfg_w,
+                    }
+                    if prompt_wav and prompt_wav.exists():
+                        kwargs["audio_prompt_path"] = str(prompt_wav)
+                    wav_tensor = cb_model.generate(**kwargs)
+                    samples = to_mono(wav_tensor.detach().cpu().numpy().squeeze())
+                    sr = int(getattr(cb_model, "sr", 24000))
+                    engine_used = VoiceClonerEngine.CHATTERBOX_HI.value
+                except Exception as exc:
+                    logger.warning("Local Chatterbox generation failed (%s); trying fallback.", exc)
+
+            if samples is None and self.remote_worker_url:
+                try:
+                    t4_wav = output_dir / f"{segment.id}_t4.wav"
+                    _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
+                        text=text,
+                        target_language=target_language,
+                        output_wav=t4_wav,
+                        voice_engine="chatterbox_hi",
+                        emotion=segment.emotion,
+                        intensity=segment.intensity,
+                        exaggeration=exag,
+                        cfg_weight=cfg_w,
+                        description=parler_desc,
+                        speaker_ref_wav=prompt_wav,
+                    )
+                    pcm, t4_sr = read_wav_float32(t4_wav)
+                    samples = to_mono(pcm)
+                    sr = t4_sr
+                    engine_used = remote_backend
+                except Exception as exc:
+                    logger.debug("Remote T4 Chatterbox unavailable (%s); falling back to CPU Kokoro.", exc)
+
+        # Route 2: ai4bharat/indic-parler-tts (23 Indian Languages + Caption Emotion)
+        elif self.mode == "indic_parler":
+            parler_bundle = self._get_indic_parler_local()
+            if parler_bundle is not None:
+                try:
+                    p_model, tok, desc_tok, torch_mod, dev = parler_bundle
+                    inp_ids = tok(text, return_tensors="pt").input_ids.to(dev)
+                    desc_ids = desc_tok(parler_desc, return_tensors="pt").input_ids.to(dev)
+                    with torch_mod.no_grad():
+                        gen = p_model.generate(input_ids=desc_ids, prompt_input_ids=inp_ids)
+                    samples = to_mono(gen.cpu().numpy().squeeze())
+                    sr = int(p_model.config.sampling_rate)
+                    engine_used = VoiceClonerEngine.INDIC_PARLER.value
+                    voice_name = f"indic_parler:{eff_gender}:{segment.emotion}"
+                except Exception as exc:
+                    logger.warning("Local Indic-Parler generation failed (%s); trying fallback.", exc)
+
+            if samples is None and self.remote_worker_url:
+                try:
+                    t4_wav = output_dir / f"{segment.id}_t4.wav"
+                    _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
+                        text=text,
+                        target_language=target_language,
+                        output_wav=t4_wav,
+                        voice_engine="indic_parler",
+                        emotion=segment.emotion,
+                        intensity=segment.intensity,
+                        exaggeration=exag,
+                        cfg_weight=cfg_w,
+                        description=parler_desc,
+                        speaker_ref_wav=prompt_wav,
+                    )
+                    pcm, t4_sr = read_wav_float32(t4_wav)
+                    samples = to_mono(pcm)
+                    sr = t4_sr
+                    engine_used = remote_backend
+                except Exception as exc:
+                    logger.debug("Remote T4 Indic-Parler unavailable (%s); falling back to CPU Kokoro.", exc)
+
+        # Route 3 & Universal Safe CPU Fallback: Kokoro-82M ONNX with Verified Formant Gender
+        if samples is None or len(samples) == 0:
+            kokoro = self._get_kokoro()
+            available = kokoro.get_voices()
+            voice_name, kokoro_lang = self.select_kokoro_voice(
+                speaker=speaker,
+                speaker_label=segment.speaker_label,
+                target_language=target_language,
+                available_voices=available,
+                segment_gender=eff_gender,
+            )
+            samples, sr = self._run_kokoro_safe(kokoro, text, voice_name, kokoro_lang, target_language)
+            if self.mode in ("chatterbox_hi", "cloned", "indic_parler"):
+                engine_used = f"{self.mode}:kokoro-emotion-fallback"
+            else:
+                engine_used = VoiceClonerEngine.KOKORO_82M_ONNX.value
+
+        # Dynamic per-line RMS loudness matching + cinema acoustic stage blending
+        samples = self._apply_dynamic_rms_match(samples, target_rms_db=target_rms_db)
         write_wav_pcm16(raw_wav, samples, sr)
 
         raw_dur = len(samples) / float(sr)
         target_dur = max(0.25, segment.chunk_end_sec - segment.chunk_start_sec)
-        atempo_factor = compute_atempo_factor(raw_dur, target_dur, min_rate=0.88, max_rate=1.12)
+        # Allow subtle expressive pace nuance when shouting/playful vs tender
+        rate_bias = 1.04 if segment.emotion in ("shouting", "playful") else (0.96 if segment.emotion in ("romantic", "pleading") else 1.0)
+        atempo_factor = compute_atempo_factor(raw_dur, target_dur / rate_bias, min_rate=0.88, max_rate=1.12)
 
-        # Apply pitch shift in cloned mode if speaker reference pitch differs significantly
+        # Apply gender-safe pitch shift only within coherent gender octave (preventing male->female drift)
         pitch_filter = ""
-        if self.mode == "cloned" and speaker and speaker.pitch_median_hz > 60.0:
-            base_voice_pitch = 125.0 if voice_name.startswith(("hm_", "am_", "bm_", "em_", "jm_", "pm_", "zm_")) else 205.0
-            ratio = max(0.86, min(1.16, speaker.pitch_median_hz / base_voice_pitch))
-            if abs(ratio - 1.0) > 0.05:
-                inv_tempo = max(0.85, min(1.18, 1.0 / ratio))
+        if self.mode in ("chatterbox_hi", "cloned") and "kokoro" in engine_used and speaker and speaker.pitch_median_hz > 60.0:
+            base_voice_pitch = 122.0 if eff_gender == "male" else 208.0
+            clamped_spk_pitch = min(168.0, speaker.pitch_median_hz) if eff_gender == "male" else max(172.0, speaker.pitch_median_hz)
+            ratio = max(0.90, min(1.10, clamped_spk_pitch / base_voice_pitch))
+            if abs(ratio - 1.0) > 0.04:
+                inv_tempo = max(0.88, min(1.14, 1.0 / ratio))
                 pitch_filter = f"asetrate={int(sr * ratio)},aresample={sr},atempo={inv_tempo:.4f},"
 
-        if abs(atempo_factor - 1.0) > 0.015 or pitch_filter:
-            af_expr = f"{pitch_filter}{build_atempo_filter_chain(atempo_factor)}"
+        cinema_eq = "highpass=f=80,lowpass=f=12000,"
+        stage_reverb = "aecho=0.8:0.86:18|32:0.10|0.05," if cinema_reverb else ""
+        af_parts = f"{cinema_eq}{stage_reverb}{pitch_filter}"
+        if abs(atempo_factor - 1.0) > 0.015:
+            af_parts += build_atempo_filter_chain(atempo_factor)
+        else:
+            af_parts = af_parts.rstrip(",")
+
+        if af_parts:
             run_media_cmd(
                 [
                     self.settings.ffmpeg_bin,
@@ -338,7 +598,7 @@ class VoiceCloner:
                     "-i",
                     str(raw_wav),
                     "-af",
-                    af_expr,
+                    af_parts,
                     "-acodec",
                     "pcm_s16le",
                     "-ar",
@@ -348,6 +608,10 @@ class VoiceCloner:
                     str(fitted_wav),
                 ]
             )
+            # Re-verify target RMS contrast cleanly after FFmpeg filtering
+            filt_pcm, filt_sr = read_wav_float32(fitted_wav)
+            adj = self._apply_dynamic_rms_match(to_mono(filt_pcm), target_rms_db=target_rms_db)
+            write_wav_pcm16(fitted_wav, np.stack([adj, adj], axis=1), filt_sr)
         else:
             stereo_44k = resample_mono(to_mono(samples), sr, self.settings.stem_sample_rate)
             write_wav_pcm16(fitted_wav, np.stack([stereo_44k, stereo_44k], axis=1), self.settings.stem_sample_rate)
@@ -423,6 +687,7 @@ class VoiceCloner:
         ]
         total_lines = len(eligible)
 
+        dialogue_wav_path = Path(chunk.dialogue_stem_path) if chunk.dialogue_stem_path else None
         for pos, seg in enumerate(eligible):
             if progress_callback is not None:
                 progress_callback(pos + 1, total_lines, seg.speaker_label)
@@ -432,6 +697,8 @@ class VoiceCloner:
                 speaker=spk,
                 target_language=target_language,
                 output_dir=tts_dir,
+                dialogue_wav_path=dialogue_wav_path,
+                cinema_reverb=not chunk.bypass_stem_sep,
             )
             seg.tts_audio_path = str(res.tts_wav_path)
             seg.atempo_factor = res.atempo_factor
@@ -629,6 +896,8 @@ class VoiceCloner:
             speaker=spk,
             target_language=target_language,
             output_dir=tts_dir,
+            dialogue_wav_path=Path(chunk.dialogue_stem_path) if chunk.dialogue_stem_path else None,
+            cinema_reverb=not chunk.bypass_stem_sep,
         )
         segment.tts_audio_path = str(res.tts_wav_path)
         segment.atempo_factor = res.atempo_factor

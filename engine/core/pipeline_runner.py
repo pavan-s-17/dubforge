@@ -50,7 +50,8 @@ class RollingPipelineRunner:
 
     def _cloner_for_job(self, job_config: dict[str, Any]) -> VoiceCloner:
         mode = str(job_config.get("voice_mode") or self.settings.default_voice_mode)
-        return VoiceCloner(self.settings, mode=mode)
+        worker_url = job_config.get("remote_worker_url") or self.settings.remote_worker_url
+        return VoiceCloner(self.settings, mode=mode, remote_worker_url=worker_url)
 
     def _compositor_for_job(self, job_config: dict[str, Any]) -> LipSyncCompositor:
         mode_raw = str(job_config.get("lipsync_mode") or self.settings.default_lipsync_mode)
@@ -274,6 +275,8 @@ class RollingPipelineRunner:
                         job_ws,
                         on_asr_step,
                         bool(job.config.get("dub_only_source_lang", True)),
+                        str(job.config.get("asr_mode") or self.settings.default_asr_mode),
+                        job.config.get("remote_worker_url") or self.settings.remote_worker_url,
                     )
                     if detected_source_lang in ("", "auto") and asr_res.detected_language:
                         detected_source_lang = asr_res.detected_language
@@ -520,6 +523,10 @@ class RollingPipelineRunner:
         translated_text: str | None = None,
         speaker_label: str | None = None,
         atempo_factor: float | None = None,
+        emotion: str | None = None,
+        intensity: float | None = None,
+        gender: str | None = None,
+        delivery_style: str | None = None,
         emit: EmitFn | None = None,
     ) -> dict[str, Any]:
         """Re-synthesize only the edited segment, remux its chunk MP4 in <3s, and refresh final MP4 if ready."""
@@ -537,6 +544,10 @@ class RollingPipelineRunner:
             translated_text=translated_text,
             speaker_label=speaker_label,
             atempo_factor=atempo_factor,
+            emotion=emotion,
+            intensity=intensity,
+            gender=gender,
+            delivery_style=delivery_style,
             status="edited",
         )
         if not updated:

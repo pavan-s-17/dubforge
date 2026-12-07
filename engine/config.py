@@ -58,10 +58,11 @@ class DubForgeSettings(BaseSettings):
     speaker_distance_threshold: float = 0.36
     ref_clip_duration_sec: float = 8.0
 
-    # Milestone 2: ASR, Translation & TTS CPU Acceleration
+    # Milestone 2/v2.0: ASR, Emotion, Translation & Voice Cloning
     whisper_compute_type: str = "int8"
     ct2_compute_type: str = "int8"
-    default_voice_mode: str = "fast_cpu"  # "fast_cpu" | "cloned"
+    default_asr_mode: str = "whisper_large_v3"  # "whisper_large_v3" | "gemini_cinema" | "fast_small"
+    default_voice_mode: str = "chatterbox_hi"  # "chatterbox_hi" | "indic_parler" | "fast_cpu" | "cloned"
     default_lipsync_mode: str = "off"  # "off" | "draft_musetalk" | "master_latentsync" | "remote_t4"
     cpu_threads: int = Field(default_factory=lambda: max(2, min(8, os.cpu_count() or 4)))
 
@@ -84,11 +85,22 @@ class DubForgeSettings(BaseSettings):
 
     @property
     def whisper_model_dir(self) -> Path:
-        """Prefer whisper-turbo if present, else faster-whisper-small."""
+        """Prefer whisper-large-v3 / whisper-turbo if present, else faster-whisper-small."""
+        large_v3 = self.models_dir / "whisper-large-v3"
+        if (large_v3 / "model.bin").exists():
+            return large_v3
         turbo = self.models_dir / "whisper-turbo"
         if (turbo / "model.bin").exists():
             return turbo
         return self.models_dir / "whisper"
+
+    @property
+    def whisper_small_dir(self) -> Path:
+        return self.models_dir / "whisper"
+
+    @property
+    def mdx_stem_onnx_path(self) -> Path:
+        return self.models_dir / "stems" / "UVR-MDX-NET-Voc_FT.onnx"
 
     @property
     def indictrans_en_indic_dir(self) -> Path:

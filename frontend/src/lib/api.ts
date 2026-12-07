@@ -1,6 +1,7 @@
 import type {
   AIStudioSettings,
   AIStudioTestResult,
+  AsrMode,
   HealthStatus,
   JobBundle,
   JobInfo,
@@ -8,6 +9,7 @@ import type {
   LipSyncMode,
   RemoteWorkerTestResult,
   SegmentInfo,
+  VoiceMode,
   WaveformBundle,
 } from "@/types/studio";
 
@@ -93,7 +95,8 @@ export async function createDubJob(
     source_language: string;
     target_language: string;
     dub_only_source_lang?: boolean;
-    voice_mode?: "fast_cpu" | "cloned";
+    voice_mode?: VoiceMode;
+    asr_mode?: AsrMode;
     lipsync_mode?: LipSyncMode;
     remote_worker_url?: string | null;
     min_chunk_sec?: number;
@@ -156,7 +159,15 @@ export async function fetchChunkWaveforms(
 export async function regenerateSegment(
   baseUrl: string,
   segmentId: string,
-  payload: { translated_text?: string; speaker_label?: string; atempo_factor?: number }
+  payload: {
+    translated_text?: string;
+    speaker_label?: string;
+    atempo_factor?: number;
+    emotion?: string;
+    intensity?: number;
+    gender?: string;
+    delivery_style?: string;
+  }
 ): Promise<{ status: string; elapsed_sec?: number; preview_url?: string; segment: SegmentInfo }> {
   const res = await fetch(`${baseUrl}/segments/${segmentId}/regenerate`, {
     method: "POST",

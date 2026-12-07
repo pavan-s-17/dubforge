@@ -49,7 +49,14 @@ class CreateJobRequest(BaseModel):
         default=True,
         description="When source_language is concrete (not 'auto'), lock secondary languages untouched",
     )
-    voice_mode: str = Field(default="fast_cpu", pattern="^(fast_cpu|cloned)$")
+    voice_mode: str = Field(
+        default="chatterbox_hi",
+        pattern="^(chatterbox_hi|indic_parler|fast_cpu|cloned)$",
+    )
+    asr_mode: str = Field(
+        default="whisper_large_v3",
+        pattern="^(whisper_large_v3|gemini_cinema|fast_small)$",
+    )
     lipsync_mode: str = Field(
         default="off",
         pattern="^(off|draft_musetalk|master_latentsync|remote_t4)$",
@@ -74,6 +81,13 @@ class RegenerateSegmentRequest(BaseModel):
     translated_text: str | None = Field(default=None, max_length=2000)
     speaker_label: str | None = Field(default=None, max_length=64)
     atempo_factor: float | None = Field(default=None, ge=0.88, le=1.12)
+    emotion: str | None = Field(
+        default=None,
+        pattern="^(angry|shouting|playful|romantic|pleading|tense|sarcastic|neutral)$",
+    )
+    intensity: float | None = Field(default=None, ge=0.2, le=2.0)
+    gender: str | None = Field(default=None, pattern="^(male|female)$")
+    delivery_style: str | None = Field(default=None, max_length=300)
 
 
 class AIStudioSettingsRequest(BaseModel):
@@ -455,6 +469,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             workspace_dir=str(job_workspace),
             config={
                 "voice_mode": payload.voice_mode,
+                "asr_mode": payload.asr_mode,
                 "lipsync_mode": payload.lipsync_mode,
                 "dub_only_source_lang": payload.dub_only_source_lang,
                 "remote_worker_url": (
@@ -657,6 +672,10 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
                 translated_text=payload.translated_text,
                 speaker_label=payload.speaker_label,
                 atempo_factor=payload.atempo_factor,
+                emotion=payload.emotion,
+                intensity=payload.intensity,
+                gender=payload.gender,
+                delivery_style=payload.delivery_style,
                 emit=coordinator._emit,
             )
         except KeyError as exc:

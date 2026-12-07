@@ -100,6 +100,7 @@ class SpeakerRecord:
     snr_db: float
     total_speaking_sec: float
     pitch_median_hz: float
+    gender: str = "unknown"
     embedding: list[float] = field(default_factory=list)
     voice_override_path: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
@@ -134,6 +135,12 @@ class SegmentRecord:
     has_visible_face: bool = False
     lipsync_applied: bool = False
     detected_lang: str = ""
+    emotion: str = "neutral"
+    intensity: float = 0.55
+    source_rms_db: float = -18.0
+    speaking_rate: float = 1.0
+    gender: str = "male"
+    delivery_style: str = ""
     status: str = "detected"
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -231,6 +238,7 @@ class DatabaseManager:
                     snr_db REAL NOT NULL DEFAULT 0.0,
                     total_speaking_sec REAL NOT NULL DEFAULT 0.0,
                     pitch_median_hz REAL NOT NULL DEFAULT 0.0,
+                    gender TEXT NOT NULL DEFAULT 'unknown',
                     embedding_json TEXT NOT NULL DEFAULT '[]',
                     voice_override_path TEXT,
                     created_at TEXT NOT NULL,
@@ -259,6 +267,12 @@ class DatabaseManager:
                     has_visible_face INTEGER NOT NULL DEFAULT 0,
                     lipsync_applied INTEGER NOT NULL DEFAULT 0,
                     detected_lang TEXT NOT NULL DEFAULT '',
+                    emotion TEXT NOT NULL DEFAULT 'neutral',
+                    intensity REAL NOT NULL DEFAULT 0.55,
+                    source_rms_db REAL NOT NULL DEFAULT -18.0,
+                    speaking_rate REAL NOT NULL DEFAULT 1.0,
+                    gender TEXT NOT NULL DEFAULT 'male',
+                    delivery_style TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'detected',
                     updated_at TEXT NOT NULL,
                     UNIQUE(job_id, chunk_index, segment_index)
@@ -278,9 +292,26 @@ class DatabaseManager:
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(segments);").fetchall()
             }
-            if "detected_lang" not in seg_cols:
+            for col_name, ddl_def in (
+                ("detected_lang", "TEXT NOT NULL DEFAULT ''"),
+                ("emotion", "TEXT NOT NULL DEFAULT 'neutral'"),
+                ("intensity", "REAL NOT NULL DEFAULT 0.55"),
+                ("source_rms_db", "REAL NOT NULL DEFAULT -18.0"),
+                ("speaking_rate", "REAL NOT NULL DEFAULT 1.0"),
+                ("gender", "TEXT NOT NULL DEFAULT 'male'"),
+                ("delivery_style", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in seg_cols:
+                    conn.execute(
+                        f"ALTER TABLE segments ADD COLUMN {col_name} {ddl_def};"
+                    )
+            spk_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(speakers);").fetchall()
+            }
+            if "gender" not in spk_cols:
                 conn.execute(
-                    "ALTER TABLE segments ADD COLUMN detected_lang TEXT NOT NULL DEFAULT '';"
+                    "ALTER TABLE speakers ADD COLUMN gender TEXT NOT NULL DEFAULT 'unknown';"
                 )
 
     def get_journal_mode(self) -> str:
@@ -567,8 +598,8 @@ class DatabaseManager:
                         INSERT INTO speakers (
                             job_id, speaker_label, display_name, ref_wav_path,
                             ref_start_sec, ref_end_sec, snr_db, total_speaking_sec,
-                            pitch_median_hz, embedding_json, voice_override_path, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            pitch_median_hz, gender, embedding_json, voice_override_path, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             spk.job_id,
@@ -580,6 +611,7 @@ class DatabaseManager:
                             spk.snr_db,
                             spk.total_speaking_sec,
                             spk.pitch_median_hz,
+                            spk.gender,
                             json.dumps(spk.embedding),
                             spk.voice_override_path,
                             spk.created_at,
@@ -624,8 +656,10 @@ class DatabaseManager:
                             segment_type, skip_dub, lock_reason, confidence,
                             source_text, translated_text, syllable_budget,
                             atempo_factor, tts_audio_path, has_visible_face,
-                            lipsync_applied, detected_lang, status, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            lipsync_applied, detected_lang, emotion, intensity,
+                            source_rms_db, speaking_rate, gender, delivery_style,
+                            status, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             seg.id,
@@ -649,6 +683,12 @@ class DatabaseManager:
                             int(seg.has_visible_face),
                             int(seg.lipsync_applied),
                             seg.detected_lang,
+                            seg.emotion,
+                            float(seg.intensity),
+                            float(seg.source_rms_db),
+                            float(seg.speaking_rate),
+                            seg.gender,
+                            seg.delivery_style,
                             seg.status,
                             seg.updated_at,
                         ),
@@ -721,6 +761,10 @@ class DatabaseManager:
         translated_text: str | None = None,
         speaker_label: str | None = None,
         atempo_factor: float | None = None,
+        emotion: str | None = None,
+        intensity: float | None = None,
+        gender: str | None = None,
+        delivery_style: str | None = None,
         status: str = "edited",
     ) -> SegmentRecord | None:
         fields = ["status = ?", "updated_at = ?"]
@@ -734,6 +778,18 @@ class DatabaseManager:
         if atempo_factor is not None:
             fields.append("atempo_factor = ?")
             params.append(atempo_factor)
+        if emotion is not None:
+            fields.append("emotion = ?")
+            params.append(emotion)
+        if intensity is not None:
+            fields.append("intensity = ?")
+            params.append(float(intensity))
+        if gender is not None:
+            fields.append("gender = ?")
+            params.append(gender)
+        if delivery_style is not None:
+            fields.append("delivery_style = ?")
+            params.append(delivery_style)
         params.append(segment_id)
         with self._connect() as conn:
             conn.execute(
@@ -808,6 +864,11 @@ class DatabaseManager:
             snr_db=float(row["snr_db"]),
             total_speaking_sec=float(row["total_speaking_sec"]),
             pitch_median_hz=float(row["pitch_median_hz"]),
+            gender=(
+                str(row["gender"])
+                if "gender" in row.keys() and row["gender"]
+                else "unknown"
+            ),
             embedding=json.loads(row["embedding_json"] or "[]"),
             voice_override_path=row["voice_override_path"],
             created_at=row["created_at"],
@@ -839,6 +900,36 @@ class DatabaseManager:
             detected_lang=(
                 str(row["detected_lang"])
                 if "detected_lang" in row.keys() and row["detected_lang"]
+                else ""
+            ),
+            emotion=(
+                str(row["emotion"])
+                if "emotion" in row.keys() and row["emotion"]
+                else "neutral"
+            ),
+            intensity=(
+                float(row["intensity"])
+                if "intensity" in row.keys() and row["intensity"] is not None
+                else 0.55
+            ),
+            source_rms_db=(
+                float(row["source_rms_db"])
+                if "source_rms_db" in row.keys() and row["source_rms_db"] is not None
+                else -18.0
+            ),
+            speaking_rate=(
+                float(row["speaking_rate"])
+                if "speaking_rate" in row.keys() and row["speaking_rate"] is not None
+                else 1.0
+            ),
+            gender=(
+                str(row["gender"])
+                if "gender" in row.keys() and row["gender"]
+                else "male"
+            ),
+            delivery_style=(
+                str(row["delivery_style"])
+                if "delivery_style" in row.keys() and row["delivery_style"]
                 else ""
             ),
             status=row["status"],

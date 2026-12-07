@@ -1,5 +1,16 @@
 export type SegmentType = "dialogue" | "singing" | "music" | "sfx" | "silence";
 export type LipSyncMode = "off" | "draft_musetalk" | "master_latentsync" | "remote_t4";
+export type VoiceMode = "chatterbox_hi" | "indic_parler" | "fast_cpu" | "cloned";
+export type AsrMode = "whisper_large_v3" | "gemini_cinema" | "fast_small";
+export type EmotionType =
+  | "angry"
+  | "shouting"
+  | "playful"
+  | "romantic"
+  | "pleading"
+  | "tense"
+  | "sarcastic"
+  | "neutral";
 
 export interface JobInfo {
   id: string;
@@ -63,6 +74,7 @@ export interface SpeakerInfo {
   snr_db: number;
   total_speaking_sec: number;
   pitch_median_hz: number;
+  gender?: string;
 }
 
 export interface SegmentInfo {
@@ -86,6 +98,12 @@ export interface SegmentInfo {
   has_visible_face: boolean;
   lipsync_applied: boolean;
   detected_lang?: string;
+  emotion?: string;
+  intensity?: number;
+  source_rms_db?: number;
+  speaking_rate?: number;
+  gender?: string;
+  delivery_style?: string;
   status: string;
 }
 

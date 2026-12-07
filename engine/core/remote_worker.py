@@ -144,3 +144,85 @@ class RemoteWorkerClient:
             elapsed_sec=elapsed,
             backend=backend,
         )
+
+    def transcribe_audio(
+        self,
+        audio_wav: Path,
+        source_language: str = "auto",
+        initial_prompt: str = "",
+        beam_size: int = 5,
+    ) -> dict[str, Any]:
+        """Offload faster-whisper-large-v3 CUDA FP16 ASR to free Kaggle/Colab T4 worker."""
+        if not audio_wav.exists():
+            raise FileNotFoundError(f"Missing audio file for T4 ASR: {audio_wav}")
+        with (
+            open(audio_wav, "rb") as fp_wav,
+            httpx2.Client(
+                timeout=httpx2.Timeout(20.0, read=self.timeout_sec, write=120.0),
+                follow_redirects=True,
+            ) as client,
+        ):
+            files = {"audio_wav": (audio_wav.name, fp_wav, "audio/wav")}
+            data = {
+                "source_language": source_language,
+                "initial_prompt": initial_prompt,
+                "beam_size": str(beam_size),
+            }
+            resp = client.post(
+                f"{self.worker_url}/api/v1/asr/transcribe",
+                headers=self._headers(),
+                files=files,
+                data=data,
+            )
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    def synthesize_emotional(
+        self,
+        text: str,
+        target_language: str,
+        output_wav: Path,
+        voice_engine: str = "chatterbox_hi",
+        emotion: str = "neutral",
+        intensity: float = 0.55,
+        exaggeration: float = 0.65,
+        cfg_weight: float = 0.0,
+        description: str = "",
+        speaker_ref_wav: Path | None = None,
+    ) -> tuple[Path, str]:
+        """Offload Chatterbox-Multilingual / Indic-Parler emotional synthesis to free T4 GPU."""
+        output_wav.parent.mkdir(parents=True, exist_ok=True)
+        files: dict[str, Any] = {}
+        ref_fp = None
+        try:
+            if speaker_ref_wav is not None and speaker_ref_wav.exists():
+                ref_fp = open(speaker_ref_wav, "rb")
+                files["speaker_ref_wav"] = (speaker_ref_wav.name, ref_fp, "audio/wav")
+
+            data = {
+                "text": text,
+                "target_language": target_language,
+                "voice_engine": voice_engine,
+                "emotion": emotion,
+                "intensity": str(intensity),
+                "exaggeration": str(exaggeration),
+                "cfg_weight": str(cfg_weight),
+                "description": description,
+            }
+            with httpx2.Client(
+                timeout=httpx2.Timeout(20.0, read=self.timeout_sec, write=60.0),
+                follow_redirects=True,
+            ) as client:
+                resp = client.post(
+                    f"{self.worker_url}/api/v1/tts/synthesize-emotional",
+                    headers=self._headers(),
+                    files=files or None,
+                    data=data,
+                )
+                resp.raise_for_status()
+                output_wav.write_bytes(resp.content)
+                backend = resp.headers.get("X-DubForge-TTS-Backend", f"t4:{voice_engine}")
+                return output_wav, backend
+        finally:
+            if ref_fp is not None:
+                ref_fp.close()

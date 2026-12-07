@@ -635,8 +635,34 @@ class IsochronousTranslator:
         eligible = [
             s
             for s in segments
-            if not s.skip_dub and s.segment_type == "dialogue" and s.source_text.strip()
+            if not s.skip_dub
+            and s.segment_type == "dialogue"
+            and s.source_text.strip()
+            and not (s.status == "gemini_cinema_done" and s.translated_text.strip())
         ]
+        # Keep segments already translated by Multimodal Gemini Cinema Audio Mode untouched
+        for seg in segments:
+            if (
+                not seg.skip_dub
+                and seg.segment_type == "dialogue"
+                and seg.status == "gemini_cinema_done"
+                and seg.translated_text.strip()
+            ):
+                budget = seg.syllable_budget or estimate_syllable_budget(
+                    max(0.25, seg.end_sec - seg.start_sec), target_language
+                )
+                est_syls = count_syllables(seg.translated_text, target_language)
+                results.append(
+                    TranslatedSegmentResult(
+                        segment_id=seg.id,
+                        source_text=seg.source_text,
+                        translated_text=seg.translated_text,
+                        syllable_budget=budget,
+                        estimated_syllables=est_syls,
+                        duration_ratio=round(est_syls / max(1, budget), 3),
+                        backend="gemini-cinema-audio",
+                    )
+                )
         total_eligible = len(eligible)
         for pos, seg in enumerate(eligible):
             if progress_callback is not None:

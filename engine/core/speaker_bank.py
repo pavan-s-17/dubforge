@@ -13,6 +13,7 @@ from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.fft import dct
 
 from engine.config import DubForgeSettings
+from engine.core.emotion_analyzer import analyze_gender_and_formants
 from engine.core.media_utils import (
     detect_vad_intervals,
     read_wav_float32,
@@ -37,6 +38,8 @@ class _AnalyzedSegment:
     audio_24k: np.ndarray
     embedding: np.ndarray
     pitch_hz: float
+    gender: str
+    vtl_hz: float
     snr_db: float
     cleanliness_score: float
 
@@ -118,7 +121,7 @@ class SpeakerBankBuilder:
             dlg_16k = resample_mono(dlg_slice, sr, 16000)
             dlg_24k = resample_mono(dlg_slice, sr, 24000)
 
-            embedding, pitch_hz = self._extract_embedding(dlg_16k, 16000, onnx_model)
+            embedding, pitch_hz, gender, vtl_hz = self._extract_embedding(dlg_16k, 16000, onnx_model)
             snr_db = self._estimate_snr_db(dlg_slice, mus_slice, sfx_slice)
             dur = max(0.1, seg.end_sec - seg.start_sec)
             peak = float(np.max(np.abs(dlg_slice))) if dlg_slice.size else 0.0
@@ -131,6 +134,8 @@ class SpeakerBankBuilder:
                     audio_24k=dlg_24k,
                     embedding=embedding,
                     pitch_hz=pitch_hz,
+                    gender=gender,
+                    vtl_hz=vtl_hz,
                     snr_db=snr_db,
                     cleanliness_score=clean_score,
                 )
@@ -209,7 +214,7 @@ class SpeakerBankBuilder:
             sl = slice_audio(mono_16k, sr, iv.start_sec, iv.end_sec)
             if len(sl) < int(0.40 * sr):
                 continue
-            emb, pitch_hz = self._extract_embedding(sl, sr, onnx_model)
+            emb, pitch_hz, gender, vtl_hz = self._extract_embedding(sl, sr, onnx_model)
             audio_24k = resample_mono(sl, sr, 24000)
             snr_db = self._estimate_snr_db(sl, np.zeros(1, dtype=np.float32), np.zeros(1, dtype=np.float32))
             dur = max(0.1, iv.end_sec - iv.start_sec)
@@ -232,6 +237,8 @@ class SpeakerBankBuilder:
                     audio_24k=audio_24k,
                     embedding=emb,
                     pitch_hz=pitch_hz,
+                    gender=gender,
+                    vtl_hz=vtl_hz,
                     snr_db=snr_db,
                     cleanliness_score=snr_db + min(6.0, dur) * 0.8,
                 )
@@ -286,12 +293,15 @@ class SpeakerBankBuilder:
                 updates.append((seg.id, seg.speaker_label))
                 continue
             sl_16k = resample_mono(sl, sr, 16000)
-            emb, _ = self._extract_embedding(sl_16k, 16000, onnx_model)
+            emb, _, _, _ = self._extract_embedding(sl_16k, 16000, onnx_model)
             best_label = max(
                 spk_vecs,
                 key=lambda item: float(np.dot(emb, item[1]) / ((np.linalg.norm(emb) * np.linalg.norm(item[1])) + 1e-9)),
             )[0]
             seg.speaker_label = best_label
+            matched_spk = next((s for s in speakers if s.speaker_label == best_label), None)
+            if matched_spk and matched_spk.gender in ("male", "female"):
+                seg.gender = matched_spk.gender
             updates.append((seg.id, best_label))
 
         if updates:
@@ -332,6 +342,15 @@ class SpeakerBankBuilder:
             total_sec = sum(max(0.0, g.segment.end_sec - g.segment.start_sec) for g in group)
             pitches = [g.pitch_hz for g in group if g.pitch_hz > 50.0]
             median_pitch = float(np.median(pitches)) if pitches else 0.0
+            # Aggregate formant-aware gender across segments and ref_wav rather than raw pitch alone
+            male_w = sum(max(0.2, g.segment.end_sec - g.segment.start_sec) for g in group if g.gender == "male")
+            female_w = sum(max(0.2, g.segment.end_sec - g.segment.start_sec) for g in group if g.gender == "female")
+            ref_16k = resample_mono(ref_wav, 24000, 16000)
+            ref_gender, ref_conf, _, _ = analyze_gender_and_formants(ref_16k, 16000)
+            if abs(female_w - male_w) > 0.4:
+                cluster_gender = "female" if female_w > male_w else "male"
+            else:
+                cluster_gender = ref_gender if ref_conf >= 0.55 else "male"
             mean_emb = np.mean(np.stack([g.embedding for g in group], axis=0), axis=0)
             norm = float(np.linalg.norm(mean_emb)) + 1e-9
             mean_emb = (mean_emb / norm).tolist()
@@ -347,6 +366,7 @@ class SpeakerBankBuilder:
                     snr_db=round(best_snr, 2),
                     total_speaking_sec=round(total_sec, 3),
                     pitch_median_hz=round(median_pitch, 2),
+                    gender=cluster_gender,
                     embedding=[round(float(v), 5) for v in mean_emb],
                 )
             )
@@ -371,6 +391,7 @@ class SpeakerBankBuilder:
                     "snr_db": s.snr_db,
                     "total_speaking_sec": s.total_speaking_sec,
                     "pitch_median_hz": s.pitch_median_hz,
+                    "gender": s.gender,
                 }
                 for s in speaker_records
             ],
@@ -386,8 +407,8 @@ class SpeakerBankBuilder:
 
     def _extract_embedding(
         self, audio_16k: np.ndarray, sr: int, onnx_model: Path | None
-    ) -> tuple[np.ndarray, float]:
-        pitch_hz = self._estimate_median_pitch(audio_16k, sr)
+    ) -> tuple[np.ndarray, float, str, float]:
+        gender, _, pitch_hz, vtl_hz = analyze_gender_and_formants(audio_16k, sr)
 
         if onnx_model is not None and ort is not None:
             try:
@@ -400,11 +421,11 @@ class SpeakerBankBuilder:
                     x = fbank[np.newaxis, :, :].astype(np.float32)
                     emb = np.asarray(session.run(None, {inp.name: x})[0]).squeeze()
                     emb = emb / (np.linalg.norm(emb) + 1e-9)
-                    return emb.astype(np.float32), pitch_hz
+                    return emb.astype(np.float32), pitch_hz, gender, vtl_hz
             except Exception as exc:
                 logger.debug("Speaker ONNX embedding fallback triggered: %s", exc)
 
-        # Unit-normalized MFCC timbre + weighted pitch/spectral voiceprint
+        # Unit-normalized MFCC timbre + formant vocal-tract scale + restrained pitch voiceprint
         log_mel = self._compute_log_mel(audio_16k, sr, n_mels=26)
         mfcc = dct(log_mel, type=2, axis=1, norm="ortho")[:, 1:21]
         mfcc_mean = np.mean(mfcc, axis=0)
@@ -417,17 +438,21 @@ class SpeakerBankBuilder:
         centroid = (float(np.sum(freqs * spec) / np.sum(spec)) - 1200.0) / 1000.0
         rolloff_idx = int(np.searchsorted(np.cumsum(spec), 0.85 * np.sum(spec)))
         rolloff = (float(freqs[min(rolloff_idx, len(freqs) - 1)]) - 2400.0) / 1500.0
-        pitch_feat = (pitch_hz - 160.0) / 45.0 if pitch_hz > 0.0 else 0.0
+        pitch_feat = (pitch_hz - 160.0) / 55.0 if pitch_hz > 0.0 else 0.0
+        vtl_feat = (vtl_hz - 1960.0) / 320.0
 
         emb = np.concatenate(
             [
-                0.55 * mfcc_mean_unit,
+                0.60 * mfcc_mean_unit,
                 0.25 * mfcc_std_unit,
-                np.array([0.85 * pitch_feat, 0.30 * centroid, 0.25 * rolloff], dtype=np.float32),
+                np.array(
+                    [0.35 * pitch_feat, 0.55 * vtl_feat, 0.25 * centroid, 0.20 * rolloff],
+                    dtype=np.float32,
+                ),
             ]
         ).astype(np.float32)
         emb = emb / (np.linalg.norm(emb) + 1e-9)
-        return emb, pitch_hz
+        return emb, pitch_hz, gender, vtl_hz
 
     @staticmethod
     def _compute_log_mel(audio_16k: np.ndarray, sr: int, n_mels: int = 26) -> np.ndarray:

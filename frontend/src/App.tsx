@@ -16,7 +16,10 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ChunkProgressQueue } from "@/components/studio/ChunkProgressQueue";
-import { SegmentScriptEditor } from "@/components/studio/SegmentScriptEditor";
+import {
+  SegmentScriptEditor,
+  type SegmentRegenerateOverrides,
+} from "@/components/studio/SegmentScriptEditor";
 import { StudioSettingsModal } from "@/components/studio/StudioSettingsModal";
 import { VideoPreviewPanel } from "@/components/studio/VideoPreviewPanel";
 import { WaveformTimelinePanel } from "@/components/studio/WaveformTimelinePanel";
@@ -44,11 +47,13 @@ import {
 import { cn } from "@/lib/utils";
 import type {
   AIStudioSettings,
+  AsrMode,
   HealthStatus,
   JobBundle,
   LanguageAnalysisResult,
   LipSyncMode,
   SegmentInfo,
+  VoiceMode,
 } from "@/types/studio";
 
 const BASE_SOURCE_LANG_OPTIONS: Array<{ code: string; label: string }> = [
@@ -77,7 +82,8 @@ export function App() {
   const [sourceLang, setSourceLang] = useState("auto");
   const [targetLang, setTargetLang] = useState("hi");
   const [dubOnlySourceLang, setDubOnlySourceLang] = useState(true);
-  const [voiceMode, setVoiceMode] = useState<"fast_cpu" | "cloned">("fast_cpu");
+  const [voiceMode, setVoiceMode] = useState<VoiceMode>("chatterbox_hi");
+  const [asrMode, setAsrMode] = useState<AsrMode>("whisper_large_v3");
   const [lipsyncMode, setLipsyncMode] = useState<LipSyncMode>("off");
   const [remoteWorkerUrl, setRemoteWorkerUrl] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -388,6 +394,7 @@ export function App() {
         target_language: targetLang,
         dub_only_source_lang: dubOnlySourceLang,
         voice_mode: voiceMode,
+        asr_mode: asrMode,
         lipsync_mode: lipsyncMode,
         remote_worker_url: lipsyncMode === "remote_t4" ? remoteWorkerUrl.trim() : null,
       });
@@ -428,18 +435,29 @@ export function App() {
     setPlayheadSec(seg.start_sec);
   };
 
-  const handleRegenerate = async (segmentId: string, translatedText: string) => {
+  const handleRegenerate = async (
+    segmentId: string,
+    translatedText: string,
+    overrides?: SegmentRegenerateOverrides
+  ) => {
     if (!isLiveJob) {
       setBundle((prev) => ({
         ...prev,
         segments: prev.segments.map((s) =>
-          s.id === segmentId ? { ...s, translated_text: translatedText, status: "edited" } : s
+          s.id === segmentId
+            ? { ...s, translated_text: translatedText, ...overrides, status: "edited" }
+            : s
         ),
       }));
       setStatusBanner("Start processing a job before regenerating audio segments.");
       return;
     }
-    const res = await regenerateSegment(engineUrl, segmentId, { translated_text: translatedText });
+    const res = await regenerateSegment(engineUrl, segmentId, {
+      translated_text: translatedText,
+      emotion: overrides?.emotion,
+      intensity: overrides?.intensity,
+      gender: overrides?.gender,
+    });
     setBundle((prev) => ({
       ...prev,
       segments: prev.segments.map((s) => (s.id === segmentId ? res.segment : s)),
@@ -695,15 +713,30 @@ export function App() {
               </Tabs>
 
               <span className="ml-1 text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
-                Voice:
+                Voice Engine:
               </span>
               <Tabs
                 value={voiceMode}
-                onValueChange={(v) => setVoiceMode(v as "fast_cpu" | "cloned")}
+                onValueChange={(v) => setVoiceMode(v as VoiceMode)}
               >
                 <TabsList>
+                  <TabsTrigger value="chatterbox_hi">Chatterbox Clone + Emotion</TabsTrigger>
+                  <TabsTrigger value="indic_parler">Indic-Parler Emotion</TabsTrigger>
                   <TabsTrigger value="fast_cpu">Fast CPU</TabsTrigger>
-                  <TabsTrigger value="cloned">Cloned</TabsTrigger>
+                </TabsList>
+              </Tabs>
+
+              <span className="ml-1 text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
+                ASR Quality:
+              </span>
+              <Tabs
+                value={asrMode}
+                onValueChange={(v) => setAsrMode(v as AsrMode)}
+              >
+                <TabsList>
+                  <TabsTrigger value="whisper_large_v3">Whisper Large-v3</TabsTrigger>
+                  <TabsTrigger value="gemini_cinema">Gemini Cinema Audio</TabsTrigger>
+                  <TabsTrigger value="fast_small">Fast Small</TabsTrigger>
                 </TabsList>
               </Tabs>
             </div>

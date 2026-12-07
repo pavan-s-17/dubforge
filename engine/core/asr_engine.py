@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import shutil
 import tempfile
 import threading
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
+from pydantic import BaseModel, Field
 
 from engine.config import DubForgeSettings
+from engine.core.emotion_analyzer import VALID_EMOTIONS, analyze_segment_emotion
 from engine.core.media_utils import (
     detect_vad_intervals,
     extract_wav,
@@ -24,9 +28,11 @@ from engine.core.media_utils import (
     slice_audio,
     to_mono,
 )
+from engine.core.remote_worker import RemoteWorkerClient
 from engine.core.speaker_bank import SpeakerBankBuilder
 from engine.core.translator import estimate_syllable_budget
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord, SpeakerRecord
+from engine.settings_store import DEFAULT_GEMINI_MODEL, load_runtime_settings
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +123,52 @@ def normalize_whisper_language(lang: str | None) -> str:
     return clean[:2] if len(clean) >= 2 else "en"
 
 
+def build_indic_codemixed_prompt(source_language: str | None) -> str:
+    """Build Whisper initial_prompt encouraging accurate Indic + English loanword spelling."""
+    code = normalize_whisper_language(source_language) if source_language not in ("", "auto", None) else ""
+    label = LANGUAGE_LABELS.get(code, "Indic")
+    return (
+        f"Natural {label} cinema dialogue with common English code-mixed words: "
+        "love letter, leave letter, madam, sir, problem, case, police, tension, sorry, thank you."
+    )
+
+
+class _GeminiCinemaLine(BaseModel):
+    """Structured multimodal Gemini extraction per spoken dialogue window."""
+
+    segment_id: str = Field(description="Exact segment_id from requested time windows")
+    source_text: str = Field(description="Word-accurate transcript keeping English loanwords naturally")
+    translated_text: str = Field(
+        description="Idiomatic, natural cinema dubbing translation fitting the original syllable cadence"
+    )
+    detected_lang: str = Field(default="te", description="ISO 639-1 2-letter spoken language code")
+    speaker_id: str = Field(default="SPEAKER_00", description="Speaker turn identifier")
+    gender: str = Field(default="male", description="Verified biological voice gender: male or female")
+    emotion: str = Field(
+        default="neutral",
+        description="One of: angry, shouting, playful, romantic, pleading, tense, sarcastic, neutral",
+    )
+    intensity: float = Field(default=0.55, ge=0.1, le=2.0, description="Vocal delivery intensity")
+
+
+class _GeminiCinemaChunkResponse(BaseModel):
+    """Batch response from multimodal Gemini Cinema Audio analysis."""
+
+    segments: list[_GeminiCinemaLine] = Field(default_factory=list)
+
+
+def _encode_pcm_wav_bytes(audio_16k: np.ndarray, sr: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    clipped = np.clip(audio_16k, -1.0, 1.0)
+    pcm16 = (clipped * 32767.0).astype(np.int16)
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
 class ASREngine:
     """
     Runs CTranslate2-accelerated faster-whisper (int8, vad_filter=False)
@@ -130,12 +182,16 @@ class ASREngine:
         self.settings = settings
         self.speaker_bank = SpeakerBankBuilder(settings)
 
-    def _get_model(self) -> tuple[Any, str]:
+    def _get_model(self, asr_mode: str = "whisper_large_v3") -> tuple[Any, str]:
         if not HAS_FASTER_WHISPER:
             raise RuntimeError(
                 "faster-whisper is not installed. Run: pip install faster-whisper"
             )
-        model_dir = self.settings.whisper_model_dir
+        model_dir = (
+            self.settings.whisper_small_dir
+            if asr_mode == "fast_small" and (self.settings.whisper_small_dir / "model.bin").exists()
+            else self.settings.whisper_model_dir
+        )
         if not (model_dir / "model.bin").exists():
             raise FileNotFoundError(
                 f"Whisper CTranslate2 model not found in {model_dir}. "
@@ -156,6 +212,105 @@ class ASREngine:
                     local_files_only=True,
                 )
             return self._MODEL_CACHE[key], f"faster-whisper:{model_dir.name}:{compute_type}"
+
+    def analyze_chunk_cinema_gemini(
+        self,
+        dialogue_wav_path: Path,
+        segments: list[SegmentRecord],
+        source_language: str,
+        target_language: str,
+        api_key: str,
+        gemini_model: str = DEFAULT_GEMINI_MODEL,
+        timeout_ms: int = 30000,
+    ) -> dict[str, _GeminiCinemaLine]:
+        """
+        Optional AI Studio Multimodal Cinema Audio Mode:
+        Sends the clean separated dialogue.wav stem to Gemini to extract transcript,
+        cinematic idiomatic translation, speaker gender, and delivery emotion in one pass.
+        Returns {} cleanly on any error so local Whisper+IndicTrans2 takes over seamlessly.
+        """
+        clean_key = (api_key or "").strip()
+        if not clean_key or not segments or not dialogue_wav_path.exists():
+            return {}
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError:
+            return {}
+
+        pcm, sr = read_wav_float32(dialogue_wav_path)
+        mono_16k = resample_mono(to_mono(pcm), sr, 16000)
+        wav_bytes = _encode_pcm_wav_bytes(mono_16k, 16000)
+        if len(wav_bytes) > 19_000_000:
+            logger.warning("dialogue.wav exceeds 19MB inline limit; falling back cleanly.")
+            return {}
+
+        cue_windows = [
+            {
+                "segment_id": s.id,
+                "start_sec": round(s.chunk_start_sec, 2),
+                "end_sec": round(s.chunk_end_sec, 2),
+                "speaker_hint": s.speaker_label,
+            }
+            for s in segments
+        ]
+        src_hint = (
+            "auto-detected mixed speech"
+            if source_language in ("", "auto", None)
+            else LANGUAGE_LABELS.get(normalize_whisper_language(source_language), source_language)
+        )
+        tgt_label = LANGUAGE_LABELS.get(normalize_whisper_language(target_language), target_language)
+
+        prompt_text = (
+            f"Source audio cues ({src_hint}) -> Target dubbing language ({tgt_label}):\n"
+            + json.dumps(cue_windows, ensure_ascii=False)
+        )
+        system_instruction = (
+            f"You are an expert cinema dubbing director analyzing a clean movie dialogue stem.\n"
+            f"For EVERY segment_id in the cue windows:\n"
+            f"1. Listen directly to the exact time window [start_sec, end_sec] in the WAV audio.\n"
+            f"2. Transcribe word-accurately in source_text, preserving English code-mixed loanwords naturally.\n"
+            f"3. Write translated_text as natural, cinematic, idiomatic spoken {tgt_label} "
+            f"matching the rhythm and syllable count of the original delivery (NOT literal machine translation).\n"
+            f"4. Verify vocal gender ('male' or 'female' strictly from vocal tract resonance, ignoring shouting pitch elevation).\n"
+            f"5. Classify emotion from {list(VALID_EMOTIONS)} and vocal intensity from 0.1 to 1.0."
+        )
+
+        chosen_model = (gemini_model or DEFAULT_GEMINI_MODEL).strip()
+        try:
+            client = genai.Client(
+                api_key=clean_key,
+                http_options=types.HttpOptions(timeout=timeout_ms),
+            )
+            audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+            resp = client.models.generate_content(
+                model=chosen_model,
+                contents=[audio_part, prompt_text],
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.2,
+                    response_mime_type="application/json",
+                    response_schema=_GeminiCinemaChunkResponse,
+                ),
+            )
+            parsed = getattr(resp, "parsed", None)
+            if isinstance(parsed, _GeminiCinemaChunkResponse):
+                batch = parsed
+            else:
+                raw = (getattr(resp, "text", None) or "").strip()
+                if not raw:
+                    return {}
+                batch = _GeminiCinemaChunkResponse.model_validate_json(raw)
+        except Exception as exc:
+            logger.warning("Gemini Cinema Audio pass failed (%s); falling back to offline ASR.", exc)
+            return {}
+
+        valid_ids = {s.id for s in segments}
+        out: dict[str, _GeminiCinemaLine] = {}
+        for item in batch.segments:
+            if item.segment_id in valid_ids and item.source_text.strip():
+                out[item.segment_id] = item
+        return out
 
     def analyze_languages(
         self,
@@ -320,6 +475,8 @@ class ASREngine:
         job_workspace: Path | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
         dub_only_source_lang: bool = True,
+        asr_mode: str = "whisper_large_v3",
+        remote_worker_url: str | None = None,
     ) -> ASRChunkResult:
         """
         Transcribe unlocked dialogue segments in a chunk using faster-whisper INT8,
@@ -350,7 +507,6 @@ class ASREngine:
                 transcribed_count=0,
             )
 
-        model, backend_name = self._get_model()
         pcm, sr = read_wav_float32(Path(chunk.dialogue_stem_path))
         dlg_16k = resample_mono(to_mono(pcm), sr, 16000)
 
@@ -360,12 +516,49 @@ class ASREngine:
             else normalize_whisper_language(source_language)
         )
         lang_hint: str | None = concrete_src
+        spk_gender_map = {s.speaker_label: s.gender for s in speakers}
 
+        # Optional Gemini Cinema Audio Mode (single multimodal pass: transcript + idiom translation + emotion + gender)
+        gemini_lines: dict[str, _GeminiCinemaLine] = {}
+        runtime_cfg = load_runtime_settings(self.settings)
+        if asr_mode == "gemini_cinema" and runtime_cfg.has_api_key:
+            if progress_callback is not None:
+                progress_callback(1, max(1, len(dialogue_segs)), "Gemini Cinema Audio")
+            gemini_lines = self.analyze_chunk_cinema_gemini(
+                dialogue_wav_path=Path(chunk.dialogue_stem_path),
+                segments=dialogue_segs,
+                source_language=source_language,
+                target_language=target_language,
+                api_key=runtime_cfg.gemini_api_key,
+                gemini_model=runtime_cfg.gemini_model,
+            )
+
+        # Remote T4 client for Whisper Large-v3 CUDA FP16 offload when configured
+        remote_client: RemoteWorkerClient | None = None
+        if remote_worker_url and asr_mode == "whisper_large_v3":
+            try:
+                remote_client = RemoteWorkerClient(str(remote_worker_url))
+            except Exception:
+                remote_client = None
+
+        model, backend_name = self._get_model(asr_mode)
+        if gemini_lines:
+            backend_name = f"gemini_cinema:{runtime_cfg.gemini_model}"
+
+        codemix_prompt = build_indic_codemixed_prompt(concrete_src)
+        beam_n = 5 if asr_mode == "whisper_large_v3" else 3
         lang_votes: dict[str, float] = {}
         words_by_segment: dict[str, list[dict[str, Any]]] = {}
         pad_samples = int(0.15 * 16000)  # 150ms silence pad prevents clipped first/last phonemes
 
         total_dlg = len(dialogue_segs)
+        prev_context_text = codemix_prompt
+        tmp_asr_dir = (
+            (job_workspace / "asr" / "tmp_slices") if job_workspace is not None else None
+        )
+        if remote_client is not None and tmp_asr_dir is not None:
+            tmp_asr_dir.mkdir(parents=True, exist_ok=True)
+
         for seg_pos, seg in enumerate(dialogue_segs):
             if progress_callback is not None:
                 progress_callback(seg_pos + 1, total_dlg, seg.speaker_label)
@@ -373,6 +566,55 @@ class ASREngine:
                 dlg_16k, 16000, seg.chunk_start_sec, seg.chunk_end_sec
             )
             if audio_slice.size < 1600:
+                continue
+
+            g_line = gemini_lines.get(seg.id)
+            spk_prior_gender = spk_gender_map.get(seg.speaker_label, "unknown")
+
+            if g_line is not None:
+                det_lang = normalize_whisper_language(g_line.detected_lang or concrete_src or "en")
+                locked_secondary = bool(
+                    concrete_src is not None
+                    and dub_only_source_lang
+                    and det_lang != concrete_src
+                    and (seg.chunk_end_sec - seg.chunk_start_sec) >= 0.65
+                )
+                seg.detected_lang = det_lang
+                seg.source_text = g_line.source_text.strip()
+                if g_line.speaker_id:
+                    seg.speaker_label = g_line.speaker_id.strip()
+                seg_words = []
+                emo = analyze_segment_emotion(
+                    audio_slice,
+                    16000,
+                    source_text=seg.source_text,
+                    hint_emotion=g_line.emotion,
+                    hint_intensity=float(g_line.intensity),
+                    hint_gender=g_line.gender.lower() if g_line.gender.lower() in ("male", "female") else None,
+                    speaker_gender=spk_prior_gender,
+                    source_language=det_lang,
+                    target_language=target_language,
+                )
+                seg.gender = emo.gender
+                seg.emotion = emo.emotion
+                seg.intensity = emo.intensity
+                seg.source_rms_db = emo.source_rms_db
+                seg.speaking_rate = emo.speaking_rate
+                seg.delivery_style = emo.delivery_style
+                lang_votes[det_lang] = lang_votes.get(det_lang, 0.0) + max(0.2, seg.end_sec - seg.start_sec)
+
+                if locked_secondary:
+                    seg.skip_dub = True
+                    seg.lock_reason = "secondary_language_locked"
+                    seg.status = "locked"
+                    seg.syllable_budget = 0
+                else:
+                    seg.translated_text = g_line.translated_text.strip()
+                    seg.syllable_budget = estimate_syllable_budget(
+                        max(0.25, seg.end_sec - seg.start_sec), target_language
+                    )
+                    seg.status = "gemini_cinema_done" if seg.translated_text else "transcribed"
+                words_by_segment[seg.id] = seg_words
                 continue
 
             padded = np.pad(audio_slice, (pad_samples, pad_samples), mode="constant").astype(
@@ -398,47 +640,105 @@ class ASREngine:
                 else:
                     seg.detected_lang = concrete_src
 
-            wh_segments, info = model.transcribe(
-                padded,
-                language=seg_transcribe_lang,
-                beam_size=2 if locked_secondary else 4,
-                vad_filter=False,  # Gate 3 Silero VAD + singing lock already filtered segments
-                word_timestamps=True,
-                condition_on_previous_text=False,
-                without_timestamps=False,
-            )
-
+            # Optional free T4 Large-v3 offload for code-mixed cinema speech
+            used_remote_asr = False
             collected_texts: list[str] = []
-            seg_words: list[dict[str, Any]] = []
-            offset_pad = 0.15
+            seg_words = []
+            det_prob = 0.92
+            info = None
 
-            for wseg in wh_segments:
-                txt = (wseg.text or "").strip()
-                if txt:
-                    collected_texts.append(txt)
-                if getattr(wseg, "words", None):
-                    for w in wseg.words:
-                        w_start = max(
-                            0.0, float(w.start) - offset_pad + seg.start_sec
-                        )
-                        w_end = max(w_start, float(w.end) - offset_pad + seg.start_sec)
-                        seg_words.append(
-                            {
-                                "word": w.word,
-                                "start_sec": round(w_start, 3),
-                                "end_sec": round(w_end, 3),
-                                "probability": round(float(getattr(w, "probability", 0.0)), 3),
-                            }
-                        )
+            if remote_client is not None and tmp_asr_dir is not None and not locked_secondary:
+                slice_wav = tmp_asr_dir / f"{seg.id}.wav"
+                try:
+                    slice_wav.write_bytes(_encode_pcm_wav_bytes(padded, 16000))
+                    rem = remote_client.transcribe_audio(
+                        audio_wav=slice_wav,
+                        source_language=seg_transcribe_lang or "auto",
+                        initial_prompt=prev_context_text,
+                        beam_size=beam_n,
+                    )
+                    rem_txt = str(rem.get("text") or "").strip()
+                    if rem_txt:
+                        collected_texts = [rem_txt]
+                        for rseg in rem.get("segments") or []:
+                            for w in rseg.get("words") or []:
+                                seg_words.append(
+                                    {
+                                        "word": w.get("word", ""),
+                                        "start_sec": round(max(0.0, float(w.get("start_sec", 0.0)) - 0.15 + seg.start_sec), 3),
+                                        "end_sec": round(max(0.0, float(w.get("end_sec", 0.0)) - 0.15 + seg.start_sec), 3),
+                                        "probability": float(w.get("probability", 0.9)),
+                                    }
+                                )
+                        det_lang_val = normalize_whisper_language(rem.get("language") or seg_transcribe_lang or "en")
+                        seg.detected_lang = det_lang_val
+                        det_prob = float(rem.get("language_probability", 0.95))
+                        backend_name = str(rem.get("backend") or "t4:faster-whisper-large-v3")
+                        used_remote_asr = True
+                except Exception as exc:
+                    logger.debug("Remote T4 ASR fallback to local Whisper: %s", exc)
+                finally:
+                    slice_wav.unlink(missing_ok=True)
+
+            if not used_remote_asr:
+                wh_segments, info = model.transcribe(
+                    padded,
+                    language=seg_transcribe_lang,
+                    beam_size=2 if locked_secondary else beam_n,
+                    vad_filter=False,  # Gate 3 Silero VAD + singing lock already filtered segments
+                    word_timestamps=True,
+                    condition_on_previous_text=not locked_secondary,
+                    initial_prompt=prev_context_text if not locked_secondary else None,
+                    without_timestamps=False,
+                )
+
+                offset_pad = 0.15
+                for wseg in wh_segments:
+                    txt = (wseg.text or "").strip()
+                    if txt:
+                        collected_texts.append(txt)
+                    if getattr(wseg, "words", None):
+                        for w in wseg.words:
+                            w_start = max(
+                                0.0, float(w.start) - offset_pad + seg.start_sec
+                            )
+                            w_end = max(w_start, float(w.end) - offset_pad + seg.start_sec)
+                            seg_words.append(
+                                {
+                                    "word": w.word,
+                                    "start_sec": round(w_start, 3),
+                                    "end_sec": round(w_end, 3),
+                                    "probability": round(float(getattr(w, "probability", 0.0)), 3),
+                                }
+                            )
 
             full_text = " ".join(collected_texts).strip()
+            if full_text and not locked_secondary:
+                prev_context_text = f"{codemix_prompt} {full_text[-120:]}"
+
             det_lang = normalize_whisper_language(
-                seg.detected_lang or getattr(info, "language", None) or (lang_hint or "en")
+                seg.detected_lang or (getattr(info, "language", None) if info else None) or (lang_hint or "en")
             )
-            det_prob = float(getattr(info, "language_probability", 0.9))
+            if info is not None:
+                det_prob = float(getattr(info, "language_probability", 0.9))
             lang_votes[det_lang] = lang_votes.get(det_lang, 0.0) + det_prob * max(
                 0.2, seg.end_sec - seg.start_sec
             )
+
+            emo = analyze_segment_emotion(
+                audio_slice,
+                16000,
+                source_text=full_text,
+                speaker_gender=spk_prior_gender,
+                source_language=det_lang,
+                target_language=target_language,
+            )
+            seg.gender = emo.gender
+            seg.emotion = emo.emotion
+            seg.intensity = emo.intensity
+            seg.source_rms_db = emo.source_rms_db
+            seg.speaking_rate = emo.speaking_rate
+            seg.delivery_style = emo.delivery_style
 
             seg.detected_lang = det_lang
             seg.source_text = full_text

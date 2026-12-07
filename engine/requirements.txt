@@ -34,6 +34,11 @@ sentencepiece>=0.2.0
 kokoro-onnx>=0.4.3
 mediapipe>=0.10.18
 
-# Optional Milestone 2/3 LLM Refinement & Zero-Shot Cloning:
-# llama-cpp-python>=0.3.0
+# Optional Milestone 2/3 & v2.0 Neural Separation, Emotional Cloning & Gemini Cinema:
 google-genai>=1.0.0
+# Optional local GPU/neural packages (also pre-configured in notebooks/dubforge_t4_worker.ipynb):
+# audio-separator>=0.28.0
+# chatterbox-tts>=0.1.2
+# parler-tts>=0.2.2
+# torch>=2.4.0
+# torchaudio>=2.4.0
