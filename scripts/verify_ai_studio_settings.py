@@ -244,6 +244,136 @@ def main() -> None:
                 assert "seg_fallback_01" in asr_out
                 assert load_runtime_settings(asr_settings).use_vertexai is True
 
+                # 4. NEVER misroute 503 / 429 to Vertex AI + auto-retry (1.5s, 3.0s) & failover model
+                from engine.settings_store import execute_gemini_generation, verify_gemini_api_key
+
+                misroute_calls: list[dict] = []
+
+                class _Fake503And429Client:
+                    def __init__(self, **kwargs):
+                        misroute_calls.append(kwargs)
+                        self.vertexai = bool(kwargs.get("vertexai", False))
+                        self.models = self
+
+                    def list(self):
+                        return [
+                            SimpleNamespace(name="models/gemini-2.5-flash", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-2.5-flash-lite", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/text-embedding-004", supported_actions=["embedContent"]),
+                        ]
+
+                    def generate_content(self, **kwargs):
+                        if self.vertexai:
+                            raise AssertionError("MUST NOT route 503/429 into vertexai=True!")
+                        model_name = kwargs.get("model", "")
+                        if model_name == "gemini-4-rate-limit":
+                            raise RuntimeError("429 RESOURCE_EXHAUSTED: Quota exceeded.")
+                        if model_name == "gemini-3.8-flash":
+                            raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+                        # Failover Flash/Lite model succeeds
+                        return SimpleNamespace(
+                            text=json.dumps({"lines": [{"segment_id": "seg_fallback_01", "polished_text": "स्टूडियो में जल्दी स्वागत है!"}]})
+                        )
+
+                sleep_delays: list[float] = []
+                with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
+                    with patch("google.genai.Client", side_effect=lambda **kw: _Fake503And429Client(**kw)):
+                        # 4a. 429 never invokes vertexai=True
+                        try:
+                            execute_gemini_generation(
+                                "AQ.Ab8StandardKey429",
+                                "gemini-4-rate-limit",
+                                lambda cli, m: cli.models.generate_content(model=m),
+                            )
+                            raise AssertionError("Expected 429 error to propagate")
+                        except RuntimeError as r_exc:
+                            assert "429" in str(r_exc)
+                        assert all(not c.get("vertexai") for c in misroute_calls)
+
+                        # 4b. 503 retries twice (1.5s, 3.0s) and fails over to Flash/Lite without vertexai=True
+                        failover_ws = tmp_ws / "ws_503"
+                        failover_settings = DubForgeSettings(
+                            workspace_dir=failover_ws,
+                            db_path=failover_ws / "f503.sqlite",
+                            models_dir=REPO_ROOT / "models",
+                        )
+                        sleep_delays.clear()
+                        misroute_calls.clear()
+                        tr_failover = IsochronousTranslator(failover_settings)
+                        res_503 = tr_failover.refine_batch_with_gemini(
+                            [
+                                {
+                                    "segment_id": "seg_fallback_01",
+                                    "speaker_label": "SPEAKER_00",
+                                    "source_text": "Welcome back to the studio.",
+                                    "draft_text": "स्टूडियो में स्वागत है।",
+                                    "syllable_budget": 10,
+                                    "duration_sec": 2.6,
+                                }
+                            ],
+                            source_language="en",
+                            target_language="hi",
+                            api_key="AQ.Ab8Standard503Key",
+                            model="gemini-3.8-flash",
+                        )
+                        assert res_503 == {"seg_fallback_01": "स्टूडियो में जल्दी स्वागत है!"}
+                        assert sleep_delays == [1.5, 3.0], f"Expected [1.5, 3.0] backoff, got {sleep_delays}"
+                        assert all(not c.get("vertexai") for c in misroute_calls)
+
+                # 5. If Vertex fallback returns 403 PERMISSION_DENIED, surface ORIGINAL AI Studio error
+                class _FakeVertex403Client:
+                    def __init__(self, **kwargs):
+                        self.vertexai = bool(kwargs.get("vertexai", False))
+                        self.models = self
+
+                    def generate_content(self, **kwargs):
+                        if not self.vertexai:
+                            raise RuntimeError("400 INVALID_ARGUMENT: API_KEY_INVALID_ORIGINAL")
+                        raise RuntimeError("403 PERMISSION_DENIED: Vertex AI Express permission denied.")
+
+                with patch("google.genai.Client", side_effect=lambda **kw: _FakeVertex403Client(**kw)):
+                    ok_403, msg_403 = verify_gemini_api_key("AQ.Ab8Vertex403Key", settings=failover_settings)
+                assert ok_403 is False
+                assert "API_KEY_INVALID_ORIGINAL" in msg_403, msg_403
+                assert "403" not in msg_403, msg_403
+
+                # 6. verify_gemini_api_key succeeds via models.list() if all models return 503
+                class _FakeGlobal503Client:
+                    def __init__(self, **kwargs):
+                        self.vertexai = bool(kwargs.get("vertexai", False))
+                        self.models = self
+
+                    def generate_content(self, **kwargs):
+                        if self.vertexai:
+                            raise AssertionError("503 verify MUST NOT fall back to vertexai=True!")
+                        raise RuntimeError("503 UNAVAILABLE: High demand spike.")
+
+                    def list(self):
+                        return [
+                            SimpleNamespace(name="models/gemini-2.5-flash", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-2.5-flash-lite", supported_actions=["generateContent"]),
+                        ]
+
+                sleep_delays.clear()
+                with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
+                    with patch("google.genai.Client", side_effect=lambda **kw: _FakeGlobal503Client(**kw)):
+                        ok_503, msg_503 = verify_gemini_api_key("AQ.Ab8ValidOverloadedKey", settings=failover_settings)
+                        assert ok_503 is True, msg_503
+                        assert "temporarily overloaded" in msg_503 and "fallback ready" in msg_503
+
+                        # 7. GET /settings/ai-studio/models lists live gemini-* models for saved key
+                        client.post(
+                            "/settings/ai-studio",
+                            json={"gemini_api_key": "AIzaLiveModelsKey", "use_vertexai": False},
+                        )
+                        rm = client.get("/settings/ai-studio/models")
+                        assert rm.status_code == 200, rm.text
+                        md = rm.json()
+                        assert md["source"] == "live"
+                        assert "gemini-2.5-flash" in md["models"]
+                        assert "gemini-2.5-flash-lite" in md["models"]
+                        assert "text-embedding-004" not in md["models"]
+
         print("ALL AI STUDIO & VERTEX EXPRESS SETTINGS CHECKS PASSED!")
     finally:
         shutil.rmtree(tmp_ws, ignore_errors=True)

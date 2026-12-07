@@ -1,4 +1,5 @@
 import type {
+  AIStudioModelsResult,
   AIStudioSettings,
   AIStudioTestResult,
   AsrMode,
@@ -190,6 +191,12 @@ export async function fetchAIStudioSettings(baseUrl: string): Promise<AIStudioSe
   const res = await fetch(`${baseUrl}/settings/ai-studio`);
   if (!res.ok) throw new Error(`Settings fetch failed (${res.status})`);
   return (await res.json()) as AIStudioSettings;
+}
+
+export async function fetchAIStudioModels(baseUrl: string): Promise<AIStudioModelsResult> {
+  const res = await fetch(`${baseUrl}/settings/ai-studio/models`);
+  if (!res.ok) throw new Error(`Models fetch failed (${res.status})`);
+  return (await res.json()) as AIStudioModelsResult;
 }
 
 export async function saveAIStudioSettings(

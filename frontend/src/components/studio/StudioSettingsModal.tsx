@@ -1,9 +1,22 @@
-import { CheckCircle2, Cloud, Eye, EyeOff, KeyRound, Loader2, ShieldCheck, Sparkles, X, XCircle } from "lucide-react";
+import {
+  CheckCircle2,
+  Cloud,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  X,
+  XCircle,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  fetchAIStudioModels,
   saveAIStudioSettings,
   testAIStudioKey,
   testRemoteWorker,
@@ -42,11 +55,34 @@ export function StudioSettingsModal({
   const [saving, setSaving] = useState(false);
   const [testingKey, setTestingKey] = useState(false);
   const [testingWorker, setTestingWorker] = useState(false);
+  const [loadingModels, setLoadingModels] = useState(false);
 
+  const [liveModels, setLiveModels] = useState<string[]>(
+    initialSettings.available_models?.length > 0
+      ? initialSettings.available_models
+      : ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-4-hydrogen"]
+  );
+  const [modelsSource, setModelsSource] = useState<"live" | "defaults">("defaults");
   const [keyStatus, setKeyStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [testedVertexAi, setTestedVertexAi] = useState<boolean | null>(null);
   const [workerStatus, setWorkerStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  const refreshLiveModels = async () => {
+    if (!sidecarOnline) return;
+    setLoadingModels(true);
+    try {
+      const res = await fetchAIStudioModels(engineUrl);
+      if (res.models?.length > 0) {
+        setLiveModels(res.models);
+        setModelsSource(res.source === "live" ? "live" : "defaults");
+      }
+    } catch {
+      // Keep default model list cleanly on offline or transient fetch failure
+    } finally {
+      setLoadingModels(false);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -55,18 +91,25 @@ export function StudioSettingsModal({
     setPolishEnabled(initialSettings.ai_studio_polish);
     setGeminiModel(initialSettings.gemini_model || "gemini-3.8-flash");
     setWorkerInput(remoteWorkerUrl || initialSettings.remote_worker_url || "");
+    setLiveModels(
+      initialSettings.available_models?.length > 0
+        ? initialSettings.available_models
+        : ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-4-hydrogen"]
+    );
+    setModelsSource("defaults");
     setKeyStatus(null);
     setTestedVertexAi(null);
     setWorkerStatus(null);
     setSaveError(null);
-  }, [open, initialSettings, remoteWorkerUrl]);
+    if (sidecarOnline && initialSettings.has_api_key) {
+      void refreshLiveModels();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialSettings, remoteWorkerUrl, sidecarOnline, engineUrl]);
 
   if (!open) return null;
 
-  const availableModels =
-    initialSettings.available_models?.length > 0
-      ? initialSettings.available_models
-      : ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"];
+  const availableModels = Array.from(new Set([...liveModels, geminiModel].filter(Boolean)));
 
   const handleTestKey = async () => {
     if (!sidecarOnline) {
@@ -83,6 +126,12 @@ export function StudioSettingsModal({
       setKeyStatus({ ok: res.ok, msg: res.message });
       if (res.ok && typeof res.use_vertexai === "boolean") {
         setTestedVertexAi(res.use_vertexai);
+      }
+      if (res.ok && res.available_models?.length) {
+        setLiveModels(res.available_models);
+        setModelsSource("live");
+      } else if (res.ok && initialSettings.has_api_key) {
+        void refreshLiveModels();
       }
     } catch (err) {
       setKeyStatus({
@@ -267,9 +316,21 @@ export function StudioSettingsModal({
               </div>
 
               <div className="space-y-1">
-                <label className="block text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
-                  Gemini Model
-                </label>
+                <div className="flex items-center justify-between gap-1">
+                  <label className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
+                    Gemini Model {modelsSource === "live" && <span className="text-[#4EDEA3]">(Live)</span>}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void refreshLiveModels()}
+                    disabled={!sidecarOnline || loadingModels}
+                    title="Refresh available Gemini models from key"
+                    className="inline-flex items-center gap-1 text-[10px] text-[#4CD7F6] hover:text-[#E1E2EB] disabled:opacity-40 cursor-pointer"
+                  >
+                    <RefreshCw className={cn("h-2.5 w-2.5", loadingModels && "animate-spin")} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
                 <select
                   value={geminiModel}
                   onChange={(e) => setGeminiModel(e.target.value)}

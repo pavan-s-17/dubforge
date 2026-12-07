@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Sequence, TypeVar
 
 from engine.config import DubForgeSettings
 
@@ -17,9 +19,18 @@ _T = TypeVar("_T")
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 AVAILABLE_GEMINI_MODELS = [
     "gemini-3.8-flash",
-    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-4-hydrogen",
 ]
+FALLBACK_FLASH_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+]
+DEFAULT_RETRY_BACKOFFS: tuple[float, ...] = (1.5, 3.0)
 
 _SETTINGS_LOCK = threading.Lock()
 _TESTED_VERTEXAI_CACHE: dict[str, bool] = {}
@@ -30,21 +41,81 @@ def clean_gemini_api_key(api_key: str | None) -> str:
     return (api_key or "").strip().strip('"').strip("'")
 
 
-def _is_vertex_express_fallback_error(exc: Exception) -> bool:
-    """Return True if an SDK/HTTP exception represents 400 INVALID_ARGUMENT or 401."""
+def _err_meta(exc: Exception) -> tuple[int | None, str, str]:
     code = getattr(exc, "code", None)
-    status_code = getattr(exc, "status_code", None)
+    if code is None:
+        code = getattr(exc, "status_code", None)
+    try:
+        num_code = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        num_code = None
     status = str(getattr(exc, "status", "") or "").upper()
     msg = str(exc).upper()
-    if code in (400, 401) or status_code in (400, 401):
+    return num_code, status, msg
+
+
+def _has_http_code(num_code: int | None, msg: str, target: int) -> bool:
+    if num_code == target:
         return True
-    if "INVALID_ARGUMENT" in status or "INVALID_ARGUMENT" in msg:
+    return bool(re.search(rf"(?<![\d.]){target}(?![\d.])", msg))
+
+
+def _is_transient_overload_error(exc: Exception) -> bool:
+    """Return True strictly for 503 UNAVAILABLE / temporary high-demand spikes."""
+    num_code, status, msg = _err_meta(exc)
+    if num_code == 503 or "UNAVAILABLE" in status or "UNAVAILABLE" in msg:
         return True
-    if "400" in msg and ("API_KEY" in msg or "API KEY" in msg or "INVALID" in msg):
-        return True
-    if "401" in msg or "UNAUTHENTICATED" in msg or "UNAUTHORIZED" in msg:
+    if _has_http_code(num_code, msg, 503) and (
+        "DEMAND" in msg or "OVERLOAD" in msg or "UNAVAILABLE" in msg or "503" in msg
+    ):
         return True
     return False
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Return True for 429 RESOURCE_EXHAUSTED quota errors."""
+    num_code, status, msg = _err_meta(exc)
+    return (
+        num_code == 429
+        or "RESOURCE_EXHAUSTED" in status
+        or "RESOURCE_EXHAUSTED" in msg
+        or _has_http_code(num_code, msg, 429)
+    )
+
+
+def _is_permission_denied_error(exc: Exception) -> bool:
+    """Return True for 403 PERMISSION_DENIED errors."""
+    num_code, status, msg = _err_meta(exc)
+    return (
+        num_code == 403
+        or "PERMISSION_DENIED" in status
+        or "PERMISSION_DENIED" in msg
+        or _has_http_code(num_code, msg, 403)
+    )
+
+
+def _is_vertex_express_fallback_error(exc: Exception) -> bool:
+    """
+    Return True ONLY when standard AI Studio rejected the key itself with
+    400 INVALID_ARGUMENT (API_KEY_INVALID) or 401 UNAUTHENTICATED.
+    Never returns True on 503 UNAVAILABLE, 429 RESOURCE_EXHAUSTED, or 403 PERMISSION_DENIED.
+    """
+    if (
+        _is_transient_overload_error(exc)
+        or _is_rate_limit_error(exc)
+        or _is_permission_denied_error(exc)
+    ):
+        return False
+
+    num_code, status, msg = _err_meta(exc)
+    is_400_invalid_key = _has_http_code(num_code, msg, 400) and (
+        "INVALID_ARGUMENT" in status
+        or "INVALID_ARGUMENT" in msg
+        or "API_KEY_INVALID" in msg
+        or "API KEY NOT VALID" in msg
+    )
+    is_401_unauth = _has_http_code(num_code, msg, 401) or "UNAUTHENTICATED" in status or "UNAUTHENTICATED" in msg
+    return is_400_invalid_key or is_401_unauth
 
 
 @dataclass(slots=True)
@@ -169,6 +240,80 @@ def create_gemini_client(
     return genai.Client(**kwargs)
 
 
+def _normalize_gemini_model_id(raw_name: str | None) -> str:
+    """Normalize resource paths like 'models/gemini-2.5-flash' -> 'gemini-2.5-flash'."""
+    name = str(raw_name or "").strip()
+    if "/" in name:
+        name = name.rsplit("/", 1)[-1].strip()
+    return name
+
+
+def list_gemini_models_from_client(client: Any, *, raise_on_error: bool = False) -> list[str]:
+    """List usable generateContent gemini-* models from an initialized google-genai Client."""
+    try:
+        pager = client.models.list()
+    except Exception:
+        if raise_on_error:
+            raise
+        return []
+
+    found: list[str] = []
+    seen: set[str] = set()
+    try:
+        items = list(pager or [])
+    except Exception:
+        if raise_on_error:
+            raise
+        return []
+
+    for item in items:
+        short = _normalize_gemini_model_id(getattr(item, "name", None))
+        low = short.lower()
+        if not low.startswith("gemini-"):
+            continue
+        if any(skip in low for skip in ("embedding", "aqa", "imagen", "veo", "-tts", "-image")):
+            continue
+        actions = getattr(item, "supported_actions", None)
+        if actions and isinstance(actions, (list, tuple, set)):
+            act_set = {str(a) for a in actions}
+            if "generateContent" not in act_set and "generate_content" not in act_set:
+                continue
+        if short not in seen:
+            seen.add(short)
+            found.append(short)
+
+    # Sort known fast Flash/Lite models toward the top for UX clarity
+    pref_rank = {m: idx for idx, m in enumerate(AVAILABLE_GEMINI_MODELS + FALLBACK_FLASH_MODELS)}
+    found.sort(key=lambda m: (0 if m in pref_rank else (1 if ("flash" in m or "lite" in m) else 2), pref_rank.get(m, 999), m))
+    return found
+
+
+def _select_failover_models(client: Any, primary_model: str) -> list[str]:
+    """Choose up to 3 Flash/Lite fallback models when `primary_model` is overloaded (503)."""
+    live = list_gemini_models_from_client(client, raise_on_error=False)
+    candidates: list[str] = []
+    seen: set[str] = {primary_model}
+
+    if live:
+        live_set = set(live)
+        for m in FALLBACK_FLASH_MODELS + live:
+            if m in live_set and m not in seen and ("flash" in m.lower() or "lite" in m.lower()):
+                seen.add(m)
+                candidates.append(m)
+        if not candidates:
+            for m in live:
+                if m not in seen:
+                    seen.add(m)
+                    candidates.append(m)
+    else:
+        for m in FALLBACK_FLASH_MODELS:
+            if m not in seen:
+                seen.add(m)
+                candidates.append(m)
+
+    return candidates[:3]
+
+
 def execute_gemini_with_fallback(
     api_key: str,
     operation: Callable[[Any], _T],
@@ -180,9 +325,10 @@ def execute_gemini_with_fallback(
     """
     Run `operation(client)` using `create_gemini_client(api_key)`.
 
-    If `api_key` starts with `AQ.` and the standard AI Studio endpoint returns `400 INVALID_ARGUMENT`
-    or `401`, automatically retries with `genai.Client(vertexai=True, api_key=api_key)` (Vertex AI
-    Express Mode) and persists `use_vertexai` in `workspace/settings.json`.
+    ONLY retries with `genai.Client(vertexai=True, api_key=api_key)` if `api_key` starts with
+    `AQ.` AND standard AI Studio fails with `400 INVALID_ARGUMENT` (`API_KEY_INVALID`) or
+    `401 UNAUTHENTICATED`. Never routes `503`/`429`/`403` into Vertex AI, and if the Vertex
+    fallback itself fails with `403 PERMISSION_DENIED`, raises the original AI Studio error.
     """
     clean_key = clean_gemini_api_key(api_key)
     runtime_cfg = load_runtime_settings(settings) if settings is not None else None
@@ -211,16 +357,119 @@ def execute_gemini_with_fallback(
             and _is_vertex_express_fallback_error(exc)
         ):
             logger.info(
-                "AI Studio returned %s for AQ. key; retrying with Vertex AI Express Mode.",
+                "AI Studio rejected AQ. key (%s); retrying with Vertex AI Express Mode.",
                 exc,
             )
             vertex_client = create_gemini_client(clean_key, vertexai=True, timeout_ms=timeout_ms)
-            result = operation(vertex_client)
+            try:
+                result = operation(vertex_client)
+            except Exception as vertex_exc:
+                if _is_permission_denied_error(vertex_exc):
+                    logger.warning(
+                        "Vertex AI Express returned 403 PERMISSION_DENIED (%s); surfacing original AI Studio error (%s).",
+                        vertex_exc,
+                        exc,
+                    )
+                    raise exc from vertex_exc
+                raise
             _TESTED_VERTEXAI_CACHE[clean_key] = True
             if settings is not None:
                 save_runtime_settings(settings, use_vertexai=True)
             return result, True
         raise
+
+
+def execute_gemini_generation(
+    api_key: str,
+    model: str,
+    call_for_model: Callable[[Any, str], _T],
+    *,
+    settings: DubForgeSettings | None = None,
+    use_vertexai: bool | None = None,
+    timeout_ms: int | None = None,
+    backoff_seconds: Sequence[float] = DEFAULT_RETRY_BACKOFFS,
+    enable_model_failover: bool = True,
+) -> tuple[_T, str, bool]:
+    """
+    Execute a `generate_content` call with:
+    1. Strict `AQ.` Vertex Express auto-routing ONLY on `400 INVALID_ARGUMENT` / `401 UNAUTHENTICATED`.
+    2. Automatic retries (`1.5s`, `3s`) on `503 UNAVAILABLE` high-demand spikes.
+    3. Automatic Flash/Lite model failover if the primary model stays `503`.
+    Returns `(result, actual_model_used, used_vertexai)`.
+    """
+    primary_model = (model or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+    def _run_with_503_failover(client: Any) -> tuple[_T, str]:
+        last_exc: Exception | None = None
+        total_attempts = 1 + len(backoff_seconds)
+        for attempt_idx in range(total_attempts):
+            try:
+                return call_for_model(client, primary_model), primary_model
+            except Exception as exc:
+                last_exc = exc
+                if not _is_transient_overload_error(exc):
+                    raise
+                if attempt_idx < len(backoff_seconds):
+                    delay = float(backoff_seconds[attempt_idx])
+                    logger.warning(
+                        "Gemini model %s returned 503 UNAVAILABLE (attempt %d/%d); retrying in %.1fs.",
+                        primary_model,
+                        attempt_idx + 1,
+                        total_attempts,
+                        delay,
+                    )
+                    time.sleep(delay)
+
+        if enable_model_failover:
+            for fb_model in _select_failover_models(client, primary_model):
+                try:
+                    logger.warning(
+                        "Gemini model %s stayed 503 UNAVAILABLE; failing over to %s.",
+                        primary_model,
+                        fb_model,
+                    )
+                    return call_for_model(client, fb_model), fb_model
+                except Exception as fb_exc:
+                    last_exc = fb_exc
+                    if not _is_transient_overload_error(fb_exc):
+                        # Non-503 error on failover model (e.g. model unavailable on key): try next candidate
+                        continue
+
+        assert last_exc is not None
+        raise last_exc
+
+    (res, used_model), used_vertex = execute_gemini_with_fallback(
+        api_key,
+        _run_with_503_failover,
+        settings=settings,
+        use_vertexai=use_vertexai,
+        timeout_ms=timeout_ms,
+    )
+    return res, used_model, used_vertex
+
+
+def fetch_live_gemini_models(
+    api_key: str,
+    *,
+    settings: DubForgeSettings | None = None,
+) -> tuple[list[str], str, bool, str | None]:
+    """List live `gemini-*` models available to the supplied key, falling back to defaults."""
+    clean_key = clean_gemini_api_key(api_key)
+    if not clean_key:
+        return list(AVAILABLE_GEMINI_MODELS), "defaults", False, None
+    try:
+        models, used_vertex = execute_gemini_with_fallback(
+            clean_key,
+            lambda client: list_gemini_models_from_client(client, raise_on_error=True),
+            settings=settings,
+            timeout_ms=8000,
+        )
+        if models:
+            return models, "live", used_vertex, None
+        return list(AVAILABLE_GEMINI_MODELS), "defaults", used_vertex, None
+    except Exception as exc:
+        logger.warning("Failed to fetch live Gemini models (%s); returning default presets.", exc)
+        return list(AVAILABLE_GEMINI_MODELS), "defaults", False, str(exc)
 
 
 def verify_gemini_api_key(
@@ -241,9 +490,9 @@ def verify_gemini_api_key(
 
     chosen_model = (model or DEFAULT_GEMINI_MODEL).strip()
 
-    def _probe(client: Any) -> str:
+    def _probe_model(client: Any, target_model: str) -> str:
         response = client.models.generate_content(
-            model=chosen_model,
+            model=target_model,
             contents="Reply with OK.",
             config=types.GenerateContentConfig(
                 temperature=0.0,
@@ -253,10 +502,10 @@ def verify_gemini_api_key(
         return (getattr(response, "text", None) or "").strip()
 
     try:
-        # Force fresh auto-detection when verifying a key explicitly
-        text, used_vertex = execute_gemini_with_fallback(
+        text, used_model, used_vertex = execute_gemini_generation(
             key,
-            _probe,
+            chosen_model,
+            _probe_model,
             settings=settings,
             use_vertexai=False,
             timeout_ms=8000,
@@ -264,8 +513,32 @@ def verify_gemini_api_key(
         if settings is not None:
             save_runtime_settings(settings, use_vertexai=used_vertex)
         label = "Vertex AI Express Mode" if used_vertex else "Google AI Studio"
+        if used_model != chosen_model:
+            return (
+                True,
+                f"Key valid — {chosen_model} temporarily overloaded; switched/fallback ready ({used_model} via {label}): {text or 'OK'}",
+            )
         return True, f"Connected to {label} ({chosen_model}): {text or 'OK'}"
     except Exception as exc:
-        prefix = "Vertex AI Express" if key.startswith("AQ.") else "AI Studio"
+        if _is_transient_overload_error(exc):
+            # Chosen + failover generate_content hit 503 spikes; confirm key auth via models.list()
+            try:
+                live_models, used_vertex = execute_gemini_with_fallback(
+                    key,
+                    lambda client: list_gemini_models_from_client(client, raise_on_error=True),
+                    settings=settings,
+                    use_vertexai=False,
+                    timeout_ms=8000,
+                )
+                if settings is not None:
+                    save_runtime_settings(settings, use_vertexai=used_vertex)
+                preview = ", ".join(live_models[:3]) if live_models else "models verified"
+                return (
+                    True,
+                    f"Key valid — selected model ({chosen_model}) temporarily overloaded (503); fallback ready ({preview})",
+                )
+            except Exception as list_exc:
+                exc = list_exc
+        prefix = "AI Studio"
         return False, f"{prefix} verification failed: {exc}"
 

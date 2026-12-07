@@ -22,7 +22,7 @@ from engine.settings_store import (
     DEFAULT_GEMINI_MODEL,
     clean_gemini_api_key,
     create_gemini_client,
-    execute_gemini_with_fallback,
+    execute_gemini_generation,
     load_runtime_settings,
 )
 
@@ -578,9 +578,9 @@ class IsochronousTranslator:
         )
 
         try:
-            def _run_polish(client: Any) -> Any:
+            def _run_polish(client: Any, target_model: str) -> Any:
                 return client.models.generate_content(
-                    model=chosen_model,
+                    model=target_model,
                     contents=payload,
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
@@ -590,12 +590,15 @@ class IsochronousTranslator:
                     ),
                 )
 
-            response, _ = execute_gemini_with_fallback(
+            response, used_model, _ = execute_gemini_generation(
                 clean_key,
+                chosen_model,
                 _run_polish,
                 settings=self.settings,
                 timeout_ms=timeout_ms,
             )
+            if used_model != chosen_model:
+                logger.info("AI Studio polish failed over from %s to %s.", chosen_model, used_model)
             parsed = getattr(response, "parsed", None)
             if isinstance(parsed, _GeminiPolishedBatch):
                 batch = parsed

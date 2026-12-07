@@ -36,7 +36,7 @@ from engine.settings_store import (
     DEFAULT_GEMINI_MODEL,
     clean_gemini_api_key,
     create_gemini_client,
-    execute_gemini_with_fallback,
+    execute_gemini_generation,
     load_runtime_settings,
 )
 
@@ -286,9 +286,9 @@ class ASREngine:
         try:
             audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
 
-            def _run_cinema_audio(client: Any) -> Any:
+            def _run_cinema_audio(client: Any, target_model: str) -> Any:
                 return client.models.generate_content(
-                    model=chosen_model,
+                    model=target_model,
                     contents=[audio_part, prompt_text],
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
@@ -298,12 +298,15 @@ class ASREngine:
                     ),
                 )
 
-            resp, _ = execute_gemini_with_fallback(
+            resp, used_model, _ = execute_gemini_generation(
                 clean_key,
+                chosen_model,
                 _run_cinema_audio,
                 settings=self.settings,
                 timeout_ms=timeout_ms,
             )
+            if used_model != chosen_model:
+                logger.info("Gemini Cinema Audio failed over from %s to %s.", chosen_model, used_model)
             parsed = getattr(resp, "parsed", None)
             if isinstance(parsed, _GeminiCinemaChunkResponse):
                 batch = parsed

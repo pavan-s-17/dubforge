@@ -151,6 +151,14 @@ export interface AIStudioTestResult {
   model: string;
   message: string;
   use_vertexai?: boolean;
+  available_models?: string[];
+}
+
+export interface AIStudioModelsResult {
+  models: string[];
+  source: string;
+  use_vertexai?: boolean;
+  error?: string | null;
 }
 
 export interface RemoteWorkerTestResult {

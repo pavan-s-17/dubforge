@@ -25,6 +25,7 @@ from engine.core.pipeline_runner import RollingPipelineRunner
 from engine.db.database import DatabaseManager, JobRecord
 from engine.settings_store import (
     clean_gemini_api_key,
+    fetch_live_gemini_models,
     load_runtime_settings,
     save_runtime_settings,
     verify_gemini_api_key,
@@ -322,6 +323,20 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             settings.remote_worker_url = None
         return updated.to_public_dict()
 
+    @app.get("/settings/ai-studio/models")
+    async def list_ai_studio_models() -> dict[str, Any]:
+        """List available live gemini-* models for the currently saved API key."""
+        current = load_runtime_settings(settings)
+        models, source, used_vertex, err = await asyncio.to_thread(
+            fetch_live_gemini_models, current.gemini_api_key, settings=settings
+        )
+        return {
+            "models": models,
+            "source": source,
+            "use_vertexai": used_vertex,
+            "error": err,
+        }
+
     @app.post("/settings/ai-studio/test")
     async def test_ai_studio_key(payload: TestAIStudioKeyRequest) -> dict[str, Any]:
         """Live connection test for Google AI Studio or Vertex AI Express Mode without exposing keys."""
@@ -332,12 +347,22 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             verify_gemini_api_key, key, model, settings=settings
         )
         updated = load_runtime_settings(settings)
-        return {
+        live_models: list[str] | None = None
+        if ok and key:
+            models, source, _, _ = await asyncio.to_thread(
+                fetch_live_gemini_models, key, settings=settings
+            )
+            if source == "live" and models:
+                live_models = models
+        out: dict[str, Any] = {
             "ok": ok,
             "model": model,
             "message": message,
             "use_vertexai": updated.use_vertexai,
         }
+        if live_models:
+            out["available_models"] = live_models
+        return out
 
     @app.post("/settings/remote-worker/test")
     async def test_remote_worker(payload: TestRemoteWorkerRequest) -> dict[str, Any]:
