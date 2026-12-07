@@ -520,7 +520,7 @@ export function App() {
           }
           setStatusBanner(
             updated.ai_studio_polish && updated.has_api_key
-              ? `Saved Google AI Studio Polisher (${updated.gemini_model}) to workspace/settings.json.`
+              ? `Saved ${updated.use_vertexai ? "Vertex AI Express Mode" : "Google AI Studio Polisher"} (${updated.gemini_model}) to workspace/settings.json.`
               : "Saved settings — running 100% offline with local IndicTrans2 CT2."
           );
         }}

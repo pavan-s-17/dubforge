@@ -32,7 +32,13 @@ from engine.core.remote_worker import RemoteWorkerClient
 from engine.core.speaker_bank import SpeakerBankBuilder
 from engine.core.translator import estimate_syllable_budget
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord, SpeakerRecord
-from engine.settings_store import DEFAULT_GEMINI_MODEL, load_runtime_settings
+from engine.settings_store import (
+    DEFAULT_GEMINI_MODEL,
+    clean_gemini_api_key,
+    create_gemini_client,
+    execute_gemini_with_fallback,
+    load_runtime_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -229,11 +235,11 @@ class ASREngine:
         cinematic idiomatic translation, speaker gender, and delivery emotion in one pass.
         Returns {} cleanly on any error so local Whisper+IndicTrans2 takes over seamlessly.
         """
-        clean_key = (api_key or "").strip()
+        clean_key = clean_gemini_api_key(api_key)
         if not clean_key or not segments or not dialogue_wav_path.exists():
             return {}
         try:
-            from google import genai
+            from google import genai  # noqa: F401
             from google.genai import types
         except ImportError:
             return {}
@@ -278,20 +284,25 @@ class ASREngine:
 
         chosen_model = (gemini_model or DEFAULT_GEMINI_MODEL).strip()
         try:
-            client = genai.Client(
-                api_key=clean_key,
-                http_options=types.HttpOptions(timeout=timeout_ms),
-            )
             audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
-            resp = client.models.generate_content(
-                model=chosen_model,
-                contents=[audio_part, prompt_text],
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=0.2,
-                    response_mime_type="application/json",
-                    response_schema=_GeminiCinemaChunkResponse,
-                ),
+
+            def _run_cinema_audio(client: Any) -> Any:
+                return client.models.generate_content(
+                    model=chosen_model,
+                    contents=[audio_part, prompt_text],
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        temperature=0.2,
+                        response_mime_type="application/json",
+                        response_schema=_GeminiCinemaChunkResponse,
+                    ),
+                )
+
+            resp, _ = execute_gemini_with_fallback(
+                clean_key,
+                _run_cinema_audio,
+                settings=self.settings,
+                timeout_ms=timeout_ms,
             )
             parsed = getattr(resp, "parsed", None)
             if isinstance(parsed, _GeminiCinemaChunkResponse):

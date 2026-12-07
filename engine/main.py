@@ -23,7 +23,12 @@ from engine.config import DubForgeSettings, get_settings
 from engine.core.media_utils import read_wav_float32, to_mono
 from engine.core.pipeline_runner import RollingPipelineRunner
 from engine.db.database import DatabaseManager, JobRecord
-from engine.settings_store import load_runtime_settings, save_runtime_settings, verify_gemini_api_key
+from engine.settings_store import (
+    clean_gemini_api_key,
+    load_runtime_settings,
+    save_runtime_settings,
+    verify_gemini_api_key,
+)
 
 logger = logging.getLogger("dubforge.engine")
 
@@ -97,6 +102,7 @@ class AIStudioSettingsRequest(BaseModel):
     ai_studio_polish: bool | None = Field(default=None)
     gemini_model: str | None = Field(default=None, max_length=64)
     remote_worker_url: str | None = Field(default=None, max_length=512)
+    use_vertexai: bool | None = Field(default=None)
 
 
 class TestAIStudioKeyRequest(BaseModel):
@@ -308,6 +314,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
                 if payload.remote_worker_url is not None
                 else None
             ),
+            use_vertexai=payload.use_vertexai,
         )
         if updated.remote_worker_url:
             settings.remote_worker_url = updated.remote_worker_url
@@ -317,12 +324,20 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
 
     @app.post("/settings/ai-studio/test")
     async def test_ai_studio_key(payload: TestAIStudioKeyRequest) -> dict[str, Any]:
-        """Live connection test for Google AI Studio (Gemini Flash) without exposing keys in GET responses."""
+        """Live connection test for Google AI Studio or Vertex AI Express Mode without exposing keys."""
         current = load_runtime_settings(settings)
-        key = (payload.gemini_api_key or "").strip() or current.gemini_api_key
+        key = clean_gemini_api_key(payload.gemini_api_key) or current.gemini_api_key
         model = (payload.gemini_model or "").strip() or current.gemini_model
-        ok, message = await asyncio.to_thread(verify_gemini_api_key, key, model)
-        return {"ok": ok, "model": model, "message": message}
+        ok, message = await asyncio.to_thread(
+            verify_gemini_api_key, key, model, settings=settings
+        )
+        updated = load_runtime_settings(settings)
+        return {
+            "ok": ok,
+            "model": model,
+            "message": message,
+            "use_vertexai": updated.use_vertexai,
+        }
 
     @app.post("/settings/remote-worker/test")
     async def test_remote_worker(payload: TestRemoteWorkerRequest) -> dict[str, Any]:

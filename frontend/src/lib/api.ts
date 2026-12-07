@@ -199,6 +199,7 @@ export async function saveAIStudioSettings(
     ai_studio_polish?: boolean;
     gemini_model?: string;
     remote_worker_url?: string;
+    use_vertexai?: boolean;
   }
 ): Promise<AIStudioSettings> {
   const res = await fetch(`${baseUrl}/settings/ai-studio`, {

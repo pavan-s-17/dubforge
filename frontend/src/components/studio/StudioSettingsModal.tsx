@@ -44,6 +44,7 @@ export function StudioSettingsModal({
   const [testingWorker, setTestingWorker] = useState(false);
 
   const [keyStatus, setKeyStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [testedVertexAi, setTestedVertexAi] = useState<boolean | null>(null);
   const [workerStatus, setWorkerStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -55,6 +56,7 @@ export function StudioSettingsModal({
     setGeminiModel(initialSettings.gemini_model || "gemini-3.8-flash");
     setWorkerInput(remoteWorkerUrl || initialSettings.remote_worker_url || "");
     setKeyStatus(null);
+    setTestedVertexAi(null);
     setWorkerStatus(null);
     setSaveError(null);
   }, [open, initialSettings, remoteWorkerUrl]);
@@ -79,6 +81,9 @@ export function StudioSettingsModal({
         gemini_model: geminiModel,
       });
       setKeyStatus({ ok: res.ok, msg: res.message });
+      if (res.ok && typeof res.use_vertexai === "boolean") {
+        setTestedVertexAi(res.use_vertexai);
+      }
     } catch (err) {
       setKeyStatus({
         ok: false,
@@ -135,6 +140,7 @@ export function StudioSettingsModal({
           : undefined;
       const updated = await saveAIStudioSettings(engineUrl, {
         ...(keyPayload !== undefined ? { gemini_api_key: keyPayload } : {}),
+        ...(testedVertexAi !== null ? { use_vertexai: testedVertexAi } : {}),
         ai_studio_polish: polishEnabled,
         gemini_model: geminiModel,
         remote_worker_url: workerInput.trim(),
@@ -225,12 +231,13 @@ export function StudioSettingsModal({
                       value={apiKeyInput}
                       onChange={(e) => {
                         setApiKeyInput(e.target.value);
+                        setTestedVertexAi(null);
                         if (e.target.value) setClearSavedKey(false);
                       }}
                       placeholder={
                         initialSettings.has_api_key && !clearSavedKey
                           ? `Saved key (${initialSettings.api_key_preview}) — enter to replace`
-                          : "AIza... (paste optional free AI Studio key)"
+                          : "AIza... or AQ.... (AI Studio / Vertex Express key)"
                       }
                       className="h-7 w-full rounded-[4px] border border-[#242933] bg-[#13171E] pl-2.5 pr-8 font-mono text-[11px] text-[#E1E2EB] placeholder:text-[#64748B] focus:border-[#06B6D4] focus:outline-none"
                     />
@@ -249,6 +256,7 @@ export function StudioSettingsModal({
                       variant="outline"
                       onClick={() => {
                         setClearSavedKey(true);
+                        setTestedVertexAi(false);
                         setApiKeyInput("");
                       }}
                     >
@@ -276,34 +284,44 @@ export function StudioSettingsModal({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={testingKey}
-                onClick={() => void handleTestKey()}
-              >
-                {testingKey ? (
-                  <Loader2 className="h-3 w-3 animate-spin text-[#4CD7F6]" />
-                ) : (
-                  <ShieldCheck className="h-3 w-3 text-[#4CD7F6]" />
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={testingKey}
+                  onClick={() => void handleTestKey()}
+                >
+                  {testingKey ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-[#4CD7F6]" />
+                  ) : (
+                    <ShieldCheck className="h-3 w-3 text-[#4CD7F6]" />
+                  )}
+                  {testingKey ? "Testing..." : "Test AI Studio Key"}
+                </Button>
+                {initialSettings.use_vertexai && !clearSavedKey && (
+                  <span className="rounded-[2px] border border-[#4CD7F6]/30 bg-[#4CD7F6]/10 px-2 py-0.5 font-mono text-[10px] text-[#4CD7F6]">
+                    Vertex Express Mode
+                  </span>
                 )}
-                {testingKey ? "Testing..." : "Test AI Studio Key"}
-              </Button>
+              </div>
               {keyStatus && (
-                <span
+                <div
+                  title={keyStatus.msg}
                   className={cn(
-                    "flex items-center gap-1 font-mono text-[10px]",
-                    keyStatus.ok ? "text-[#4EDEA3]" : "text-[#FFB95F]"
+                    "flex items-start gap-1.5 rounded-[4px] border px-2.5 py-1.5 font-mono text-[10px] leading-snug",
+                    keyStatus.ok
+                      ? "border-[#10B981]/30 bg-[#10B981]/10 text-[#4EDEA3]"
+                      : "border-[#FFB95F]/30 bg-[#FFB95F]/10 text-[#FFB95F]"
                   )}
                 >
                   {keyStatus.ok ? (
-                    <CheckCircle2 className="h-3 w-3 shrink-0" />
+                    <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0" />
                   ) : (
-                    <XCircle className="h-3 w-3 shrink-0" />
+                    <XCircle className="mt-0.5 h-3 w-3 shrink-0" />
                   )}
-                  <span className="truncate max-w-[300px]">{keyStatus.msg}</span>
-                </span>
+                  <span className="line-clamp-2 break-words whitespace-normal">{keyStatus.msg}</span>
+                </div>
               )}
             </div>
           </section>
@@ -317,7 +335,7 @@ export function StudioSettingsModal({
               </h3>
             </div>
             <p className="text-[11px] text-[#94A3B8]">
-              Connects to <span className="font-mono text-[#E1E2EB]">scripts/t4_worker_notebook.ipynb</span> for
+              Connects to <span className="font-mono text-[#E1E2EB]">notebooks/dubforge_t4_worker.ipynb</span> for
               high-throughput cloud GPU lip-syncing. Active-mouth face crops only; non-speaking frames remain native 4K{" "}
               <span className="font-mono text-[#4EDEA3]">-c:v copy</span>.
             </p>

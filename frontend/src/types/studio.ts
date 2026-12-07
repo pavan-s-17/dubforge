@@ -143,12 +143,14 @@ export interface AIStudioSettings {
   gemini_model: string;
   available_models: string[];
   remote_worker_url: string;
+  use_vertexai?: boolean;
 }
 
 export interface AIStudioTestResult {
   ok: boolean;
   model: string;
   message: string;
+  use_vertexai?: boolean;
 }
 
 export interface RemoteWorkerTestResult {

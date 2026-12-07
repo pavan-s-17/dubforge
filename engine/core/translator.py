@@ -18,7 +18,13 @@ from pydantic import BaseModel, Field
 
 from engine.config import DubForgeSettings
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord
-from engine.settings_store import DEFAULT_GEMINI_MODEL, load_runtime_settings
+from engine.settings_store import (
+    DEFAULT_GEMINI_MODEL,
+    clean_gemini_api_key,
+    create_gemini_client,
+    execute_gemini_with_fallback,
+    load_runtime_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -542,12 +548,12 @@ class IsochronousTranslator:
         cultural honorifics, and strict lip-sync syllable budgets improve without
         altering offline fallback safety: any network/quota/SDK failure returns {}.
         """
-        clean_key = (api_key or "").strip()
+        clean_key = clean_gemini_api_key(api_key)
         if not items or not clean_key:
             return {}
 
         try:
-            from google import genai
+            from google import genai  # noqa: F401
             from google.genai import types
         except ImportError:
             logger.warning("google-genai SDK not installed; keeping local IndicTrans2 output.")
@@ -572,19 +578,23 @@ class IsochronousTranslator:
         )
 
         try:
-            client = genai.Client(
-                api_key=clean_key,
-                http_options=types.HttpOptions(timeout=timeout_ms),
-            )
-            response = client.models.generate_content(
-                model=chosen_model,
-                contents=payload,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=0.25,
-                    response_mime_type="application/json",
-                    response_schema=_GeminiPolishedBatch,
-                ),
+            def _run_polish(client: Any) -> Any:
+                return client.models.generate_content(
+                    model=chosen_model,
+                    contents=payload,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        temperature=0.25,
+                        response_mime_type="application/json",
+                        response_schema=_GeminiPolishedBatch,
+                    ),
+                )
+
+            response, _ = execute_gemini_with_fallback(
+                clean_key,
+                _run_polish,
+                settings=self.settings,
+                timeout_ms=timeout_ms,
             )
             parsed = getattr(response, "parsed", None)
             if isinstance(parsed, _GeminiPolishedBatch):
@@ -690,7 +700,7 @@ class IsochronousTranslator:
             )
 
         runtime_cfg = load_runtime_settings(self.settings)
-        eff_key = (runtime_cfg.gemini_api_key if gemini_api_key is None else gemini_api_key).strip()
+        eff_key = clean_gemini_api_key(runtime_cfg.gemini_api_key if gemini_api_key is None else gemini_api_key)
         eff_polish = runtime_cfg.ai_studio_polish if ai_studio_polish is None else bool(ai_studio_polish)
         eff_model = (gemini_model or runtime_cfg.gemini_model or DEFAULT_GEMINI_MODEL).strip()
 
