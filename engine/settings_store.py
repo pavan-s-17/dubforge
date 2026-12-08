@@ -28,9 +28,12 @@ FALLBACK_FLASH_MODELS: tuple[str, ...] = (
 )
 DEFAULT_RETRY_BACKOFFS: tuple[float, ...] = (1.5, 3.0)
 MIN_GEMINI_TIMEOUT_MS = 15_000
+DEFAULT_QUOTA_COOLDOWN_SEC = 900.0  # 15 minutes default for RPM / FreeTier exhaustion
 
 _SETTINGS_LOCK = threading.Lock()
+_QUOTA_LOCK = threading.Lock()
 _TESTED_VERTEXAI_CACHE: dict[str, bool] = {}
+_EXHAUSTED_MODEL_UNTIL: dict[str, float] = {}
 
 
 def clean_gemini_api_key(api_key: str | None) -> str:
@@ -103,15 +106,93 @@ def _is_transient_overload_error(exc: Exception) -> bool:
     return _is_transient_gemini_error(exc)
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
-    """Return True for 429 RESOURCE_EXHAUSTED quota errors."""
+def _is_quota_exhausted_error(exc: Exception) -> bool:
+    """Return True for 429 RESOURCE_EXHAUSTED / FreeTier per-model quota exhaustion."""
     num_code, status, msg = _err_meta(exc)
     return (
         num_code == 429
         or "RESOURCE_EXHAUSTED" in status
         or "RESOURCE_EXHAUSTED" in msg
+        or "GENERATEREQUESTSPERDAY" in msg
         or _has_http_code(num_code, msg, 429)
     )
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Backward-compatible alias delegating to `_is_quota_exhausted_error`."""
+    return _is_quota_exhausted_error(exc)
+
+
+def _extract_retry_delay_sec(exc: Exception) -> float:
+    """Parse Google API retryDelay / retry duration from exception text, defaulting to 15m."""
+    raw = str(exc)
+    is_daily_cap = "PERDAY" in raw.upper() or "PER_DAY" in raw.upper()
+    m = re.search(
+        r"(?:retryDelay['\"]?\s*[:=]\s*['\"]?|retry\s+in\s+)(\d+(?:\.\d+)?)\s*(s|m|h)?",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    parsed_sec: float | None = None
+    if m:
+        val = float(m.group(1))
+        unit = (m.group(2) or "s").lower()
+        if unit == "h":
+            parsed_sec = val * 3600.0
+        elif unit == "m":
+            parsed_sec = val * 60.0
+        else:
+            parsed_sec = val
+    if is_daily_cap:
+        return max(parsed_sec or 0.0, DEFAULT_QUOTA_COOLDOWN_SEC)
+    if parsed_sec is not None and parsed_sec > 0.0:
+        return max(parsed_sec, 60.0) if parsed_sec < 60.0 else parsed_sec
+    return DEFAULT_QUOTA_COOLDOWN_SEC
+
+
+def _format_retry_eta(delay_sec: float) -> str:
+    sec = max(1, int(round(delay_sec)))
+    if sec >= 3600:
+        hrs = sec // 3600
+        mins = (sec % 3600) // 60
+        return f"{hrs}h {mins}m" if mins else f"{hrs}h"
+    if sec >= 60:
+        return f"{max(1, (sec + 59) // 60)}m"
+    return f"{sec}s"
+
+
+def _mark_model_exhausted(model_name: str, delay_sec: float) -> float:
+    """Record `model_name` in `_EXHAUSTED_MODEL_UNTIL` cooldown map and return cooldown seconds."""
+    norm = _normalize_gemini_model_id(model_name)
+    dur = max(1.0, float(delay_sec))
+    until = time.monotonic() + dur
+    with _QUOTA_LOCK:
+        _EXHAUSTED_MODEL_UNTIL[norm] = max(_EXHAUSTED_MODEL_UNTIL.get(norm, 0.0), until)
+    return dur
+
+
+def _get_model_cooldown_remaining(model_name: str) -> float:
+    """Return remaining cooldown seconds for `model_name`, pruning expired entries."""
+    norm = _normalize_gemini_model_id(model_name)
+    now = time.monotonic()
+    with _QUOTA_LOCK:
+        until = _EXHAUSTED_MODEL_UNTIL.get(norm)
+        if until is None:
+            return 0.0
+        rem = until - now
+        if rem <= 0.0:
+            _EXHAUSTED_MODEL_UNTIL.pop(norm, None)
+            return 0.0
+        return rem
+
+
+def _is_model_in_cooldown(model_name: str) -> bool:
+    return _get_model_cooldown_remaining(model_name) > 0.0
+
+
+def clear_exhausted_model_cooldowns() -> None:
+    """Reset in-memory per-model quota cooldown tracking."""
+    with _QUOTA_LOCK:
+        _EXHAUSTED_MODEL_UNTIL.clear()
 
 
 def _is_permission_denied_error(exc: Exception) -> bool:
@@ -146,7 +227,7 @@ def _is_vertex_express_fallback_error(exc: Exception) -> bool:
     """
     if (
         _is_transient_gemini_error(exc)
-        or _is_rate_limit_error(exc)
+        or _is_quota_exhausted_error(exc)
         or _is_permission_denied_error(exc)
         or _is_model_not_found_error(exc)
     ):
@@ -347,9 +428,14 @@ def list_gemini_models_from_client(client: Any, *, raise_on_error: bool = False)
     return found
 
 
-def _iter_failover_models(client: Any, primary_model: str):
+def _iter_failover_models(
+    client: Any,
+    primary_model: str,
+    *,
+    skip_cooldown: bool = True,
+):
     """
-    Yield failover candidates in strict latency-first order:
+    Yield failover candidates in strict latency-first order, skipping depleted 429 cooldown models:
     1. Immediately try active static `gemini-3.x` Flash/Lite fallbacks (`gemini-3.5-flash-lite`,
        `gemini-3.8-flash`) BEFORE issuing a potentially slow `client.models.list()` roundtrip.
     2. Only if those fast fallbacks fail, query `list_gemini_models_from_client(client)` (wrapped in
@@ -358,7 +444,7 @@ def _iter_failover_models(client: Any, primary_model: str):
     """
     seen: set[str] = {primary_model}
     for m in FALLBACK_FLASH_MODELS:
-        if m not in seen:
+        if m not in seen and (not skip_cooldown or not _is_model_in_cooldown(m)):
             seen.add(m)
             yield m
 
@@ -370,11 +456,11 @@ def _iter_failover_models(client: Any, primary_model: str):
         live = []
 
     for m in live:
-        if m not in seen and ("flash" in m.lower() or "lite" in m.lower()):
+        if m not in seen and ("flash" in m.lower() or "lite" in m.lower()) and (not skip_cooldown or not _is_model_in_cooldown(m)):
             seen.add(m)
             yield m
     for m in live:
-        if m not in seen:
+        if m not in seen and (not skip_cooldown or not _is_model_in_cooldown(m)):
             seen.add(m)
             yield m
 
@@ -478,46 +564,67 @@ def execute_gemini_generation(
     """
     Execute a `generate_content` call with:
     1. Strict `AQ.` Vertex Express auto-routing ONLY on `400 INVALID_ARGUMENT` / `401 UNAUTHENTICATED`.
-    2. Automatic retries (`1.5s`, `3s`) on `503 UNAVAILABLE` and single quick retry (`1.5s`)
-       before immediate Flash/Lite failover on `504 DEADLINE_EXCEEDED` / network timeouts.
-    3. Automatic skipping of retired `404 NOT_FOUND` candidates.
+    2. Immediate skip of depleted `429 RESOURCE_EXHAUSTED` models using `_EXHAUSTED_MODEL_UNTIL`
+       cooldown tracking (no wasted retries on the exhausted model, no `vertexai=True` misroute).
+    3. Automatic retries (`1.5s`, `3s`) on `503 UNAVAILABLE`, single quick retry (`1.5s`)
+       on `504 DEADLINE_EXCEEDED` / network timeouts, and skipping of `404 NOT_FOUND` candidates.
     Returns `(result, actual_model_used, used_vertexai)`.
     """
     primary_model = (model or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
     def _run_with_transient_failover(client: Any) -> tuple[_T, str]:
         last_exc: Exception | None = None
-        total_attempts = 1 + len(backoff_seconds)
-        for attempt_idx in range(total_attempts):
-            try:
-                return call_for_model(client, primary_model), primary_model
-            except Exception as exc:
-                last_exc = exc
-                if _is_model_not_found_error(exc):
-                    logger.warning(
-                        "Gemini model %s returned 404 NOT_FOUND; skipping directly to next available model.",
-                        primary_model,
-                    )
-                    break
-                if not _is_transient_gemini_error(exc):
-                    raise
-                retry_limit = 1 if _is_deadline_or_timeout_error(exc) else len(backoff_seconds)
-                if attempt_idx < retry_limit and attempt_idx < len(backoff_seconds):
-                    delay = float(backoff_seconds[attempt_idx])
-                    logger.warning(
-                        "Gemini model %s hit transient error (%s, attempt %d/%d); retrying in %.1fs.",
-                        primary_model,
-                        type(exc).__name__,
-                        attempt_idx + 1,
-                        retry_limit + 1,
-                        delay,
-                    )
-                    time.sleep(delay)
-                else:
-                    break
+        if enable_model_failover and _is_model_in_cooldown(primary_model):
+            rem = _get_model_cooldown_remaining(primary_model)
+            logger.warning(
+                "Gemini model %s is in quota cooldown (%s left); skipping directly to next Flash/Lite candidate.",
+                primary_model,
+                _format_retry_eta(rem),
+            )
+            last_exc = RuntimeError(
+                f"429 RESOURCE_EXHAUSTED: {primary_model} cooldown active (retry in {_format_retry_eta(rem)})."
+            )
+        else:
+            total_attempts = 1 + len(backoff_seconds)
+            for attempt_idx in range(total_attempts):
+                try:
+                    return call_for_model(client, primary_model), primary_model
+                except Exception as exc:
+                    last_exc = exc
+                    if _is_quota_exhausted_error(exc):
+                        delay_sec = _extract_retry_delay_sec(exc)
+                        _mark_model_exhausted(primary_model, delay_sec)
+                        logger.warning(
+                            "Gemini model %s hit 429 RESOURCE_EXHAUSTED (cooldown %s); failing over immediately.",
+                            primary_model,
+                            _format_retry_eta(delay_sec),
+                        )
+                        break
+                    if _is_model_not_found_error(exc):
+                        logger.warning(
+                            "Gemini model %s returned 404 NOT_FOUND; skipping directly to next available model.",
+                            primary_model,
+                        )
+                        break
+                    if not _is_transient_gemini_error(exc):
+                        raise
+                    retry_limit = 1 if _is_deadline_or_timeout_error(exc) else len(backoff_seconds)
+                    if attempt_idx < retry_limit and attempt_idx < len(backoff_seconds):
+                        delay = float(backoff_seconds[attempt_idx])
+                        logger.warning(
+                            "Gemini model %s hit transient error (%s, attempt %d/%d); retrying in %.1fs.",
+                            primary_model,
+                            type(exc).__name__,
+                            attempt_idx + 1,
+                            retry_limit + 1,
+                            delay,
+                        )
+                        time.sleep(delay)
+                    else:
+                        break
 
         if enable_model_failover:
-            for fb_model in _iter_failover_models(client, primary_model):
+            for fb_model in _iter_failover_models(client, primary_model, skip_cooldown=True):
                 try:
                     logger.warning(
                         "Gemini failover trying %s (primary=%s).",
@@ -527,6 +634,15 @@ def execute_gemini_generation(
                     return call_for_model(client, fb_model), fb_model
                 except Exception as fb_exc:
                     last_exc = fb_exc
+                    if _is_quota_exhausted_error(fb_exc):
+                        delay_sec = _extract_retry_delay_sec(fb_exc)
+                        _mark_model_exhausted(fb_model, delay_sec)
+                        logger.warning(
+                            "Gemini failover model %s hit 429 RESOURCE_EXHAUSTED (cooldown %s); skipping to next candidate.",
+                            fb_model,
+                            _format_retry_eta(delay_sec),
+                        )
+                        continue
                     if _is_model_not_found_error(fb_exc):
                         logger.warning(
                             "Gemini failover model %s returned 404 NOT_FOUND; skipping to next candidate.",
@@ -586,8 +702,16 @@ def verify_gemini_api_key(
     model: str = DEFAULT_GEMINI_MODEL,
     *,
     settings: DubForgeSettings | None = None,
+    run_generate_probe: bool = False,
 ) -> tuple[bool, str]:
-    """Verify a Gemini Developer (AI Studio) or Vertex AI Express (`AQ.`) API key."""
+    """
+    Verify a Gemini Developer (AI Studio) or Vertex AI Express (`AQ.`) API key.
+
+    By default (`run_generate_probe=False`), verifies key authentication and fetches live
+    models via `client.models.list()` so testing an API key consumes zero daily `generate_content`
+    RPD tokens. When `run_generate_probe=True` is explicitly requested, runs a lightweight
+    probe with immediate `429` / `504` / `404` model failover.
+    """
     key = clean_gemini_api_key(api_key)
     if not key:
         return False, "No Gemini API key provided."
@@ -598,6 +722,13 @@ def verify_gemini_api_key(
         return False, f"google-genai SDK is not installed: {exc}"
 
     chosen_model = (model or DEFAULT_GEMINI_MODEL).strip()
+
+    def _pick_non_exhausted_fallback(live_list: list[str] | None = None) -> str:
+        pool = list(live_list or []) + list(FALLBACK_FLASH_MODELS)
+        for m in pool:
+            if m != chosen_model and not _is_model_in_cooldown(m):
+                return m
+        return "local IndicTrans2"
 
     def _probe_model(client: Any, target_model: str) -> str:
         cfg_kwargs: dict[str, Any] = {
@@ -625,6 +756,77 @@ def verify_gemini_api_key(
                 raise
         return (getattr(response, "text", None) or "").strip()
 
+    def _run_models_list_auth() -> tuple[list[str], bool]:
+        last_list_exc: Exception | None = None
+        for attempt_i in range(2):
+            try:
+                return execute_gemini_with_fallback(
+                    key,
+                    lambda client: list_gemini_models_from_client(client, raise_on_error=True),
+                    settings=settings,
+                    use_vertexai=False,
+                    timeout_ms=60_000,
+                    retry_attempts=1,
+                )
+            except Exception as l_exc:
+                last_list_exc = l_exc
+                logger.warning(
+                    "Gemini verify [models.list] attempt %d failed (%s).",
+                    attempt_i + 1,
+                    l_exc,
+                )
+                if _is_transient_gemini_error(l_exc) and attempt_i == 0:
+                    time.sleep(1.5)
+                    continue
+                raise
+        assert last_list_exc is not None
+        raise last_list_exc
+
+    # Step 1 (Zero-RPD Default): Authenticate key and enumerate live models via models.list()
+    if not run_generate_probe:
+        try:
+            live_models, used_vertex = _run_models_list_auth()
+            if settings is not None:
+                save_runtime_settings(settings, use_vertexai=used_vertex)
+            label = "Vertex AI Express Mode" if used_vertex else "Google AI Studio"
+            if _is_model_in_cooldown(chosen_model):
+                eta = _format_retry_eta(_get_model_cooldown_remaining(chosen_model))
+                fallback_name = _pick_non_exhausted_fallback(live_models)
+                return (
+                    True,
+                    f"Key valid — {chosen_model} daily free quota reached (retry in {eta}); switched to {fallback_name} / local IndicTrans2 ready",
+                )
+            if live_models and chosen_model not in live_models:
+                fallback_name = _pick_non_exhausted_fallback(live_models)
+                return (
+                    True,
+                    f"Connected to {label} (0 RPD used; fallback ready: {fallback_name})",
+                )
+            preview = ", ".join(live_models[:3]) if live_models else chosen_model
+            return (
+                True,
+                f"Connected to {label} ({chosen_model}, 0 RPD used): {preview}",
+            )
+        except Exception as exc:
+            # Bare-bones test mocks may omit client.models.list() (AttributeError); fall through to probe cleanly
+            if isinstance(exc, AttributeError):
+                logger.debug("Client has no models.list(); falling back to probe (%s).", exc)
+            elif _is_quota_exhausted_error(exc):
+                eta = _format_retry_eta(_extract_retry_delay_sec(exc))
+                fallback_name = _pick_non_exhausted_fallback()
+                return (
+                    True,
+                    f"Key valid — {chosen_model} daily free quota reached (retry in {eta}); switched to {fallback_name} / local IndicTrans2 ready",
+                )
+            elif _is_transient_gemini_error(exc):
+                return (
+                    False,
+                    f"AI Studio verification timed out at [models.list] ({exc})",
+                )
+            else:
+                return False, f"AI Studio verification failed at [models.list]: {exc}"
+
+    # Step 2 (Explicit Probe Mode): lightweight generate_content probe with 429/504/404 failover
     try:
         text, used_model, used_vertex = execute_gemini_generation(
             key,
@@ -640,63 +842,55 @@ def verify_gemini_api_key(
             save_runtime_settings(settings, use_vertexai=used_vertex)
         label = "Vertex AI Express Mode" if used_vertex else "Google AI Studio"
         if used_model != chosen_model:
+            if _is_model_in_cooldown(chosen_model):
+                eta = _format_retry_eta(_get_model_cooldown_remaining(chosen_model))
+                return (
+                    True,
+                    f"Key valid — {chosen_model} daily free quota reached (retry in {eta}); switched to {used_model} / local IndicTrans2 ready",
+                )
             return (
                 True,
                 f"Key valid — {chosen_model} temporarily overloaded; switched/fallback ready ({used_model} via {label}): {text or 'OK'}",
             )
         return True, f"Connected to {label} ({chosen_model}): {text or 'OK'}"
     except Exception as exc:
-        if _is_transient_gemini_error(exc) or _is_model_not_found_error(exc):
+        if _is_quota_exhausted_error(exc) or _is_transient_gemini_error(exc) or _is_model_not_found_error(exc):
+            is_quota = _is_quota_exhausted_error(exc)
             is_deadline = _is_deadline_or_timeout_error(exc)
             is_missing = _is_model_not_found_error(exc)
             logger.warning(
                 "Gemini verify [probe] failed across candidates (%s); verifying auth via [models.list].",
                 exc,
             )
-            # Chosen + failover generate_content hit 503/504/404; confirm key auth via models.list()
-            list_attempt_exc: Exception | None = None
-            for attempt_i in range(2):
-                try:
-                    live_models, used_vertex = execute_gemini_with_fallback(
-                        key,
-                        lambda client: list_gemini_models_from_client(client, raise_on_error=True),
-                        settings=settings,
-                        use_vertexai=False,
-                        timeout_ms=60_000,
-                        retry_attempts=1,
-                    )
-                    if settings is not None:
-                        save_runtime_settings(settings, use_vertexai=used_vertex)
-                    preview = ", ".join(live_models[:3]) if live_models else "models verified"
-                    if is_deadline:
-                        return (
-                            True,
-                            f"Key valid — selected model timed out (504); fallback ready ({preview})",
-                        )
-                    reason_note = "unavailable (404)" if is_missing else "temporarily overloaded (503)"
+            try:
+                live_models, used_vertex = _run_models_list_auth()
+                if settings is not None:
+                    save_runtime_settings(settings, use_vertexai=used_vertex)
+                preview = ", ".join(live_models[:3]) if live_models else "models verified"
+                if is_quota:
+                    eta = _format_retry_eta(_extract_retry_delay_sec(exc))
+                    fallback_name = _pick_non_exhausted_fallback(live_models)
                     return (
                         True,
-                        f"Key valid — selected model ({chosen_model}) {reason_note}; fallback ready ({preview})",
+                        f"Key valid — {chosen_model} daily free quota reached (retry in {eta}); switched to {fallback_name} / local IndicTrans2 ready",
                     )
-                except Exception as l_exc:
-                    list_attempt_exc = l_exc
-                    logger.warning(
-                        "Gemini verify [models.list] attempt %d failed (%s).",
-                        attempt_i + 1,
-                        l_exc,
+                if is_deadline:
+                    return (
+                        True,
+                        f"Key valid — selected model timed out (504); fallback ready ({preview})",
                     )
-                    if _is_transient_gemini_error(l_exc) and attempt_i == 0:
-                        time.sleep(1.5)
-                        continue
-                    break
-            if list_attempt_exc is not None:
-                if _is_transient_gemini_error(list_attempt_exc):
+                reason_note = "unavailable (404)" if is_missing else "temporarily overloaded (503)"
+                return (
+                    True,
+                    f"Key valid — selected model ({chosen_model}) {reason_note}; fallback ready ({preview})",
+                )
+            except Exception as list_exc:
+                if _is_transient_gemini_error(list_exc):
                     return (
                         False,
-                        f"AI Studio verification timed out at [models.list] after [probe] failure ({list_attempt_exc})",
+                        f"AI Studio verification timed out at [models.list] after [probe] failure ({list_exc})",
                     )
-                return False, f"AI Studio verification failed at [models.list]: {list_attempt_exc}"
+                return False, f"AI Studio verification failed at [models.list]: {list_exc}"
         logger.warning("Gemini verify [probe] failed cleanly (%s).", exc)
-        prefix = "AI Studio"
-        return False, f"{prefix} verification failed at [probe]: {exc}"
+        return False, f"AI Studio verification failed at [probe]: {exc}"
 

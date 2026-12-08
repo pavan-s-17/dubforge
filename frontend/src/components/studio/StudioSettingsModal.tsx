@@ -381,7 +381,7 @@ export function StudioSettingsModal({
                   ) : (
                     <XCircle className="mt-0.5 h-3 w-3 shrink-0" />
                   )}
-                  <span className="line-clamp-2 break-words whitespace-normal">{keyStatus.msg}</span>
+                  <span className="break-words whitespace-normal">{keyStatus.msg}</span>
                 </div>
               )}
             </div>

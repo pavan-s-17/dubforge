@@ -116,6 +116,7 @@ class TestAIStudioKeyRequest(BaseModel):
 
     gemini_api_key: str | None = Field(default=None, max_length=512)
     gemini_model: str | None = Field(default=None, max_length=64)
+    run_generate_probe: bool = Field(default=False)
 
 
 class TestRemoteWorkerRequest(BaseModel):
@@ -350,7 +351,11 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         model = (payload.gemini_model or "").strip() or current.gemini_model
         logger.info("Testing Gemini API key against selected model=%s", model)
         ok, message = await asyncio.to_thread(
-            verify_gemini_api_key, key, model, settings=settings
+            verify_gemini_api_key,
+            key,
+            model,
+            settings=settings,
+            run_generate_probe=bool(payload.run_generate_probe),
         )
         if not ok:
             logger.warning("Gemini API verification failed (model=%s): %s", model, message)

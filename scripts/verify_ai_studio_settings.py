@@ -264,8 +264,15 @@ def main() -> None:
                 ), asr_calls
 
                 # 4. NEVER misroute 503 / 429 to Vertex AI + auto-retry (1.5s, 3.0s) & failover model
-                from engine.settings_store import execute_gemini_generation, verify_gemini_api_key
+                from engine.settings_store import (
+                    _EXHAUSTED_MODEL_UNTIL,
+                    _is_quota_exhausted_error,
+                    clear_exhausted_model_cooldowns,
+                    execute_gemini_generation,
+                    verify_gemini_api_key,
+                )
 
+                clear_exhausted_model_cooldowns()
                 misroute_calls: list[dict] = []
 
                 class _Fake503And429Client:
@@ -297,17 +304,20 @@ def main() -> None:
                 sleep_delays: list[float] = []
                 with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
                     with patch("google.genai.Client", side_effect=lambda **kw: _Fake503And429Client(**kw)):
-                        # 4a. 429 never invokes vertexai=True
+                        # 4a. 429 never invokes vertexai=True and never retries when failover disabled
                         try:
                             execute_gemini_generation(
                                 "AQ.Ab8StandardKey429",
                                 "gemini-4-rate-limit",
                                 lambda cli, m: cli.models.generate_content(model=m),
+                                enable_model_failover=False,
                             )
-                            raise AssertionError("Expected 429 error to propagate")
+                            raise AssertionError("Expected 429 error to propagate when failover disabled")
                         except RuntimeError as r_exc:
                             assert "429" in str(r_exc)
                         assert all(not c.get("vertexai") for c in misroute_calls)
+                        assert sleep_delays == [], f"429 MUST NOT sleep-retry same model, got {sleep_delays}"
+                        clear_exhausted_model_cooldowns()
 
                         # 4b. 503 retries twice (1.5s, 3.0s) and fails over to Flash/Lite without vertexai=True
                         failover_ws = tmp_ws / "ws_503"
@@ -381,7 +391,9 @@ def main() -> None:
                 sleep_delays.clear()
                 with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
                     with patch("google.genai.Client", side_effect=lambda **kw: _FakeGlobal503Client(**kw)):
-                        ok_503, msg_503 = verify_gemini_api_key("AQ.Ab8ValidOverloadedKey", settings=failover_settings)
+                        ok_503, msg_503 = verify_gemini_api_key(
+                            "AQ.Ab8ValidOverloadedKey", settings=failover_settings, run_generate_probe=True
+                        )
                         assert ok_503 is True, msg_503
                         assert "temporarily overloaded" in msg_503 and "fallback ready" in msg_503
 
@@ -436,7 +448,9 @@ def main() -> None:
 
                 with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
                     with patch("google.genai.Client", side_effect=lambda **kw: _Fake404SkipClient(**kw)):
-                        ok_404, msg_404 = verify_gemini_api_key("AIzaKeyWith404Candidate", settings=failover_settings)
+                        ok_404, msg_404 = verify_gemini_api_key(
+                            "AIzaKeyWith404Candidate", settings=failover_settings, run_generate_probe=True
+                        )
                         assert ok_404 is True, msg_404
                         assert "gemini-3.6-flash" in msg_404, msg_404
                         assert "gemini-3.5-flash-lite" in tried_404_models and "gemini-3.6-flash" in tried_404_models
@@ -543,11 +557,13 @@ def main() -> None:
                         assert used_m_httpx == "gemini-3.5-flash-lite"
                         assert sleep_delays == [1.5]
 
-                        # 9c. verify_gemini_api_key uses timeout=60_000, retry_attempts=1, max_output_tokens=16, thinking_budget=0 + fast failover
+                        # 9c. verify_gemini_api_key with run_generate_probe=True uses timeout=60_000, retry_attempts=1, max_output_tokens=16, thinking_budget=0 + fast failover
                         sleep_delays.clear()
                         seen_504_attempts.clear()
                         seen_504_order.clear()
-                        ok_504_v, msg_504_v = verify_gemini_api_key("AQ.Ab8Verify504Key", settings=failover_settings)
+                        ok_504_v, msg_504_v = verify_gemini_api_key(
+                            "AQ.Ab8Verify504Key", settings=failover_settings, run_generate_probe=True
+                        )
                         assert ok_504_v is True, msg_504_v
                         assert "gemini-3.5-flash-lite" in msg_504_v
                         assert "list" not in seen_504_order
@@ -567,7 +583,11 @@ def main() -> None:
                         seen_504_attempts.clear()
                         r_sel = client.post(
                             "/settings/ai-studio/test",
-                            json={"gemini_api_key": "AQ.Ab8SavedKey", "gemini_model": "gemini-4-custom-selected"},
+                            json={
+                                "gemini_api_key": "AQ.Ab8SavedKey",
+                                "gemini_model": "gemini-4-custom-selected",
+                                "run_generate_probe": True,
+                            },
                         )
                         assert r_sel.status_code == 200 and r_sel.json()["ok"] is True
                         assert r_sel.json()["model"] == "gemini-4-custom-selected"
@@ -597,7 +617,9 @@ def main() -> None:
 
                 with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
                     with patch("google.genai.Client", side_effect=lambda **kw: _FakeGlobal504Client(**kw)):
-                        ok_g504, msg_g504 = verify_gemini_api_key("AQ.Ab8Global504Key", settings=failover_settings)
+                        ok_g504, msg_g504 = verify_gemini_api_key(
+                            "AQ.Ab8Global504Key", settings=failover_settings, run_generate_probe=True
+                        )
                         assert ok_g504 is True, msg_g504
                         assert list_attempt_counter["n"] == 2
                         assert "Key valid — selected model timed out (504); fallback ready" in msg_g504, msg_g504
@@ -608,9 +630,131 @@ def main() -> None:
                                 raise _httpx.ReadTimeout("models.list read timeout")
 
                         with patch("google.genai.Client", side_effect=lambda **kw: _FakeTotalTimeoutClient(**kw)):
-                            ok_tot, msg_tot = verify_gemini_api_key("AQ.Ab8TotalTimeoutKey", settings=failover_settings)
+                            ok_tot, msg_tot = verify_gemini_api_key(
+                                "AQ.Ab8TotalTimeoutKey", settings=failover_settings, run_generate_probe=True
+                            )
                             assert ok_tot is False
                             assert "[models.list]" in msg_tot, msg_tot
+
+                # 11. FreeTier per-model 429 RESOURCE_EXHAUSTED immediate failover, cooldown tracking & zero-RPD verification
+                clear_exhausted_model_cooldowns()
+                quota_gen_calls: list[str] = []
+                quota_list_calls = {"n": 0}
+
+                class _Fake429FreeTierClient:
+                    def __init__(self, **kwargs):
+                        self.vertexai = bool(kwargs.get("vertexai", False))
+                        self.models = self
+
+                    def list(self):
+                        quota_list_calls["n"] += 1
+                        return [
+                            SimpleNamespace(name="models/gemini-3.8-flash", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                        ]
+
+                    def generate_content(self, **kwargs):
+                        if self.vertexai:
+                            raise AssertionError("429 Quota MUST NOT route into vertexai=True!")
+                        model_name = kwargs.get("model", "")
+                        quota_gen_calls.append(model_name)
+                        if model_name == "gemini-3.8-flash":
+                            raise RuntimeError(
+                                "429 RESOURCE_EXHAUSTED: {'error': {'code': 429, 'message': 'Quota exceeded for quota metric "
+                                "GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'details': [{'retryDelay': '23s'}]}}"
+                            )
+                        return SimpleNamespace(
+                            text=json.dumps({"lines": [{"segment_id": "seg_fallback_01", "polished_text": "स्टूडियो में फ्री कोटा फॉलबैक!"}]})
+                        )
+
+                daily_exc = RuntimeError(
+                    "429 RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel-FreeTier retryDelay: '23s'"
+                )
+                assert _is_quota_exhausted_error(daily_exc) is True
+
+                with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
+                    with patch("google.genai.Client", side_effect=lambda **kw: _Fake429FreeTierClient(**kw)):
+                        # 11a. Default Test AI Studio Key verifies auth via models.list() with ZERO generate_content RPD calls
+                        sleep_delays.clear()
+                        quota_gen_calls.clear()
+                        quota_list_calls["n"] = 0
+                        r_zero = client.post(
+                            "/settings/ai-studio/test",
+                            json={"gemini_api_key": "AIzaZeroRpdFreeTierKey", "gemini_model": "gemini-3.8-flash"},
+                        )
+                        assert r_zero.status_code == 200 and r_zero.json()["ok"] is True
+                        assert "0 RPD used" in r_zero.json()["message"], r_zero.json()
+                        assert quota_gen_calls == [], f"Key test MUST NOT burn generate_content RPD! got {quota_gen_calls}"
+                        assert quota_list_calls["n"] >= 1
+
+                        # 11b. 429 on gemini-3.8-flash NEVER retries 3.8-flash; fails over immediately to 3.5-flash-lite & records cooldown
+                        sleep_delays.clear()
+                        quota_gen_calls.clear()
+                        res_429_1 = tr_failover.refine_batch_with_gemini(
+                            [
+                                {
+                                    "segment_id": "seg_fallback_01",
+                                    "speaker_label": "SPEAKER_00",
+                                    "source_text": "Welcome back to the studio.",
+                                    "draft_text": "स्टूडियो में स्वागत है।",
+                                    "syllable_budget": 10,
+                                    "duration_sec": 2.6,
+                                }
+                            ],
+                            source_language="en",
+                            target_language="hi",
+                            api_key="AIzaZeroRpdFreeTierKey",
+                            model="gemini-3.8-flash",
+                        )
+                        assert res_429_1 == {"seg_fallback_01": "स्टूडियो में फ्री कोटा फॉलबैक!"}
+                        assert sleep_delays == [], f"429 MUST NOT sleep-retry same model, got {sleep_delays}"
+                        assert quota_gen_calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"], quota_gen_calls
+                        assert "gemini-3.8-flash" in _EXHAUSTED_MODEL_UNTIL
+
+                        # 11c. Next chunk skips cooled-down gemini-3.8-flash completely without burning extra request
+                        quota_gen_calls.clear()
+                        res_429_2 = tr_failover.refine_batch_with_gemini(
+                            [
+                                {
+                                    "segment_id": "seg_fallback_01",
+                                    "speaker_label": "SPEAKER_00",
+                                    "source_text": "Next chunk line.",
+                                    "draft_text": "अगली पंक्ति।",
+                                    "syllable_budget": 10,
+                                    "duration_sec": 2.6,
+                                }
+                            ],
+                            source_language="en",
+                            target_language="hi",
+                            api_key="AIzaZeroRpdFreeTierKey",
+                            model="gemini-3.8-flash",
+                        )
+                        assert res_429_2 == {"seg_fallback_01": "स्टूडियो में फ्री कोटा फॉलबैक!"}
+                        assert quota_gen_calls == ["gemini-3.5-flash-lite"], (
+                            f"Depleted gemini-3.8-flash should be skipped immediately via cooldown! got {quota_gen_calls}"
+                        )
+
+                        # 11d. verify_gemini_api_key reports clean human quota message (no raw JSON dump) when model is exhausted
+                        ok_q, msg_q = verify_gemini_api_key("AIzaZeroRpdFreeTierKey", "gemini-3.8-flash", settings=failover_settings)
+                        assert ok_q is True, msg_q
+                        assert "daily free quota reached" in msg_q and "gemini-3.5-flash-lite" in msg_q, msg_q
+                        assert "quotaMetrics" not in msg_q
+
+                        # 11e. Global 429 across all generate_content models returns clean daily-quota message instead of raw JSON
+                        class _FakeAll429Client(_Fake429FreeTierClient):
+                            def generate_content(self, **kwargs):
+                                raise daily_exc
+
+                        clear_exhausted_model_cooldowns()
+                        with patch("google.genai.Client", side_effect=lambda **kw: _FakeAll429Client(**kw)):
+                            ok_all429, msg_all429 = verify_gemini_api_key(
+                                "AIzaAll429Key", "gemini-3.8-flash", settings=failover_settings, run_generate_probe=True
+                            )
+                            assert ok_all429 is True, msg_all429
+                            assert "daily free quota reached" in msg_all429 and "local IndicTrans2 ready" in msg_all429, msg_all429
+                            assert "quotaMetrics" not in msg_all429
+
+                clear_exhausted_model_cooldowns()
 
         print("ALL AI STUDIO & VERTEX EXPRESS SETTINGS CHECKS PASSED!")
     finally:
