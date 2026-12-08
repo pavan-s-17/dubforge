@@ -458,6 +458,118 @@ def main() -> None:
                         assert polished_404 == {"seg_fallback_01": "स्टूडियो में स्वागत है!"}, polished_404
                         assert tried_404_models == ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"]
 
+                # 9. Verify 504 DEADLINE_EXCEEDED, TimeoutError, and httpx.TimeoutException failover + congestion verify
+                import httpx as _httpx
+                from engine.settings_store import _is_transient_gemini_error
+
+                assert _is_transient_gemini_error(RuntimeError("503 UNAVAILABLE: Busy")) is True
+                assert _is_transient_gemini_error(RuntimeError("504 DEADLINE_EXCEEDED: Server timed out")) is True
+                assert _is_transient_gemini_error(RuntimeError("DEADLINE_EXCEEDED")) is True
+                assert _is_transient_gemini_error(TimeoutError("socket timed out")) is True
+                assert _is_transient_gemini_error(_httpx.ReadTimeout("read timed out")) is True
+
+                class _Fake504FailoverClient:
+                    def __init__(self, **kwargs):
+                        self.vertexai = bool(kwargs.get("vertexai", False))
+                        self.models = self
+
+                    def list(self):
+                        return [
+                            SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-3.8-flash", supported_actions=["generateContent"]),
+                        ]
+
+                    def generate_content(self, **kwargs):
+                        if self.vertexai:
+                            raise AssertionError("504 / Timeout MUST NOT route into vertexai=True!")
+                        model_name = kwargs.get("model", "")
+                        seen_504_attempts.append((model_name, kwargs.get("config")))
+                        if model_name == "gemini-3.8-flash":
+                            raise RuntimeError("504 DEADLINE_EXCEEDED: Request timed out on upstream.")
+                        if model_name == "gemini-4-retired":
+                            raise RuntimeError("404 NOT_FOUND: models/gemini-4-retired is no longer available.")
+                        if model_name == "gemini-timeout-test":
+                            raise _httpx.ReadTimeout("simulated httpx timeout")
+                        return SimpleNamespace(
+                            text=json.dumps({"lines": [{"segment_id": "seg_fallback_01", "polished_text": "स्टूडियो में तेज़ स्वागत है!"}]}),
+                        )
+
+                seen_504_attempts: list[tuple[str, object]] = []
+                with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
+                    with patch("google.genai.Client", side_effect=lambda **kw: _Fake504FailoverClient(**kw)):
+                        # 9a. 504 retries ONCE (1.5s) then fails over to gemini-3.5-flash-lite
+                        sleep_delays.clear()
+                        res_504 = tr_failover.refine_batch_with_gemini(
+                            [
+                                {
+                                    "segment_id": "seg_fallback_01",
+                                    "speaker_label": "SPEAKER_00",
+                                    "source_text": "Welcome back to the studio.",
+                                    "draft_text": "स्टूडियो में स्वागत है।",
+                                    "syllable_budget": 10,
+                                    "duration_sec": 2.6,
+                                }
+                            ],
+                            source_language="en",
+                            target_language="hi",
+                            api_key="AQ.Ab8Standard504Key",
+                            model="gemini-3.8-flash",
+                        )
+                        assert res_504 == {"seg_fallback_01": "स्टूडियो में तेज़ स्वागत है!"}
+                        assert sleep_delays == [1.5], f"Expected single [1.5] backoff on 504, got {sleep_delays}"
+                        assert [m for m, _ in seen_504_attempts] == [
+                            "gemini-3.8-flash",
+                            "gemini-3.8-flash",
+                            "gemini-3.5-flash-lite",
+                        ]
+
+                        # 9b. httpx.TimeoutException also retries once [1.5] and skips 404/timeout candidates cleanly
+                        sleep_delays.clear()
+                        seen_504_attempts.clear()
+                        res_httpx, used_m_httpx, used_vx_httpx = execute_gemini_generation(
+                            "AQ.Ab8TimeoutKey",
+                            "gemini-timeout-test",
+                            lambda cli, m: cli.models.generate_content(model=m),
+                            settings=failover_settings,
+                        )
+                        assert used_vx_httpx is False
+                        assert used_m_httpx == "gemini-3.5-flash-lite"
+                        assert sleep_delays == [1.5]
+
+                        # 9c. verify_gemini_api_key uses max_output_tokens=16 + thinking_budget=0 + handles 504 failover
+                        sleep_delays.clear()
+                        seen_504_attempts.clear()
+                        ok_504_v, msg_504_v = verify_gemini_api_key("AQ.Ab8Verify504Key", settings=failover_settings)
+                        assert ok_504_v is True, msg_504_v
+                        assert "gemini-3.5-flash-lite" in msg_504_v
+                        probe_cfg = seen_504_attempts[0][1]
+                        assert probe_cfg is not None and getattr(probe_cfg, "max_output_tokens", None) == 16
+                        t_cfg = getattr(probe_cfg, "thinking_config", None)
+                        assert t_cfg is None or getattr(t_cfg, "thinking_budget", None) == 0
+
+                # 10. Global 504 DEADLINE_EXCEEDED on every generate_content candidate -> models.list() fallback succeeds
+                class _FakeGlobal504Client:
+                    def __init__(self, **kwargs):
+                        self.vertexai = bool(kwargs.get("vertexai", False))
+                        self.models = self
+
+                    def generate_content(self, **kwargs):
+                        if self.vertexai:
+                            raise AssertionError("Global 504 verify MUST NOT route into vertexai=True!")
+                        raise RuntimeError("504 DEADLINE_EXCEEDED: Deadline exceeded.")
+
+                    def list(self):
+                        return [
+                            SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-3.8-flash", supported_actions=["generateContent"]),
+                        ]
+
+                with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
+                    with patch("google.genai.Client", side_effect=lambda **kw: _FakeGlobal504Client(**kw)):
+                        ok_g504, msg_g504 = verify_gemini_api_key("AQ.Ab8Global504Key", settings=failover_settings)
+                        assert ok_g504 is True, msg_g504
+                        assert "Key valid — selected model timed out (504); fallback ready" in msg_g504, msg_g504
+
         print("ALL AI STUDIO & VERTEX EXPRESS SETTINGS CHECKS PASSED!")
     finally:
         shutil.rmtree(tmp_ws, ignore_errors=True)

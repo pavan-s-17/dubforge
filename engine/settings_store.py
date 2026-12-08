@@ -57,8 +57,37 @@ def _has_http_code(num_code: int | None, msg: str, target: int) -> bool:
     return bool(re.search(rf"(?<![\d.]){target}(?![\d.])", msg))
 
 
-def _is_transient_overload_error(exc: Exception) -> bool:
-    """Return True strictly for 503 UNAVAILABLE / temporary high-demand spikes."""
+def _is_deadline_or_timeout_error(exc: Exception) -> bool:
+    """Return True for 504 DEADLINE_EXCEEDED, DEADLINE_EXCEEDED, TimeoutError, or httpx.TimeoutException."""
+    try:
+        import httpx
+        timeout_types: tuple[type[BaseException], ...] = (TimeoutError, httpx.TimeoutException)
+    except Exception:
+        timeout_types = (TimeoutError,)
+
+    cur: BaseException | None = exc
+    for _ in range(3):
+        if cur is None:
+            break
+        if isinstance(cur, timeout_types):
+            return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+
+    num_code, status, msg = _err_meta(exc)
+    if num_code == 504 or "DEADLINE_EXCEEDED" in status or "DEADLINE_EXCEEDED" in msg:
+        return True
+    if _has_http_code(num_code, msg, 504):
+        return True
+    return False
+
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    """
+    Return True for transient Gemini service/network failures (503 UNAVAILABLE,
+    504 DEADLINE_EXCEEDED, DEADLINE_EXCEEDED, TimeoutError, httpx.TimeoutException).
+    """
+    if _is_deadline_or_timeout_error(exc):
+        return True
     num_code, status, msg = _err_meta(exc)
     if num_code == 503 or "UNAVAILABLE" in status or "UNAVAILABLE" in msg:
         return True
@@ -67,6 +96,11 @@ def _is_transient_overload_error(exc: Exception) -> bool:
     ):
         return True
     return False
+
+
+def _is_transient_overload_error(exc: Exception) -> bool:
+    """Backward-compatible alias delegating to `_is_transient_gemini_error`."""
+    return _is_transient_gemini_error(exc)
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -107,10 +141,11 @@ def _is_vertex_express_fallback_error(exc: Exception) -> bool:
     """
     Return True ONLY when standard AI Studio rejected the key itself with
     400 INVALID_ARGUMENT (API_KEY_INVALID) or 401 UNAUTHENTICATED.
-    Never returns True on 503 UNAVAILABLE, 429 RESOURCE_EXHAUSTED, 403 PERMISSION_DENIED, or 404 NOT_FOUND.
+    Never returns True on 503 UNAVAILABLE, 504 DEADLINE_EXCEEDED, TimeoutError,
+    httpx.TimeoutException, 429 RESOURCE_EXHAUSTED, 403 PERMISSION_DENIED, or 404 NOT_FOUND.
     """
     if (
-        _is_transient_overload_error(exc)
+        _is_transient_gemini_error(exc)
         or _is_rate_limit_error(exc)
         or _is_permission_denied_error(exc)
         or _is_model_not_found_error(exc)
@@ -254,7 +289,7 @@ def create_gemini_client(
 
 
 def _normalize_gemini_model_id(raw_name: str | None) -> str:
-    """Normalize resource paths like 'models/gemini-2.5-flash' -> 'gemini-2.5-flash'."""
+    """Normalize resource paths like 'models/gemini-3.8-flash' -> 'gemini-3.8-flash'."""
     name = str(raw_name or "").strip()
     if "/" in name:
         name = name.rsplit("/", 1)[-1].strip()
@@ -406,13 +441,14 @@ def execute_gemini_generation(
     """
     Execute a `generate_content` call with:
     1. Strict `AQ.` Vertex Express auto-routing ONLY on `400 INVALID_ARGUMENT` / `401 UNAUTHENTICATED`.
-    2. Automatic retries (`1.5s`, `3s`) on `503 UNAVAILABLE` high-demand spikes.
-    3. Automatic Flash/Lite model failover if the primary model stays `503`.
+    2. Automatic retries (`1.5s`, `3s`) on `503 UNAVAILABLE` and single quick retry (`1.5s`)
+       before immediate Flash/Lite failover on `504 DEADLINE_EXCEEDED` / network timeouts.
+    3. Automatic skipping of retired `404 NOT_FOUND` candidates.
     Returns `(result, actual_model_used, used_vertexai)`.
     """
     primary_model = (model or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
-    def _run_with_503_failover(client: Any) -> tuple[_T, str]:
+    def _run_with_transient_failover(client: Any) -> tuple[_T, str]:
         last_exc: Exception | None = None
         total_attempts = 1 + len(backoff_seconds)
         for attempt_idx in range(total_attempts):
@@ -426,18 +462,22 @@ def execute_gemini_generation(
                         primary_model,
                     )
                     break
-                if not _is_transient_overload_error(exc):
+                if not _is_transient_gemini_error(exc):
                     raise
-                if attempt_idx < len(backoff_seconds):
+                retry_limit = 1 if _is_deadline_or_timeout_error(exc) else len(backoff_seconds)
+                if attempt_idx < retry_limit and attempt_idx < len(backoff_seconds):
                     delay = float(backoff_seconds[attempt_idx])
                     logger.warning(
-                        "Gemini model %s returned 503 UNAVAILABLE (attempt %d/%d); retrying in %.1fs.",
+                        "Gemini model %s hit transient error (%s, attempt %d/%d); retrying in %.1fs.",
                         primary_model,
+                        type(exc).__name__,
                         attempt_idx + 1,
-                        total_attempts,
+                        retry_limit + 1,
                         delay,
                     )
                     time.sleep(delay)
+                else:
+                    break
 
         if enable_model_failover:
             for fb_model in _select_failover_models(client, primary_model):
@@ -456,7 +496,12 @@ def execute_gemini_generation(
                             fb_model,
                         )
                         continue
-                    if _is_transient_overload_error(fb_exc):
+                    if _is_transient_gemini_error(fb_exc):
+                        logger.warning(
+                            "Gemini failover model %s hit transient error (%s); skipping to next candidate.",
+                            fb_model,
+                            fb_exc,
+                        )
                         continue
                     raise
 
@@ -465,7 +510,7 @@ def execute_gemini_generation(
 
     (res, used_model), used_vertex = execute_gemini_with_fallback(
         api_key,
-        _run_with_503_failover,
+        _run_with_transient_failover,
         settings=settings,
         use_vertexai=use_vertexai,
         timeout_ms=timeout_ms,
@@ -516,14 +561,29 @@ def verify_gemini_api_key(
     chosen_model = (model or DEFAULT_GEMINI_MODEL).strip()
 
     def _probe_model(client: Any, target_model: str) -> str:
-        response = client.models.generate_content(
-            model=target_model,
-            contents="Reply with OK.",
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=8,
-            ),
-        )
+        cfg_kwargs: dict[str, Any] = {
+            "temperature": 0.0,
+            "max_output_tokens": 16,
+        }
+        if hasattr(types, "ThinkingConfig"):
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+        try:
+            response = client.models.generate_content(
+                model=target_model,
+                contents="Reply OK.",
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+        except Exception as cfg_exc:
+            if "thinking" in str(cfg_exc).lower() and "thinking_config" in cfg_kwargs:
+                fallback_kwargs = {k: v for k, v in cfg_kwargs.items() if k != "thinking_config"}
+                response = client.models.generate_content(
+                    model=target_model,
+                    contents="Reply OK.",
+                    config=types.GenerateContentConfig(**fallback_kwargs),
+                )
+            else:
+                raise
         return (getattr(response, "text", None) or "").strip()
 
     try:
@@ -534,6 +594,7 @@ def verify_gemini_api_key(
             settings=settings,
             use_vertexai=False,
             timeout_ms=30_000,
+            backoff_seconds=(1.5,),
         )
         if settings is not None:
             save_runtime_settings(settings, use_vertexai=used_vertex)
@@ -545,9 +606,10 @@ def verify_gemini_api_key(
             )
         return True, f"Connected to {label} ({chosen_model}): {text or 'OK'}"
     except Exception as exc:
-        if _is_transient_overload_error(exc) or _is_model_not_found_error(exc):
-            reason_note = "unavailable (404)" if _is_model_not_found_error(exc) else "temporarily overloaded (503)"
-            # Chosen + failover generate_content hit 503/404; confirm key auth via models.list()
+        if _is_transient_gemini_error(exc) or _is_model_not_found_error(exc):
+            is_deadline = _is_deadline_or_timeout_error(exc)
+            is_missing = _is_model_not_found_error(exc)
+            # Chosen + failover generate_content hit 503/504/404; confirm key auth via models.list()
             try:
                 live_models, used_vertex = execute_gemini_with_fallback(
                     key,
@@ -559,6 +621,12 @@ def verify_gemini_api_key(
                 if settings is not None:
                     save_runtime_settings(settings, use_vertexai=used_vertex)
                 preview = ", ".join(live_models[:3]) if live_models else "models verified"
+                if is_deadline:
+                    return (
+                        True,
+                        f"Key valid — selected model timed out (504); fallback ready ({preview})",
+                    )
+                reason_note = "unavailable (404)" if is_missing else "temporarily overloaded (503)"
                 return (
                     True,
                     f"Key valid — selected model ({chosen_model}) {reason_note}; fallback ready ({preview})",
