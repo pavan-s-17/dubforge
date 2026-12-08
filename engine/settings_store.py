@@ -268,6 +268,7 @@ def create_gemini_client(
     *,
     vertexai: bool = False,
     timeout_ms: int | None = None,
+    retry_attempts: int | None = None,
 ) -> Any:
     """
     Create a Current `google.genai.Client` after stripping whitespace/quotes from `api_key`.
@@ -282,9 +283,15 @@ def create_gemini_client(
     kwargs: dict[str, Any] = {"api_key": clean_key}
     if vertexai:
         kwargs["vertexai"] = True
+    http_opts_kwargs: dict[str, Any] = {}
     if timeout_ms is not None:
-        safe_timeout_ms = max(int(timeout_ms), MIN_GEMINI_TIMEOUT_MS)
-        kwargs["http_options"] = types.HttpOptions(timeout=safe_timeout_ms)
+        http_opts_kwargs["timeout"] = max(int(timeout_ms), MIN_GEMINI_TIMEOUT_MS)
+    if retry_attempts is not None and hasattr(types, "HttpRetryOptions"):
+        http_opts_kwargs["retry_options"] = types.HttpRetryOptions(
+            attempts=max(1, int(retry_attempts))
+        )
+    if http_opts_kwargs:
+        kwargs["http_options"] = types.HttpOptions(**http_opts_kwargs)
     return genai.Client(**kwargs)
 
 
@@ -300,7 +307,9 @@ def list_gemini_models_from_client(client: Any, *, raise_on_error: bool = False)
     """List usable generateContent gemini-* models from an initialized google-genai Client."""
     try:
         pager = client.models.list()
-    except Exception:
+    except Exception as exc:
+        if _is_transient_gemini_error(exc):
+            logger.warning("Gemini [models.list] hit transient timeout/overload (%s).", exc)
         if raise_on_error:
             raise
         return []
@@ -309,7 +318,9 @@ def list_gemini_models_from_client(client: Any, *, raise_on_error: bool = False)
     seen: set[str] = set()
     try:
         items = list(pager or [])
-    except Exception:
+    except Exception as exc:
+        if _is_transient_gemini_error(exc):
+            logger.warning("Gemini [models.list] iteration hit transient error (%s).", exc)
         if raise_on_error:
             raise
         return []
@@ -336,30 +347,44 @@ def list_gemini_models_from_client(client: Any, *, raise_on_error: bool = False)
     return found
 
 
-def _select_failover_models(client: Any, primary_model: str) -> list[str]:
+def _iter_failover_models(client: Any, primary_model: str):
     """
-    Prioritize live Flash/Lite models reported by `list_gemini_models_from_client(client)` first,
-    then fall back strictly to active `gemini-3.x` static models (`gemini-3.5-flash-lite`,
-    `gemini-3.8-flash`). Never include deprecated 2.x models in static fallbacks.
+    Yield failover candidates in strict latency-first order:
+    1. Immediately try active static `gemini-3.x` Flash/Lite fallbacks (`gemini-3.5-flash-lite`,
+       `gemini-3.8-flash`) BEFORE issuing a potentially slow `client.models.list()` roundtrip.
+    2. Only if those fast fallbacks fail, query `list_gemini_models_from_client(client)` (wrapped in
+       transient error handling) for remaining Flash/Lite models, then remaining live models.
+    Never includes deprecated 2.x models in static fallbacks.
     """
-    live = list_gemini_models_from_client(client, raise_on_error=False)
-    candidates: list[str] = []
     seen: set[str] = {primary_model}
+    for m in FALLBACK_FLASH_MODELS:
+        if m not in seen:
+            seen.add(m)
+            yield m
+
+    try:
+        live = list_gemini_models_from_client(client, raise_on_error=False)
+    except Exception as exc:
+        if _is_transient_gemini_error(exc):
+            logger.warning("Gemini [_select_failover_models] transient error in models.list(): %s", exc)
+        live = []
 
     for m in live:
         if m not in seen and ("flash" in m.lower() or "lite" in m.lower()):
             seen.add(m)
-            candidates.append(m)
+            yield m
     for m in live:
         if m not in seen:
             seen.add(m)
-            candidates.append(m)
-    for m in FALLBACK_FLASH_MODELS:
-        if m not in seen:
-            seen.add(m)
-            candidates.append(m)
+            yield m
 
-    return candidates
+
+def _select_failover_models(client: Any, primary_model: str) -> list[str]:
+    """
+    Return the ordered list of failover candidates (fast active `3.x` Flash/Lite models first,
+    followed by live Flash/Lite and other live models from `list_gemini_models_from_client`).
+    """
+    return list(_iter_failover_models(client, primary_model))
 
 
 def execute_gemini_with_fallback(
@@ -369,6 +394,7 @@ def execute_gemini_with_fallback(
     settings: DubForgeSettings | None = None,
     use_vertexai: bool | None = None,
     timeout_ms: int | None = None,
+    retry_attempts: int | None = None,
 ) -> tuple[_T, bool]:
     """
     Run `operation(client)` using `create_gemini_client(api_key)`.
@@ -392,7 +418,12 @@ def execute_gemini_with_fallback(
     )
 
     try:
-        client = create_gemini_client(clean_key, vertexai=prefer_vertex, timeout_ms=timeout_ms)
+        client = create_gemini_client(
+            clean_key,
+            vertexai=prefer_vertex,
+            timeout_ms=timeout_ms,
+            retry_attempts=retry_attempts,
+        )
         result = operation(client)
         _TESTED_VERTEXAI_CACHE[clean_key] = prefer_vertex
         if settings is not None and runtime_cfg is not None and runtime_cfg.use_vertexai != prefer_vertex:
@@ -408,7 +439,12 @@ def execute_gemini_with_fallback(
                 "AI Studio rejected AQ. key (%s); retrying with Vertex AI Express Mode.",
                 exc,
             )
-            vertex_client = create_gemini_client(clean_key, vertexai=True, timeout_ms=timeout_ms)
+            vertex_client = create_gemini_client(
+                clean_key,
+                vertexai=True,
+                timeout_ms=timeout_ms,
+                retry_attempts=retry_attempts,
+            )
             try:
                 result = operation(vertex_client)
             except Exception as vertex_exc:
@@ -435,6 +471,7 @@ def execute_gemini_generation(
     settings: DubForgeSettings | None = None,
     use_vertexai: bool | None = None,
     timeout_ms: int | None = None,
+    retry_attempts: int | None = None,
     backoff_seconds: Sequence[float] = DEFAULT_RETRY_BACKOFFS,
     enable_model_failover: bool = True,
 ) -> tuple[_T, str, bool]:
@@ -480,7 +517,7 @@ def execute_gemini_generation(
                     break
 
         if enable_model_failover:
-            for fb_model in _select_failover_models(client, primary_model):
+            for fb_model in _iter_failover_models(client, primary_model):
                 try:
                     logger.warning(
                         "Gemini failover trying %s (primary=%s).",
@@ -514,6 +551,7 @@ def execute_gemini_generation(
         settings=settings,
         use_vertexai=use_vertexai,
         timeout_ms=timeout_ms,
+        retry_attempts=retry_attempts,
     )
     return res, used_model, used_vertex
 
@@ -532,7 +570,8 @@ def fetch_live_gemini_models(
             clean_key,
             lambda client: list_gemini_models_from_client(client, raise_on_error=True),
             settings=settings,
-            timeout_ms=30_000,
+            timeout_ms=60_000,
+            retry_attempts=1,
         )
         if models:
             return models, "live", used_vertex, None
@@ -593,7 +632,8 @@ def verify_gemini_api_key(
             _probe_model,
             settings=settings,
             use_vertexai=False,
-            timeout_ms=30_000,
+            timeout_ms=60_000,
+            retry_attempts=1,
             backoff_seconds=(1.5,),
         )
         if settings is not None:
@@ -609,30 +649,54 @@ def verify_gemini_api_key(
         if _is_transient_gemini_error(exc) or _is_model_not_found_error(exc):
             is_deadline = _is_deadline_or_timeout_error(exc)
             is_missing = _is_model_not_found_error(exc)
+            logger.warning(
+                "Gemini verify [probe] failed across candidates (%s); verifying auth via [models.list].",
+                exc,
+            )
             # Chosen + failover generate_content hit 503/504/404; confirm key auth via models.list()
-            try:
-                live_models, used_vertex = execute_gemini_with_fallback(
-                    key,
-                    lambda client: list_gemini_models_from_client(client, raise_on_error=True),
-                    settings=settings,
-                    use_vertexai=False,
-                    timeout_ms=30_000,
-                )
-                if settings is not None:
-                    save_runtime_settings(settings, use_vertexai=used_vertex)
-                preview = ", ".join(live_models[:3]) if live_models else "models verified"
-                if is_deadline:
+            list_attempt_exc: Exception | None = None
+            for attempt_i in range(2):
+                try:
+                    live_models, used_vertex = execute_gemini_with_fallback(
+                        key,
+                        lambda client: list_gemini_models_from_client(client, raise_on_error=True),
+                        settings=settings,
+                        use_vertexai=False,
+                        timeout_ms=60_000,
+                        retry_attempts=1,
+                    )
+                    if settings is not None:
+                        save_runtime_settings(settings, use_vertexai=used_vertex)
+                    preview = ", ".join(live_models[:3]) if live_models else "models verified"
+                    if is_deadline:
+                        return (
+                            True,
+                            f"Key valid — selected model timed out (504); fallback ready ({preview})",
+                        )
+                    reason_note = "unavailable (404)" if is_missing else "temporarily overloaded (503)"
                     return (
                         True,
-                        f"Key valid — selected model timed out (504); fallback ready ({preview})",
+                        f"Key valid — selected model ({chosen_model}) {reason_note}; fallback ready ({preview})",
                     )
-                reason_note = "unavailable (404)" if is_missing else "temporarily overloaded (503)"
-                return (
-                    True,
-                    f"Key valid — selected model ({chosen_model}) {reason_note}; fallback ready ({preview})",
-                )
-            except Exception as list_exc:
-                exc = list_exc
+                except Exception as l_exc:
+                    list_attempt_exc = l_exc
+                    logger.warning(
+                        "Gemini verify [models.list] attempt %d failed (%s).",
+                        attempt_i + 1,
+                        l_exc,
+                    )
+                    if _is_transient_gemini_error(l_exc) and attempt_i == 0:
+                        time.sleep(1.5)
+                        continue
+                    break
+            if list_attempt_exc is not None:
+                if _is_transient_gemini_error(list_attempt_exc):
+                    return (
+                        False,
+                        f"AI Studio verification timed out at [models.list] after [probe] failure ({list_attempt_exc})",
+                    )
+                return False, f"AI Studio verification failed at [models.list]: {list_attempt_exc}"
+        logger.warning("Gemini verify [probe] failed cleanly (%s).", exc)
         prefix = "AI Studio"
-        return False, f"{prefix} verification failed: {exc}"
+        return False, f"{prefix} verification failed at [probe]: {exc}"
 

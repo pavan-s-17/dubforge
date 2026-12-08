@@ -348,9 +348,12 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         current = load_runtime_settings(settings)
         key = clean_gemini_api_key(payload.gemini_api_key) or current.gemini_api_key
         model = (payload.gemini_model or "").strip() or current.gemini_model
+        logger.info("Testing Gemini API key against selected model=%s", model)
         ok, message = await asyncio.to_thread(
             verify_gemini_api_key, key, model, settings=settings
         )
+        if not ok:
+            logger.warning("Gemini API verification failed (model=%s): %s", model, message)
         updated = load_runtime_settings(settings)
         live_models: list[str] | None = None
         if ok and key:
