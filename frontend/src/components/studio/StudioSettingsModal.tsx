@@ -60,7 +60,7 @@ export function StudioSettingsModal({
   const [liveModels, setLiveModels] = useState<string[]>(
     initialSettings.available_models?.length > 0
       ? initialSettings.available_models
-      : ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-4-hydrogen"]
+      : ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]
   );
   const [modelsSource, setModelsSource] = useState<"live" | "defaults">("defaults");
   const [keyStatus, setKeyStatus] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -94,7 +94,7 @@ export function StudioSettingsModal({
     setLiveModels(
       initialSettings.available_models?.length > 0
         ? initialSettings.available_models
-        : ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-4-hydrogen"]
+        : ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]
     );
     setModelsSource("defaults");
     setKeyStatus(null);

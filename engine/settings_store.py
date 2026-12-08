@@ -20,16 +20,12 @@ DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 AVAILABLE_GEMINI_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
     "gemini-4-hydrogen",
 ]
-FALLBACK_FLASH_MODELS = [
+FALLBACK_FLASH_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
-]
+    "gemini-3.8-flash",
+)
 DEFAULT_RETRY_BACKOFFS: tuple[float, ...] = (1.5, 3.0)
 MIN_GEMINI_TIMEOUT_MS = 15_000
 
@@ -95,16 +91,29 @@ def _is_permission_denied_error(exc: Exception) -> bool:
     )
 
 
+def _is_model_not_found_error(exc: Exception) -> bool:
+    """Return True for 404 NOT_FOUND (retired or unavailable model ID)."""
+    num_code, status, msg = _err_meta(exc)
+    return (
+        num_code == 404
+        or "NOT_FOUND" in status
+        or "NOT_FOUND" in msg
+        or "NO LONGER AVAILABLE" in msg
+        or _has_http_code(num_code, msg, 404)
+    )
+
+
 def _is_vertex_express_fallback_error(exc: Exception) -> bool:
     """
     Return True ONLY when standard AI Studio rejected the key itself with
     400 INVALID_ARGUMENT (API_KEY_INVALID) or 401 UNAUTHENTICATED.
-    Never returns True on 503 UNAVAILABLE, 429 RESOURCE_EXHAUSTED, or 403 PERMISSION_DENIED.
+    Never returns True on 503 UNAVAILABLE, 429 RESOURCE_EXHAUSTED, 403 PERMISSION_DENIED, or 404 NOT_FOUND.
     """
     if (
         _is_transient_overload_error(exc)
         or _is_rate_limit_error(exc)
         or _is_permission_denied_error(exc)
+        or _is_model_not_found_error(exc)
     ):
         return False
 
@@ -286,36 +295,36 @@ def list_gemini_models_from_client(client: Any, *, raise_on_error: bool = False)
             seen.add(short)
             found.append(short)
 
-    # Sort known fast Flash/Lite models toward the top for UX clarity
-    pref_rank = {m: idx for idx, m in enumerate(AVAILABLE_GEMINI_MODELS + FALLBACK_FLASH_MODELS)}
+    # Sort known active 3.x/4.x Flash/Lite models toward the top for UX clarity
+    pref_rank = {m: idx for idx, m in enumerate(AVAILABLE_GEMINI_MODELS + list(FALLBACK_FLASH_MODELS))}
     found.sort(key=lambda m: (0 if m in pref_rank else (1 if ("flash" in m or "lite" in m) else 2), pref_rank.get(m, 999), m))
     return found
 
 
 def _select_failover_models(client: Any, primary_model: str) -> list[str]:
-    """Choose up to 3 Flash/Lite fallback models when `primary_model` is overloaded (503)."""
+    """
+    Prioritize live Flash/Lite models reported by `list_gemini_models_from_client(client)` first,
+    then fall back strictly to active `gemini-3.x` static models (`gemini-3.5-flash-lite`,
+    `gemini-3.8-flash`). Never include deprecated 2.x models in static fallbacks.
+    """
     live = list_gemini_models_from_client(client, raise_on_error=False)
     candidates: list[str] = []
     seen: set[str] = {primary_model}
 
-    if live:
-        live_set = set(live)
-        for m in FALLBACK_FLASH_MODELS + live:
-            if m in live_set and m not in seen and ("flash" in m.lower() or "lite" in m.lower()):
-                seen.add(m)
-                candidates.append(m)
-        if not candidates:
-            for m in live:
-                if m not in seen:
-                    seen.add(m)
-                    candidates.append(m)
-    else:
-        for m in FALLBACK_FLASH_MODELS:
-            if m not in seen:
-                seen.add(m)
-                candidates.append(m)
+    for m in live:
+        if m not in seen and ("flash" in m.lower() or "lite" in m.lower()):
+            seen.add(m)
+            candidates.append(m)
+    for m in live:
+        if m not in seen:
+            seen.add(m)
+            candidates.append(m)
+    for m in FALLBACK_FLASH_MODELS:
+        if m not in seen:
+            seen.add(m)
+            candidates.append(m)
 
-    return candidates[:3]
+    return candidates
 
 
 def execute_gemini_with_fallback(
@@ -411,6 +420,12 @@ def execute_gemini_generation(
                 return call_for_model(client, primary_model), primary_model
             except Exception as exc:
                 last_exc = exc
+                if _is_model_not_found_error(exc):
+                    logger.warning(
+                        "Gemini model %s returned 404 NOT_FOUND; skipping directly to next available model.",
+                        primary_model,
+                    )
+                    break
                 if not _is_transient_overload_error(exc):
                     raise
                 if attempt_idx < len(backoff_seconds):
@@ -428,16 +443,22 @@ def execute_gemini_generation(
             for fb_model in _select_failover_models(client, primary_model):
                 try:
                     logger.warning(
-                        "Gemini model %s stayed 503 UNAVAILABLE; failing over to %s.",
-                        primary_model,
+                        "Gemini failover trying %s (primary=%s).",
                         fb_model,
+                        primary_model,
                     )
                     return call_for_model(client, fb_model), fb_model
                 except Exception as fb_exc:
                     last_exc = fb_exc
-                    if not _is_transient_overload_error(fb_exc):
-                        # Non-503 error on failover model (e.g. model unavailable on key): try next candidate
+                    if _is_model_not_found_error(fb_exc):
+                        logger.warning(
+                            "Gemini failover model %s returned 404 NOT_FOUND; skipping to next candidate.",
+                            fb_model,
+                        )
                         continue
+                    if _is_transient_overload_error(fb_exc):
+                        continue
+                    raise
 
         assert last_exc is not None
         raise last_exc
@@ -524,8 +545,9 @@ def verify_gemini_api_key(
             )
         return True, f"Connected to {label} ({chosen_model}): {text or 'OK'}"
     except Exception as exc:
-        if _is_transient_overload_error(exc):
-            # Chosen + failover generate_content hit 503 spikes; confirm key auth via models.list()
+        if _is_transient_overload_error(exc) or _is_model_not_found_error(exc):
+            reason_note = "unavailable (404)" if _is_model_not_found_error(exc) else "temporarily overloaded (503)"
+            # Chosen + failover generate_content hit 503/404; confirm key auth via models.list()
             try:
                 live_models, used_vertex = execute_gemini_with_fallback(
                     key,
@@ -539,7 +561,7 @@ def verify_gemini_api_key(
                 preview = ", ".join(live_models[:3]) if live_models else "models verified"
                 return (
                     True,
-                    f"Key valid — selected model ({chosen_model}) temporarily overloaded (503); fallback ready ({preview})",
+                    f"Key valid — selected model ({chosen_model}) {reason_note}; fallback ready ({preview})",
                 )
             except Exception as list_exc:
                 exc = list_exc

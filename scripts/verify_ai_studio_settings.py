@@ -273,8 +273,8 @@ def main() -> None:
 
                     def list(self):
                         return [
-                            SimpleNamespace(name="models/gemini-2.5-flash", supported_actions=["generateContent"]),
-                            SimpleNamespace(name="models/gemini-2.5-flash-lite", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-4-hydrogen", supported_actions=["generateContent"]),
                             SimpleNamespace(name="models/text-embedding-004", supported_actions=["embedContent"]),
                         ]
 
@@ -371,8 +371,8 @@ def main() -> None:
 
                     def list(self):
                         return [
-                            SimpleNamespace(name="models/gemini-2.5-flash", supported_actions=["generateContent"]),
-                            SimpleNamespace(name="models/gemini-2.5-flash-lite", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-3.8-flash", supported_actions=["generateContent"]),
                         ]
 
                 sleep_delays.clear()
@@ -391,9 +391,72 @@ def main() -> None:
                         assert rm.status_code == 200, rm.text
                         md = rm.json()
                         assert md["source"] == "live"
-                        assert "gemini-2.5-flash" in md["models"]
-                        assert "gemini-2.5-flash-lite" in md["models"]
+                        assert "gemini-3.5-flash-lite" in md["models"]
+                        assert "gemini-3.8-flash" in md["models"]
                         assert "text-embedding-004" not in md["models"]
+
+                # 8. Assert zero deprecated 2.x models in static fallbacks AND 404 NOT_FOUND skipping
+                from engine.settings_store import FALLBACK_FLASH_MODELS, _select_failover_models
+
+                assert all(not m.startswith("gemini-2.") for m in FALLBACK_FLASH_MODELS), FALLBACK_FLASH_MODELS
+                assert set(FALLBACK_FLASH_MODELS) <= {"gemini-3.5-flash-lite", "gemini-3.8-flash"}
+
+                class _Fake404SkipClient:
+                    def __init__(self, **kwargs):
+                        self.vertexai = bool(kwargs.get("vertexai", False))
+                        self.tried_models: list[str] = []
+                        self.models = self
+
+                    def list(self):
+                        # First live candidate also returns 404 NOT_FOUND; next live Flash candidate succeeds!
+                        return [
+                            SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                            SimpleNamespace(name="models/gemini-3.6-flash", supported_actions=["generateContent"]),
+                        ]
+
+                    def generate_content(self, **kwargs):
+                        if self.vertexai:
+                            raise AssertionError("404 NOT_FOUND MUST NOT trigger vertexai=True!")
+                        model_name = kwargs.get("model", "")
+                        tried_404_models.append(model_name)
+                        if model_name in ("gemini-3.8-flash", "gemini-3.5-flash-lite"):
+                            raise RuntimeError(
+                                f"404 NOT_FOUND: models/{model_name} is no longer available for new users."
+                            )
+                        return SimpleNamespace(
+                            text=json.dumps({"lines": [{"segment_id": "seg_fallback_01", "polished_text": "स्टूडियो में स्वागत है!"}]}),
+                        )
+
+                tried_404_models: list[str] = []
+                static_cands = _select_failover_models(SimpleNamespace(models=SimpleNamespace(list=lambda: [])), "gemini-3.8-flash")
+                assert static_cands == ["gemini-3.5-flash-lite"], f"Expected only active 3.x fallback, got {static_cands}"
+
+                with patch("engine.settings_store.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
+                    with patch("google.genai.Client", side_effect=lambda **kw: _Fake404SkipClient(**kw)):
+                        ok_404, msg_404 = verify_gemini_api_key("AIzaKeyWith404Candidate", settings=failover_settings)
+                        assert ok_404 is True, msg_404
+                        assert "gemini-3.6-flash" in msg_404, msg_404
+                        assert "gemini-3.5-flash-lite" in tried_404_models and "gemini-3.6-flash" in tried_404_models
+
+                        tried_404_models.clear()
+                        polished_404 = tr_failover.refine_batch_with_gemini(
+                            [
+                                {
+                                    "segment_id": "seg_fallback_01",
+                                    "speaker_label": "SPEAKER_00",
+                                    "source_text": "Welcome back to the studio.",
+                                    "draft_text": "स्टूडियो में स्वागत है।",
+                                    "syllable_budget": 10,
+                                    "duration_sec": 2.6,
+                                }
+                            ],
+                            source_language="en",
+                            target_language="hi",
+                            api_key="AIzaKeyWith404Candidate",
+                            model="gemini-3.8-flash",
+                        )
+                        assert polished_404 == {"seg_fallback_01": "स्टूडियो में स्वागत है!"}, polished_404
+                        assert tried_404_models == ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"]
 
         print("ALL AI STUDIO & VERTEX EXPRESS SETTINGS CHECKS PASSED!")
     finally:
