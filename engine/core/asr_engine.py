@@ -150,11 +150,119 @@ class _GeminiCinemaLine(BaseModel):
     detected_lang: str = Field(default="te", description="ISO 639-1 2-letter spoken language code")
     speaker_id: str = Field(default="SPEAKER_00", description="Speaker turn identifier")
     gender: str = Field(default="male", description="Verified biological voice gender: male or female")
+    is_singing: bool = Field(
+        default=False,
+        description="True for sung lyrics, background vocals, chorus, or title songs; leave translated_text empty.",
+    )
     emotion: str = Field(
         default="neutral",
         description="One of: angry, shouting, playful, romantic, pleading, tense, sarcastic, neutral",
     )
     intensity: float = Field(default=0.55, ge=0.1, le=2.0, description="Vocal delivery intensity")
+
+
+def enforce_singing_locks(
+    segments: list[SegmentRecord],
+    singing_windows: list[list[float]] | list[tuple[float, float]] | None = None,
+    gemini_lines: dict[str, _GeminiCinemaLine] | None = None,
+    overlap_threshold: float = 0.35,
+) -> list[SegmentRecord]:
+    """
+    Re-enforce singing locks after Gemini Cinema Audio / ASR:
+    Any segment overlapping a YAMNet + pitch-stability singing window by >=35% OR
+    marked `is_singing=True` MUST stay skip_dub=True, lock_reason='singing_detected'.
+    """
+    windows: list[tuple[float, float]] = []
+    for win in singing_windows or []:
+        if len(win) >= 2:
+            s_w, e_w = float(win[0]), float(win[1])
+            if e_w > s_w:
+                windows.append((s_w, e_w))
+    for seg in segments:
+        if seg.segment_type == "singing" or seg.lock_reason == "singing_detected":
+            windows.append((float(seg.chunk_start_sec), float(seg.chunk_end_sec)))
+
+    for seg in segments:
+        g_line = gemini_lines.get(seg.id) if gemini_lines else None
+        is_g_singing = bool(g_line and getattr(g_line, "is_singing", False))
+
+        seg_dur = max(0.05, float(seg.chunk_end_sec) - float(seg.chunk_start_sec))
+        max_overlap_frac = 0.0
+        if seg.segment_type != "singing" and windows:
+            for w_s, w_e in windows:
+                ov = min(float(seg.chunk_end_sec), w_e) - max(float(seg.chunk_start_sec), w_s)
+                if ov > 0.0:
+                    max_overlap_frac = max(max_overlap_frac, ov / seg_dur)
+
+        if is_g_singing or max_overlap_frac >= overlap_threshold or seg.segment_type == "singing":
+            seg.segment_type = "singing"
+            seg.skip_dub = True
+            seg.lock_reason = "singing_detected"
+            seg.speaker_label = "LOCKED"
+            seg.translated_text = ""
+            seg.syllable_budget = 0
+            seg.status = "locked"
+    return segments
+
+
+def merge_contiguous_dialogue_segments(
+    segments: list[SegmentRecord],
+    target_language: str = "hi",
+    max_gap_sec: float = 0.35,
+    max_merged_dur_sec: float = 14.0,
+) -> list[SegmentRecord]:
+    """
+    Merge fragmented consecutive unlocked dialogue segments from the same speaker + gender
+    separated by < 0.35s so synthesis speaks complete sentences without staccato chops.
+    """
+    if len(segments) <= 1:
+        return segments
+
+    ordered = sorted(segments, key=lambda s: (float(s.chunk_start_sec), int(s.segment_index)))
+    merged: list[SegmentRecord] = []
+
+    for seg in ordered:
+        if (
+            merged
+            and not seg.skip_dub
+            and not merged[-1].skip_dub
+            and seg.segment_type == "dialogue"
+            and merged[-1].segment_type == "dialogue"
+            and seg.speaker_label == merged[-1].speaker_label
+            and seg.speaker_label != "LOCKED"
+            and (seg.gender == merged[-1].gender or not seg.gender or not merged[-1].gender)
+            and (float(seg.chunk_start_sec) - float(merged[-1].chunk_end_sec)) < max_gap_sec
+            and (float(seg.chunk_end_sec) - float(merged[-1].chunk_start_sec)) <= max_merged_dur_sec
+        ):
+            prev = merged[-1]
+            prev.end_sec = max(float(prev.end_sec), float(seg.end_sec))
+            prev.chunk_end_sec = max(float(prev.chunk_end_sec), float(seg.chunk_end_sec))
+            if seg.source_text.strip():
+                prev.source_text = (
+                    f"{prev.source_text.strip()} {seg.source_text.strip()}".strip()
+                    if prev.source_text.strip()
+                    else seg.source_text.strip()
+                )
+            if seg.translated_text.strip():
+                prev.translated_text = (
+                    f"{prev.translated_text.strip()} {seg.translated_text.strip()}".strip()
+                    if prev.translated_text.strip()
+                    else seg.translated_text.strip()
+                )
+            prev.intensity = max(float(prev.intensity), float(seg.intensity))
+            prev.source_rms_db = max(float(prev.source_rms_db), float(seg.source_rms_db))
+            prev.syllable_budget = estimate_syllable_budget(
+                max(0.25, float(prev.end_sec) - float(prev.start_sec)),
+                target_language,
+            )
+            if prev.status == "gemini_cinema_done" and not prev.translated_text:
+                prev.status = "transcribed"
+        else:
+            merged.append(seg)
+
+    for idx, seg in enumerate(merged):
+        seg.segment_index = idx
+    return merged
 
 
 class _GeminiCinemaChunkResponse(BaseModel):
@@ -275,11 +383,13 @@ class ASREngine:
             f"You are an expert cinema dubbing director analyzing a clean movie dialogue stem.\n"
             f"For EVERY segment_id in the cue windows:\n"
             f"1. Listen directly to the exact time window [start_sec, end_sec] in the WAV audio.\n"
-            f"2. Transcribe word-accurately in source_text, preserving English code-mixed loanwords naturally.\n"
-            f"3. Write translated_text as natural, cinematic, idiomatic spoken {tgt_label} "
-            f"matching the rhythm and syllable count of the original delivery (NOT literal machine translation).\n"
-            f"4. Verify vocal gender ('male' or 'female' strictly from vocal tract resonance, ignoring shouting pitch elevation).\n"
-            f"5. Classify emotion from {list(VALID_EMOTIONS)} and vocal intensity from 0.1 to 1.0."
+            f"2. Mark any sung lyrics, background vocals, chorus, or title songs as is_singing=true and do NOT translate them as spoken dialogue (leave translated_text empty).\n"
+            f"3. For spoken lines, transcribe word-accurately in source_text keeping English loanwords naturally.\n"
+            f"4. Write translated_text as natural, cinematic, idiomatic spoken {tgt_label} strictly in native target script "
+            f"(for Hindi use pure Devanagari Unicode only—transliterate English loanwords naturally like लव लेटर, मिस्टर, प्रॉब्लम; "
+            f"NEVER write Latin/Romanized Hinglish or '(en)'/'In' markers) matching original rhythm and syllable cadence.\n"
+            f"5. Verify biological vocal gender ('male' or 'female' directly from vocal-tract resonance, ignoring shouting pitch spikes).\n"
+            f"6. Classify emotion from {list(VALID_EMOTIONS)} and vocal intensity from 0.1 to 1.0."
         )
 
         chosen_model = (gemini_model or DEFAULT_GEMINI_MODEL).strip()
@@ -322,7 +432,7 @@ class ASREngine:
         valid_ids = {s.id for s in segments}
         out: dict[str, _GeminiCinemaLine] = {}
         for item in batch.segments:
-            if item.segment_id in valid_ids and item.source_text.strip():
+            if item.segment_id in valid_ids and (item.source_text.strip() or item.is_singing):
                 out[item.segment_id] = item
         return out
 
@@ -586,6 +696,17 @@ class ASREngine:
             spk_prior_gender = spk_gender_map.get(seg.speaker_label, "unknown")
 
             if g_line is not None:
+                if getattr(g_line, "is_singing", False):
+                    seg.segment_type = "singing"
+                    seg.skip_dub = True
+                    seg.lock_reason = "singing_detected"
+                    seg.speaker_label = "LOCKED"
+                    seg.translated_text = ""
+                    seg.syllable_budget = 0
+                    seg.status = "locked"
+                    words_by_segment[seg.id] = []
+                    continue
+
                 det_lang = normalize_whisper_language(g_line.detected_lang or concrete_src or "en")
                 locked_secondary = bool(
                     concrete_src is not None
@@ -597,6 +718,7 @@ class ASREngine:
                 seg.source_text = g_line.source_text.strip()
                 if g_line.speaker_id:
                     seg.speaker_label = g_line.speaker_id.strip()
+                g_gender = g_line.gender.strip().lower() if g_line.gender else ""
                 seg_words = []
                 emo = analyze_segment_emotion(
                     audio_slice,
@@ -604,8 +726,8 @@ class ASREngine:
                     source_text=seg.source_text,
                     hint_emotion=g_line.emotion,
                     hint_intensity=float(g_line.intensity),
-                    hint_gender=g_line.gender.lower() if g_line.gender.lower() in ("male", "female") else None,
-                    speaker_gender=spk_prior_gender,
+                    hint_gender=g_gender if g_gender in ("male", "female") else None,
+                    speaker_gender=None if g_gender in ("male", "female") else spk_prior_gender,
                     source_language=det_lang,
                     target_language=target_language,
                 )
@@ -767,6 +889,19 @@ class ASREngine:
                 )
                 seg.status = "transcribed"
             words_by_segment[seg.id] = seg_words
+
+        # Re-enforce YAMNet singing locks and merge fragmented consecutive turns (<0.35s)
+        singing_wins = (chunk.metadata or {}).get("singing_windows", [])
+        segments = enforce_singing_locks(
+            segments,
+            singing_windows=singing_wins,
+            gemini_lines=gemini_lines if gemini_lines else None,
+        )
+        segments = merge_contiguous_dialogue_segments(
+            segments,
+            target_language=target_language,
+            max_gap_sec=0.35,
+        )
 
         # Persist updated segments & word timestamps metadata
         db.replace_chunk_segments(job_id, chunk.chunk_index, segments)

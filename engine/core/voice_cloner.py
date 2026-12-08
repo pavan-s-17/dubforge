@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
+import re
 import threading
 from dataclasses import dataclass
 from enum import Enum
@@ -16,6 +18,7 @@ from kokoro_onnx import Kokoro
 from engine.config import DubForgeSettings
 from engine.core.emotion_analyzer import (
     build_indic_parler_description,
+    map_emotion_to_edge_tts_prosody,
     map_emotion_to_synthesis_controls,
 )
 from engine.core.media_utils import (
@@ -37,8 +40,54 @@ class VoiceClonerEngine(str, Enum):
 
     CHATTERBOX_HI = "chatterbox-multilingual-hi"
     INDIC_PARLER = "indic-parler-tts"
+    EDGE_TTS_NEURAL = "edge-tts-neural"
     KOKORO_82M_ONNX = "kokoro-82m-onnx"
     QWEN3_TTS_06B = "qwen3-tts-0.6b"
+
+
+INDIC_LANGUAGE_CODES: frozenset[str] = frozenset(
+    {"hi", "te", "kn", "ta", "ml", "bn", "mr", "gu", "pa", "or", "ur"}
+)
+
+_EDGE_TTS_VOICE_POOLS: dict[str, dict[str, str]] = {
+    "hi": {"male": "hi-IN-MadhurNeural", "female": "hi-IN-SwaraNeural"},
+    "te": {"male": "te-IN-MohanNeural", "female": "te-IN-ShrutiNeural"},
+    "kn": {"male": "kn-IN-GaganNeural", "female": "kn-IN-SapnaNeural"},
+    "ta": {"male": "ta-IN-ValluvarNeural", "female": "ta-IN-PallaviNeural"},
+    "ml": {"male": "ml-IN-MidhunNeural", "female": "ml-IN-SobhanaNeural"},
+    "bn": {"male": "bn-IN-BashkarNeural", "female": "bn-IN-TanishaaNeural"},
+    "mr": {"male": "mr-IN-ManoharNeural", "female": "mr-IN-AarohiNeural"},
+    "gu": {"male": "gu-IN-NiranjanNeural", "female": "gu-IN-DhwaniNeural"},
+    "pa": {"male": "pa-IN-OjasNeural", "female": "pa-IN-VaaniNeural"},
+    "ur": {"male": "ur-IN-SalmanNeural", "female": "ur-IN-GulNeural"},
+}
+
+_INDIC_SCRIPT_RE = re.compile(r"[\u0900-\u0D7F]")
+_ESPEAK_LANG_TAG_RE = re.compile(r"\([a-z]{2,3}(?:-[a-z]{2,4})?\)")
+
+
+def _contains_indic_script(text: str) -> bool:
+    return bool(_INDIC_SCRIPT_RE.search(text or ""))
+
+
+def _is_indic_target(target_language: str, text: str = "") -> bool:
+    short = (target_language or "").strip().lower()[:2]
+    return short in INDIC_LANGUAGE_CODES or _contains_indic_script(text)
+
+
+def sanitize_dubbing_tts_text(text: str, target_language: str) -> str:
+    """
+    Remove leaked speaker labels, bracket tags, or spurious leading 'In ' prefixes
+    from dubbed Indic lines before TTS synthesis.
+    """
+    clean = re.sub(r"\[SPEAKER_\d+\]|\[LOCKED\]", " ", text or "", flags=re.IGNORECASE)
+    clean = _ESPEAK_LANG_TAG_RE.sub(" ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if _is_indic_target(target_language, clean):
+        # Prevent synthetic eSpeak/merge leading 'In ' syllable injection before Hindi text
+        clean = re.sub(r"^(?:In|in|IN)\s+(?=[\u0900-\u0D7F])", "", clean)
+        clean = re.sub(r"^(?:In|in|IN):\s*", "", clean)
+    return clean.strip()
 
 
 @dataclass(slots=True)
@@ -418,9 +467,14 @@ class VoiceCloner:
             raise ValueError(
                 f"Segment {segment.id} is locked (skip_dub=True, reason={segment.lock_reason})."
             )
-        text = (segment.translated_text or segment.source_text or "").strip()
+        text = sanitize_dubbing_tts_text(
+            (segment.translated_text or segment.source_text or "").strip(),
+            target_language,
+        )
         if not text:
             raise ValueError(f"Segment {segment.id} has empty text for synthesis.")
+        is_indic = _is_indic_target(target_language, text)
+        short_tgt = (target_language or "en").strip().lower()[:2]
 
         output_dir.mkdir(parents=True, exist_ok=True)
         raw_wav = output_dir / f"{segment.id}_raw.wav"
@@ -542,7 +596,22 @@ class VoiceCloner:
                 except Exception as exc:
                     logger.debug("Remote T4 Indic-Parler unavailable (%s); falling back to CPU Kokoro.", exc)
 
-        # Route 3 & Universal Safe CPU Fallback: Kokoro-82M ONNX with Verified Formant Gender
+        # Tier 3: Native Neural Indic Fallback via edge-tts (NEVER feed Hindi/Indic scripts into English Kokoro!)
+        if (samples is None or len(samples) == 0) and is_indic:
+            edge_res = self._synthesize_edge_tts_indic(
+                text=text,
+                target_language=short_tgt,
+                gender=eff_gender,
+                emotion=segment.emotion,
+                intensity=segment.intensity,
+                out_dir=output_dir,
+                seg_id=segment.id,
+            )
+            if edge_res is not None:
+                samples, sr, voice_name = edge_res
+                engine_used = f"{VoiceClonerEngine.EDGE_TTS_NEURAL.value}:{voice_name}"
+
+        # Non-Indic / air-gapped offline last-resort fallback ONLY (banned from routing Indic text to English voices)
         if samples is None or len(samples) == 0:
             kokoro = self._get_kokoro()
             available = kokoro.get_voices()
@@ -565,9 +634,15 @@ class VoiceCloner:
 
         raw_dur = len(samples) / float(sr)
         target_dur = max(0.25, segment.chunk_end_sec - segment.chunk_start_sec)
-        # Allow subtle expressive pace nuance when shouting/playful vs tender
+        # Allow up to +0.25s tail breathing room & smooth 0.85x-1.30x atempo so words never clip mid-syllable
         rate_bias = 1.04 if segment.emotion in ("shouting", "playful") else (0.96 if segment.emotion in ("romantic", "pleading") else 1.0)
-        atempo_factor = compute_atempo_factor(raw_dur, target_dur / rate_bias, min_rate=0.88, max_rate=1.12)
+        fit_budget_sec = max(target_dur, target_dur + min(0.25, max(0.0, raw_dur - target_dur)))
+        atempo_factor = compute_atempo_factor(
+            raw_dur,
+            fit_budget_sec / rate_bias,
+            min_rate=0.85,
+            max_rate=1.30,
+        )
 
         # Apply gender-safe pitch shift only within coherent gender octave (preventing male->female drift)
         pitch_filter = ""
@@ -627,6 +702,102 @@ class VoiceCloner:
             engine=engine_used,
         )
 
+    def _synthesize_edge_tts_indic(
+        self,
+        *,
+        text: str,
+        target_language: str,
+        gender: str,
+        emotion: str,
+        intensity: float,
+        out_dir: Path,
+        seg_id: str,
+    ) -> tuple[np.ndarray, int, str] | None:
+        """
+        Tier 3 Native Neural Indic Voice Synthesis via Microsoft Edge Neural TTS
+        using genuine Indian scripts + dynamic emotion rate/pitch/volume.
+        Returns None cleanly on air-gapped offline machines so callers handle fallback.
+        """
+        try:
+            import edge_tts  # type: ignore
+        except ImportError:
+            return None
+
+        short_lang = (target_language or "hi").lower()[:2]
+        pool = _EDGE_TTS_VOICE_POOLS.get(short_lang, _EDGE_TTS_VOICE_POOLS["hi"])
+        voice_name = pool["female"] if gender == "female" else pool["male"]
+        prosody = map_emotion_to_edge_tts_prosody(emotion=emotion, intensity=intensity)
+
+        mp3_path = out_dir / f"{seg_id}_edge.mp3"
+        wav_path = out_dir / f"{seg_id}_edge.wav"
+
+        async def _save_edge() -> None:
+            comm = edge_tts.Communicate(
+                text,
+                voice_name,
+                rate=prosody["rate"],
+                pitch=prosody["pitch"],
+                volume=prosody["volume"],
+                connect_timeout=5,
+                receive_timeout=20,
+            )
+            await comm.save(str(mp3_path))
+
+        def _run_in_fresh_loop() -> None:
+            asyncio.run(_save_edge())
+
+        try:
+            try:
+                asyncio.get_running_loop()
+                # Avoid nested event-loop RuntimeError inside async FastAPI handlers
+                exc_box: list[BaseException] = []
+
+                def _thread_runner() -> None:
+                    try:
+                        _run_in_fresh_loop()
+                    except BaseException as exc:  # pragma: no cover
+                        exc_box.append(exc)
+
+                t = threading.Thread(target=_thread_runner, daemon=True)
+                t.start()
+                t.join(timeout=25.0)
+                if exc_box:
+                    raise exc_box[0]
+            except RuntimeError:
+                _run_in_fresh_loop()
+
+            if not mp3_path.exists() or mp3_path.stat().st_size < 256:
+                return None
+
+            run_media_cmd(
+                [
+                    self.settings.ffmpeg_bin,
+                    "-y",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(mp3_path),
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "24000",
+                    "-ac",
+                    "1",
+                    str(wav_path),
+                ]
+            )
+            pcm, sr = read_wav_float32(wav_path)
+            if len(pcm) < 64:
+                return None
+            return to_mono(pcm), int(sr), voice_name
+        except Exception as exc:
+            logger.warning("Edge-TTS (%s) unavailable (%s); checking offline Indic handler.", voice_name, exc)
+            return None
+        finally:
+            mp3_path.unlink(missing_ok=True)
+            wav_path.unlink(missing_ok=True)
+
     @staticmethod
     def _run_kokoro_safe(
         kokoro: Kokoro,
@@ -635,27 +806,48 @@ class VoiceCloner:
         kokoro_lang: str,
         target_language: str,
     ) -> tuple[np.ndarray, int]:
-        """Run Kokoro synthesis with automatic phonemizer / fallback for Indic scripts."""
+        """
+        Run Kokoro synthesis safely.
+        STRICT RULE: NEVER route Devanagari/Telugu/Kannada/Tamil scripts or Indic
+        languages into an English (`en-us`) voice, and ALWAYS strip eSpeak language-switch
+        tags like `(en)` / `(hi)` so Kokoro never speaks 'In ... hi'!
+        """
+        is_indic = _is_indic_target(target_language, text)
+        safe_voice = voice_name
+        safe_lang = kokoro_lang
+        if is_indic:
+            # Force native Kokoro Hindi pool if ever invoked offline on Indic text
+            if not safe_voice.startswith(("hm_", "hf_")):
+                safe_voice = "hf_alpha" if "_f" in safe_voice or safe_voice.startswith(("af_", "ef_", "ff_", "if_", "jf_", "pf_", "zf_")) else "hm_omega"
+            safe_lang = "hi"
+
+        # When Kokoro tokenizer is used on mixed scripts, clean IPA to strip (en)/(hi) spoken tags!
         try:
-            samples, sr = kokoro.create(text, voice=voice_name, speed=1.0, lang=kokoro_lang)
+            tok = getattr(kokoro, "tokenizer", None)
+            if tok is not None and hasattr(tok, "phonemize"):
+                raw_ipa = tok.phonemize(text, lang=safe_lang)
+                clean_ipa = _ESPEAK_LANG_TAG_RE.sub(" ", raw_ipa)
+                clean_ipa = re.sub(r"\s+", " ", clean_ipa).strip()
+                if clean_ipa:
+                    samples, sr = kokoro.create(clean_ipa, voice=safe_voice, speed=1.0, is_phonemes=True)
+                    if len(samples) > 0:
+                        return np.asarray(samples, dtype=np.float32), int(sr)
+        except Exception as exc:
+            logger.debug("Kokoro pre-cleaned IPA failed (%s)", exc)
+
+        try:
+            samples, sr = kokoro.create(text, voice=safe_voice, speed=1.0, lang=safe_lang)
             if len(samples) > 0:
                 return np.asarray(samples, dtype=np.float32), int(sr)
         except Exception as exc:
-            logger.debug("Kokoro direct lang=%s fallback (%s)", kokoro_lang, exc)
+            logger.debug("Kokoro direct lang=%s fallback (%s)", safe_lang, exc)
 
-        # Fallback: try phonemizer IPA for target language, else Hindi/English bridge
-        try:
-            from phonemizer import phonemize  # type: ignore
+        if is_indic:
+            raise RuntimeError(
+                f"Refusing to synthesize Indic text ({target_language}) via English Kokoro en-us fallback."
+            )
 
-            ipa = phonemize(text, language=target_language[:2].lower(), backend="espeak", strip=True)
-            if ipa:
-                samples, sr = kokoro.create(ipa, voice=voice_name, speed=1.0, is_phonemes=True)
-                if len(samples) > 0:
-                    return np.asarray(samples, dtype=np.float32), int(sr)
-        except Exception:
-            pass
-
-        samples, sr = kokoro.create(text, voice=voice_name, speed=1.0, lang="en-us")
+        samples, sr = kokoro.create(text, voice=safe_voice, speed=1.0, lang="en-us")
         return np.asarray(samples, dtype=np.float32), int(sr)
 
     def synthesize_and_mux_chunk(
@@ -727,9 +919,10 @@ class VoiceCloner:
         sr = self.settings.stem_sample_rate
         n_total = max(int(round(chunk.duration_sec * sr)), sr)
 
-        # Place every synthesized dialogue WAV at its exact millisecond offset
+        # Place every synthesized dialogue WAV at its exact offset without hard mid-word slicing
+        ordered_segs = sorted(segments, key=lambda s: s.chunk_start_sec)
         dialogue_bus = np.zeros((n_total, 2), dtype=np.float32)
-        for seg in segments:
+        for seg_idx_bus, seg in enumerate(ordered_segs):
             if seg.skip_dub or not seg.tts_audio_path:
                 continue
             wav_path = Path(seg.tts_audio_path)
@@ -740,19 +933,63 @@ class VoiceCloner:
             stereo_clip = np.stack([mono, mono], axis=1)
 
             start_idx = max(0, int(round(seg.chunk_start_sec * sr)))
-            # Keep small 50ms grace over chunk_end_sec unless hitting next segment or end of chunk
-            max_end_idx = min(n_total, int(round((seg.chunk_end_sec + 0.12) * sr)))
+            # Allow up to +0.25s natural spillover into trailing silence before the next cue
+            if seg_idx_bus + 1 < len(ordered_segs):
+                next_start = max(seg.chunk_end_sec, ordered_segs[seg_idx_bus + 1].chunk_start_sec - 0.02)
+            else:
+                next_start = chunk.duration_sec
+            allowed_end_sec = min(chunk.duration_sec, min(next_start, seg.chunk_end_sec + 0.25))
+            allowed_end_sec = max(seg.chunk_end_sec, allowed_end_sec)
+            max_end_idx = min(n_total, int(round(allowed_end_sec * sr)))
             avail = max(0, max_end_idx - start_idx)
             if avail <= 0 or stereo_clip.shape[0] == 0:
                 continue
 
+            # If synthesized audio still slightly exceeds spillover window, compress smoothly via FFmpeg atempo (<=1.30x)
+            if stereo_clip.shape[0] > avail and avail > int(0.30 * sr):
+                ratio = min(1.30, stereo_clip.shape[0] / float(avail))
+                if ratio > 1.03:
+                    tmp_fit_in = wav_path.parent / f"{seg.id}_pre_fit.wav"
+                    tmp_fit_out = wav_path.parent / f"{seg.id}_post_fit.wav"
+                    try:
+                        write_wav_pcm16(tmp_fit_in, stereo_clip, sr)
+                        run_media_cmd(
+                            [
+                                self.settings.ffmpeg_bin,
+                                "-y",
+                                "-nostdin",
+                                "-v",
+                                "error",
+                                "-i",
+                                str(tmp_fit_in),
+                                "-af",
+                                build_atempo_filter_chain(ratio),
+                                "-acodec",
+                                "pcm_s16le",
+                                "-ar",
+                                str(sr),
+                                "-ac",
+                                "2",
+                                str(tmp_fit_out),
+                            ]
+                        )
+                        fpcm, fsr = read_wav_float32(tmp_fit_out)
+                        fmono = resample_mono(to_mono(fpcm), fsr, sr) if fsr != sr else to_mono(fpcm)
+                        stereo_clip = np.stack([fmono, fmono], axis=1)
+                    except Exception:
+                        pass
+                    finally:
+                        tmp_fit_in.unlink(missing_ok=True)
+                        tmp_fit_out.unlink(missing_ok=True)
+
             take = min(stereo_clip.shape[0], avail)
             placed = stereo_clip[:take].copy()
-            fade = min(int(0.015 * sr), take // 4)
-            if fade > 0:
-                ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, np.newaxis]
-                placed[:fade] *= ramp
-                placed[-fade:] *= ramp[::-1]
+            fade_in = min(int(0.015 * sr), take // 4)
+            fade_out = min(int(0.030 * sr), take // 3)
+            if fade_in > 0:
+                placed[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)[:, np.newaxis]
+            if fade_out > 0:
+                placed[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)[:, np.newaxis]
             dialogue_bus[start_idx : start_idx + take] += placed
 
         dialogue_bus = np.clip(dialogue_bus, -0.98, 0.98)

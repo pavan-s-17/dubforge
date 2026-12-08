@@ -557,50 +557,24 @@ class LipSyncCompositor:
         y1 = max(0, min(height - side, y1))
         return x1, y1, x1 + side, y1 + side
 
-    def _synthesize_cpu_lipsync_crops(
-        self,
-        crop_paths: dict[int, Path],
-        dubbed_audio_wav: Path,
-        fps: float,
-    ) -> dict[int, np.ndarray]:
+    def _has_local_neural_lipsync(self) -> bool:
         """
-        CPU fallback synthesizer (used when MuseTalk/LatentSync weights aren't present
-        locally) that animates jaw & lip openness strictly from dubbed_dialogue.wav RMS.
+        Return True ONLY when real local neural lip-sync (MuseTalk 1.5 or LatentSync)
+        model weights exist alongside an accelerated execution provider.
         """
-        if not crop_paths:
-            return {}
-
-        pcm, sr = read_wav_float32(dubbed_audio_wav)
-        mono = to_mono(pcm)
-        win = max(1, int(sr / max(fps, 1.0)))
-
-        synced: dict[int, np.ndarray] = {}
-        for f_idx, path in sorted(crop_paths.items()):
-            crop = cv2.imread(str(path))
-            if crop is None:
-                continue
-            s = min(len(mono), f_idx * win)
-            e = min(len(mono), s + win)
-            rms = float(np.sqrt(np.mean(mono[s:e] ** 2) + 1e-12)) if e > s else 0.0
-            openness = float(np.clip(rms / 0.20, 0.0, 1.0))
-
-            h, w = crop.shape[:2]
-            out = crop.copy()
-            # Modulate chin/jaw vertically inside lower face & render articulated oral contour
-            jaw_top = int(h * 0.62)
-            jaw_bot = min(h, int(h * 0.94))
-            shift_px = int(round(openness * max(2.0, h * 0.025)))
-            if shift_px > 0 and jaw_bot - jaw_top > 8:
-                patch = crop[jaw_top:jaw_bot]
-                stretched = cv2.resize(
-                    patch, (w, (jaw_bot - jaw_top) + shift_px), interpolation=cv2.INTER_LINEAR
-                )
-                out[jaw_top:jaw_bot] = stretched[: jaw_bot - jaw_top]
-                cx, cy = w // 2, int(h * 0.72)
-                rx, ry = max(4, int(w * 0.14)), max(2, int(h * (0.012 + 0.045 * openness)))
-                cv2.ellipse(out, (cx, cy), (rx, ry), 0, 0, 360, (34, 24, 28), -1)
-            synced[f_idx] = out
-        return synced
+        if ort is None:
+            return False
+        providers = set(ort.get_available_providers())
+        has_gpu_ep = "CUDAExecutionProvider" in providers or "DmlExecutionProvider" in providers
+        if not has_gpu_ep:
+            return False
+        candidates = (
+            self.settings.model_path("musetalk_unet.onnx"),
+            self.settings.model_path("latentsync_unet.onnx"),
+            self.settings.models_dir / "musetalk" / "unet.onnx",
+            self.settings.models_dir / "latentsync" / "unet.onnx",
+        )
+        return any(p.exists() and p.stat().st_size > 1_000_000 for p in candidates)
 
     def scan_visible_faces(
         self,
@@ -657,8 +631,12 @@ class LipSyncCompositor:
         job_workspace: Path,
     ) -> LipSyncCompositeResult:
         """
-        Composite synced active-speaker face crops onto native frames with 2-band
-        Laplacian high-pass blending, preserving non-speaking/locked frames untouched.
+        Composite neural-synced active-speaker face crops onto native frames with 2-band
+        Laplacian high-pass blending.
+
+        Hard Zero-Artifact Rule: if real neural lip-sync (MuseTalk 1.5 / LatentSync)
+        models are NOT actually loaded on CUDA (local or remote T4), NEVER alter
+        pixels—preserve the original video stream bit-for-bit (-c:v copy).
         """
         if self.mode == LipSyncMode.OFF:
             return LipSyncCompositeResult(
@@ -695,36 +673,94 @@ class LipSyncCompositor:
                 compositor_backend="passthrough_no_active_faces",
             )
 
-        # Generate or fetch synced face crops
         synced_crops: dict[int, np.ndarray] = {}
-        compositor_backend = f"{self.mode.value}_cpu_jaw_laplacian"
+        compositor_backend = "passthrough_copy_no_gpu_model"
 
         if self.mode == LipSyncMode.REMOTE_T4:
             if not self.remote_worker or not self.remote_worker.worker_url:
-                raise ValueError("Remote T4 mode selected without remote_worker_url.")
+                logger.warning("Lip-sync skipped (GPU model not loaded) — preserving native video (no remote_worker_url).")
+                return LipSyncCompositeResult(
+                    chunk_index=chunk.chunk_index,
+                    mode=self.mode.value,
+                    output_video_path=dubbed_audio_video_path,
+                    total_frames=manifest.total_frames,
+                    active_frames=0,
+                    pass_through_ratio=1.0,
+                    detector_backend=manifest.detector_backend,
+                    compositor_backend="passthrough_copy_no_gpu_model",
+                )
             client = RemoteWorkerClient(
                 worker_url=self.remote_worker.worker_url,
                 auth_token=self.remote_worker.auth_token,
                 timeout_sec=self.remote_worker.timeout_sec,
             )
-            remote_res = client.dispatch_crops(
-                crop_paths=crop_paths,
-                manifest=asdict(manifest),
-                dubbed_dialogue_wav=dubbed_dialogue_wav,
-                output_dir=cache_dir / "remote_sync",
-                mode=self.mode.value,
-            )
-            for f_idx, img_path in remote_res.synced_crop_paths.items():
-                img = cv2.imread(str(img_path))
-                if img is not None:
-                    synced_crops[f_idx] = img
-            compositor_backend = f"remote_t4:{remote_res.backend}"
+            try:
+                health = client.health_check()
+                # If the worker reports honest v2.1 readiness and MuseTalk is not loaded, preserve native video
+                if "musetalk_loaded" in health and not health["musetalk_loaded"]:
+                    logger.warning("Lip-sync skipped (GPU model not loaded) — preserving native video")
+                    return LipSyncCompositeResult(
+                        chunk_index=chunk.chunk_index,
+                        mode=self.mode.value,
+                        output_video_path=dubbed_audio_video_path,
+                        total_frames=manifest.total_frames,
+                        active_frames=0,
+                        pass_through_ratio=1.0,
+                        detector_backend=manifest.detector_backend,
+                        compositor_backend="passthrough_copy_no_gpu_model",
+                    )
+                remote_res = client.dispatch_crops(
+                    crop_paths=crop_paths,
+                    manifest=asdict(manifest),
+                    dubbed_dialogue_wav=dubbed_dialogue_wav,
+                    output_dir=cache_dir / "remote_sync",
+                    mode=self.mode.value,
+                )
+                for f_idx, img_path in remote_res.synced_crop_paths.items():
+                    img = cv2.imread(str(img_path))
+                    if img is not None:
+                        synced_crops[f_idx] = img
+                compositor_backend = f"remote_t4:{remote_res.backend}"
+            except Exception as exc:
+                logger.warning(
+                    "Lip-sync skipped (GPU model not loaded) — preserving native video (%s)",
+                    exc,
+                )
+                return LipSyncCompositeResult(
+                    chunk_index=chunk.chunk_index,
+                    mode=self.mode.value,
+                    output_video_path=dubbed_audio_video_path,
+                    total_frames=manifest.total_frames,
+                    active_frames=0,
+                    pass_through_ratio=1.0,
+                    detector_backend=manifest.detector_backend,
+                    compositor_backend="passthrough_copy_no_gpu_model",
+                )
         else:
-            # Local draft_musetalk / master_latentsync synthesis (or CPU fallback if weights absent)
-            synced_crops = self._synthesize_cpu_lipsync_crops(
-                crop_paths=crop_paths,
-                dubbed_audio_wav=dubbed_dialogue_wav,
-                fps=manifest.fps,
+            # Local mode: NEVER draw fake OpenCV ovals or warp jaw when neural CUDA weights aren't loaded
+            logger.warning("Lip-sync skipped (GPU model not loaded) — preserving native video")
+            return LipSyncCompositeResult(
+                chunk_index=chunk.chunk_index,
+                mode=self.mode.value,
+                output_video_path=dubbed_audio_video_path,
+                total_frames=manifest.total_frames,
+                active_frames=len(manifest.active_frame_indices),
+                pass_through_ratio=manifest.pass_through_ratio,
+                detector_backend=manifest.detector_backend,
+                compositor_backend="passthrough_copy_no_gpu_model",
+            )
+
+        if not synced_crops:
+            logger.warning("Lip-sync skipped (GPU model not loaded) — preserving native video")
+            return LipSyncCompositeResult(
+                chunk_index=chunk.chunk_index,
+                mode=self.mode.value,
+                output_video_path=dubbed_audio_video_path,
+                total_frames=manifest.total_frames,
+                active_frames=0,
+                pass_through_ratio=1.0,
+                detector_backend=manifest.detector_backend,
+                compositor_backend="passthrough_copy_no_gpu_model",
             )
 
         # Composite synced crops back onto frames using Brahma jawline mask + 2-band Laplacian blend

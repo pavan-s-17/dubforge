@@ -1170,6 +1170,11 @@ class ThreeGateStemSeparator:
             "gate1_confidence": gate1.confidence,
             "separation_backend": sep_backend,
             "classifier_backend": cls_backend,
+            "singing_windows": [
+                [round(s.chunk_start_sec, 3), round(s.chunk_end_sec, 3)]
+                for s in segments
+                if s.segment_type == "singing" or s.lock_reason == "singing_detected"
+            ],
         }
         db.upsert_chunk(chunk)
 

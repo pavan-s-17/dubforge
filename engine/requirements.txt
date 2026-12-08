@@ -32,6 +32,7 @@ faster-whisper>=1.1.0
 ctranslate2>=4.5.0
 sentencepiece>=0.2.0
 kokoro-onnx>=0.4.3
+edge-tts>=7.0.0
 mediapipe>=0.10.18
 
 # Optional Milestone 2/3 & v2.0 Neural Separation, Emotional Cloning & Gemini Cinema:

@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from engine.config import DubForgeSettings
-from engine.core.asr_engine import ASREngine
+from engine.core.asr_engine import (
+    ASREngine,
+    enforce_singing_locks,
+    merge_contiguous_dialogue_segments,
+)
 from engine.core.chunker import SceneAwareChunker
 from engine.core.lipsync_compositor import (
     LipSyncCompositor,
@@ -295,6 +299,16 @@ class RollingPipelineRunner:
                     chunk = self.db.get_chunk(job_id, chunk.chunk_index) or chunk
                     chunk_segs = self.db.get_segments(job_id, chunk_index=chunk.chunk_index)
 
+                    # Always cross-check YAMNet singing windows & merge fragmented <0.35s dialogue turns
+                    singing_wins = (chunk.metadata or {}).get("singing_windows", [])
+                    chunk_segs = enforce_singing_locks(
+                        chunk_segs, singing_windows=singing_wins
+                    )
+                    chunk_segs = merge_contiguous_dialogue_segments(
+                        chunk_segs, target_language=job.target_language, max_gap_sec=0.35
+                    )
+                    self.db.replace_chunk_segments(job_id, chunk.chunk_index, chunk_segs)
+
                 # 3c. Isochronous Translation (CTranslate2 IndicTrans2 INT8) -> 68% .. 78%
                 if self._stage_lt(chunk, "translated"):
                     eff_src = (
@@ -351,6 +365,16 @@ class RollingPipelineRunner:
                     )
                     chunk = self.db.get_chunk(job_id, chunk.chunk_index) or chunk
                     chunk_segs = self.db.get_segments(job_id, chunk_index=chunk.chunk_index)
+
+                    # Always cross-check YAMNet singing windows & merge fragmented <0.35s dialogue turns
+                    singing_wins = (chunk.metadata or {}).get("singing_windows", [])
+                    chunk_segs = enforce_singing_locks(
+                        chunk_segs, singing_windows=singing_wins
+                    )
+                    chunk_segs = merge_contiguous_dialogue_segments(
+                        chunk_segs, target_language=job.target_language, max_gap_sec=0.35
+                    )
+                    self.db.replace_chunk_segments(job_id, chunk.chunk_index, chunk_segs)
 
                 # 3d. Voice Synthesis + Timing Lock + Audio Mastering -> 80% .. 92%
                 if self._stage_lt(chunk, "completed"):
@@ -441,7 +465,11 @@ class RollingPipelineRunner:
                         }
                         self.db.upsert_chunk(chunk)
 
-                    msg_ready = f"{prefix}Audio mastered & chunk ready for preview"
+                    msg_ready = (
+                        f"{prefix}Lip-sync skipped (GPU model not loaded) — preserving native video"
+                        if (chunk.metadata or {}).get("compositor_backend") == "passthrough_copy_no_gpu_model"
+                        else f"{prefix}Audio mastered & chunk ready for preview"
+                    )
                     self.db.update_job_status(
                         job_id, "dubbing", progress=p_master, status_message=msg_ready
                     )

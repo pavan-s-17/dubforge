@@ -254,6 +254,42 @@ def map_emotion_to_synthesis_controls(
     }
 
 
+def map_emotion_to_edge_tts_prosody(emotion: str, intensity: float) -> dict[str, str]:
+    """
+    Map dubbing emotion + intensity directly to authentic Edge-TTS SSML-safe prosody
+    (`rate`, `pitch`, `volume`) so Indian neural voices stay expressive on CPU.
+    """
+    em = (emotion or "neutral").strip().lower()
+    inten = float(np.clip(intensity, 0.2, 2.0))
+
+    if em in ("shouting", "angry"):
+        rate_pct = int(round(10 + 4 * min(1.5, inten)))
+        pitch_hz = 4 if inten >= 1.2 else 3
+        vol_pct = 15
+    elif em in ("playful", "comedic"):
+        rate_pct = 8
+        pitch_hz = 3
+        vol_pct = 5
+    elif em in ("romantic", "pleading", "tender"):
+        rate_pct = -5
+        pitch_hz = -2
+        vol_pct = -5
+    elif em in ("tense", "serious", "sarcastic"):
+        rate_pct = 3
+        pitch_hz = 1
+        vol_pct = 4
+    else:
+        rate_pct = 0
+        pitch_hz = 0
+        vol_pct = 0
+
+    return {
+        "rate": f"{rate_pct:+d}%",
+        "pitch": f"{pitch_hz:+d}Hz",
+        "volume": f"{vol_pct:+d}%",
+    }
+
+
 def build_indic_parler_description(
     gender: str,
     emotion: str,
@@ -317,11 +353,18 @@ def analyze_segment_emotion(
         ac_gender, ac_conf, pitch_med, vtl_hz = analyze_gender_and_formants(audio_16k, sr)
 
     if hint_gender in ("male", "female"):
+        # Trust Gemini audio gender unless strong acoustic VTL resonance strongly proves otherwise
         final_gender = hint_gender
         gender_conf = 0.98
-    elif speaker_gender in ("male", "female") and ac_conf < 0.72:
+        if ac_conf >= 0.92 and ac_gender != hint_gender and (
+            (hint_gender == "female" and vtl_hz <= 2050.0)
+            or (hint_gender == "male" and vtl_hz >= 2350.0 and pitch_med >= 210.0)
+        ):
+            final_gender = ac_gender
+            gender_conf = ac_conf
+    elif speaker_gender in ("male", "female") and ac_conf < 0.62:
         final_gender = speaker_gender
-        gender_conf = 0.80
+        gender_conf = 0.78
     else:
         final_gender = ac_gender
         gender_conf = ac_conf
