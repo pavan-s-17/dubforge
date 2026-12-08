@@ -563,10 +563,10 @@ class IsochronousTranslator:
         system_instruction = (
             f"You are an expert cinema dubbing script adapter refining neural draft translations "
             f"from {source_language} into natural, expressive spoken {target_language}. "
-            "Write strictly in native target script (for Hindi use pure Devanagari Unicode only—transliterate "
-            "English words like लव लेटर, मिस्टर, प्रॉब्लम into Devanagari, NEVER Romanized Hinglish or '(en)'/'In' markers). "
-            "Preserve dramatic subtext, idioms, character register, and cultural honorifics while keeping each "
-            "polished_text tightly matched to its syllable_budget (+/- 15%) for frame-accurate lip sync. "
+            "Translate idioms culturally (never literal word-for-word), preserve natural movie loanwords "
+            "transliterated into native target script (for Hindi use pure Devanagari Unicode only—like "
+            "लव लेटर, लीव लेटर, पैन-इंडिया, प्रॉब्लम; NEVER Romanized Hinglish or '(en)'/'In' markers). "
+            "Keep each polished_text tightly matched to its syllable_budget (+/- 15%) for frame-accurate lip sync. "
             "Never translate speaker names or output markdown commentary. "
             "Return valid JSON matching the schema with one polished_text for every segment_id."
         )

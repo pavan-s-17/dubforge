@@ -22,6 +22,7 @@ from engine import __version__
 from engine.config import DubForgeSettings, get_settings
 from engine.core.media_utils import read_wav_float32, to_mono
 from engine.core.pipeline_runner import RollingPipelineRunner
+from engine.core.voice_casting import ActorVoiceBank
 from engine.db.database import DatabaseManager, JobRecord
 from engine.settings_store import (
     clean_gemini_api_key,
@@ -57,7 +58,11 @@ class CreateJobRequest(BaseModel):
     )
     voice_mode: str = Field(
         default="chatterbox_hi",
-        pattern="^(chatterbox_hi|indic_parler|fast_cpu|cloned)$",
+        pattern="^(indicf5_actor_clone|dubbing_artist_bank|chatterbox_hi|indic_parler|fast_cpu|cloned)$",
+    )
+    casting_mode: str | None = Field(
+        default=None,
+        pattern="^(actor_clone|dubbing_artist_bank)$",
     )
     asr_mode: str = Field(
         default="whisper_large_v3",
@@ -86,7 +91,7 @@ class RegenerateSegmentRequest(BaseModel):
 
     translated_text: str | None = Field(default=None, max_length=2000)
     speaker_label: str | None = Field(default=None, max_length=64)
-    atempo_factor: float | None = Field(default=None, ge=0.88, le=1.12)
+    atempo_factor: float | None = Field(default=None, ge=0.85, le=1.28)
     emotion: str | None = Field(
         default=None,
         pattern="^(angry|shouting|playful|romantic|pleading|tense|sarcastic|neutral)$",
@@ -509,6 +514,10 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             workspace_dir=str(job_workspace),
             config={
                 "voice_mode": payload.voice_mode,
+                "casting_mode": (
+                    payload.casting_mode
+                    or ("dubbing_artist_bank" if payload.voice_mode == "dubbing_artist_bank" else "actor_clone")
+                ),
                 "asr_mode": payload.asr_mode,
                 "lipsync_mode": payload.lipsync_mode,
                 "dub_only_source_lang": payload.dub_only_source_lang,
@@ -747,6 +756,78 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
                     await websocket.send_json({"event": "pong", "job_id": job_id})
         except WebSocketDisconnect:
             await ws_hub.disconnect(job_id, websocket)
+
+    @app.get("/voice-bank/artists")
+    def list_voice_bank_artists(lang: str | None = None) -> dict[str, Any]:
+        """List indexed studio dubbing artists from `models/actor_voice_bank/actor_bank.json`."""
+        bank = ActorVoiceBank(settings)
+        return {
+            "artists": bank.list_artists(target_language=lang),
+            "manifest_path": str(bank.manifest_path),
+            "available": bank.manifest_path.exists(),
+        }
+
+    @app.get("/voice-bank/clips/{clip_id}/audio")
+    def stream_voice_bank_clip(clip_id: str) -> FileResponse:
+        """Stream a studio dubbing-artist WAV clip for Character Voice Bank auditioning."""
+        bank = ActorVoiceBank(settings)
+        clip = bank.get_clip(clip_id)
+        if clip is None:
+            raise HTTPException(status_code=404, detail=f"Voice bank clip not found: {clip_id}")
+        wav_path = bank.resolve_clip_path(clip)
+        if not wav_path.exists():
+            raise HTTPException(status_code=404, detail=f"Voice bank WAV missing on disk: {wav_path}")
+        return FileResponse(path=str(wav_path), media_type="audio/wav", filename=wav_path.name)
+
+    @app.post("/jobs/{job_id}/speakers/{speaker_label}/cast")
+    async def reassign_speaker_cast(job_id: str, speaker_label: str, req: dict[str, Any]) -> dict[str, Any]:
+        """Reassign a character's voice bank artist or return to on-screen actor clone and re-render dialogue."""
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        artist_id = str(req.get("casting_artist_id") or "actor_clone").strip()
+        mode = str(req.get("casting_mode") or ("actor_clone" if artist_id == "actor_clone" else "dubbing_artist_bank")).strip()
+        regenerate_segs = bool(req.get("regenerate", True))
+
+        bank = ActorVoiceBank(settings)
+        if artist_id != "actor_clone":
+            art = bank.get_artist(artist_id)
+            if art is None:
+                raise HTTPException(status_code=404, detail=f"Voice bank artist not found: {artist_id}")
+            artist_name = art.display_name
+        else:
+            mode = "actor_clone"
+            artist_name = "On-Screen Actor Clone"
+
+        updated_spk = db.update_speaker_casting(
+            job_id,
+            speaker_label,
+            casting_mode=mode,
+            casting_artist_id=artist_id,
+            casting_artist_name=artist_name,
+        )
+        if updated_spk is None:
+            raise HTTPException(status_code=404, detail=f"Speaker not found: {speaker_label}")
+
+        re_rendered = 0
+        if regenerate_segs:
+            re_rendered = await coordinator.runner.recast_speaker(job_id, speaker_label)
+
+        speakers = db.get_speakers(job_id)
+        await coordinator._emit(
+            job_id,
+            "speaker_recast",
+            {
+                "speaker": updated_spk.to_dict(),
+                "speakers": [s.to_dict() for s in speakers],
+                "regenerated_segments": re_rendered,
+            },
+        )
+        return {
+            "status": "ok",
+            "speaker": updated_spk.to_dict(),
+            "regenerated_segments": re_rendered,
+        }
 
     return app
 

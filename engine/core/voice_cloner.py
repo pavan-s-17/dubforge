@@ -18,9 +18,11 @@ from kokoro_onnx import Kokoro
 from engine.config import DubForgeSettings
 from engine.core.emotion_analyzer import (
     build_indic_parler_description,
+    detect_scene_acoustics,
     map_emotion_to_edge_tts_prosody,
     map_emotion_to_synthesis_controls,
 )
+from engine.core.voice_casting import ActorVoiceBank
 from engine.core.media_utils import (
     read_wav_float32,
     resample_mono,
@@ -38,11 +40,80 @@ logger = logging.getLogger(__name__)
 class VoiceClonerEngine(str, Enum):
     """Zero-cost permissive-license local & T4 emotional TTS engines."""
 
+    INDIC_F5 = "ai4bharat/IndicF5"
     CHATTERBOX_HI = "chatterbox-multilingual-hi"
     INDIC_PARLER = "indic-parler-tts"
     EDGE_TTS_NEURAL = "edge-tts-neural"
     KOKORO_82M_ONNX = "kokoro-82m-onnx"
     QWEN3_TTS_06B = "qwen3-tts-0.6b"
+
+
+def compute_orig_mix_mask(
+    segments: Sequence[SegmentRecord],
+    total_samples: int,
+    sample_rate: int,
+) -> np.ndarray:
+    """
+    Build per-sample blend mask `orig_weight` [0.0 .. 1.0] for the untouched original audio mix:
+    - Keeps 1.0 across verified `singing`, `sfx`, `music`, and `secondary_language_locked` (`skip_dub=True`) windows.
+    - Forces strict 0.0 across every active dubbed dialogue cue expanded asymmetrically by
+      `[max(0, start - 0.12s), end + 0.48s]`, clamped at least `0.05s` before any immediately following
+      locked cue so trailing English/source syllables never bleed back in.
+    - Applies smooth 25 ms crossfade ramps (`np.linspace`) on all masked/unmasked transitions.
+    """
+    if total_samples <= 0 or sample_rate <= 0:
+        return np.zeros((0, 1), dtype=np.float32)
+
+    raw_mask = np.zeros(total_samples, dtype=np.float32)
+    locked_segs = [s for s in segments if getattr(s, "skip_dub", False)]
+    dialogue_segs = [
+        s
+        for s in segments
+        if (not getattr(s, "skip_dub", False))
+        and (getattr(s, "segment_type", "dialogue") == "dialogue")
+    ]
+
+    for seg in locked_segs:
+        s_i = max(0, int(round(seg.chunk_start_sec * sample_rate)))
+        e_i = min(total_samples, int(round(seg.chunk_end_sec * sample_rate)))
+        if e_i > s_i:
+            raw_mask[s_i:e_i] = 1.0
+
+    for seg in dialogue_segs:
+        m_start = max(0.0, seg.chunk_start_sec - 0.12)
+        m_end = seg.chunk_end_sec + 0.48
+        # Clamp strictly 0.05s before any immediately following locked singing/SFX/secondary-lang cue
+        following = [
+            lk.chunk_start_sec
+            for lk in locked_segs
+            if lk.chunk_start_sec >= (seg.chunk_end_sec - 0.02)
+        ]
+        if following:
+            earliest_next = min(following)
+            m_end = min(m_end, max(seg.chunk_start_sec, earliest_next - 0.05))
+        s_m = max(0, int(round(m_start * sample_rate)))
+        e_m = min(total_samples, int(round(m_end * sample_rate)))
+        if e_m > s_m:
+            raw_mask[s_m:e_m] = 0.0
+
+    orig_weight = raw_mask.copy()
+    fade_n = max(1, int(round(0.025 * sample_rate)))
+    active = raw_mask > 0.5
+    padded = np.concatenate(([False], active, [False]))
+    starts = np.where((~padded[:-1]) & padded[1:])[0]
+    ends = np.where(padded[:-1] & (~padded[1:]))[0]
+
+    for rs, re_idx in zip(starts, ends):
+        span = int(re_idx - rs)
+        if span <= 4:
+            orig_weight[rs:re_idx] = 0.0
+            continue
+        f = min(fade_n, span // 3)
+        if f > 0:
+            orig_weight[rs : rs + f] = np.linspace(0.0, 1.0, f, dtype=np.float32)
+            orig_weight[re_idx - f : re_idx] = np.linspace(1.0, 0.0, f, dtype=np.float32)
+
+    return orig_weight.reshape(-1, 1)
 
 
 INDIC_LANGUAGE_CODES: frozenset[str] = frozenset(
@@ -195,9 +266,10 @@ def build_sidechain_duck_command(
     """
     post_filter = (
         f"[0:a][ducked_music][2:a]amix=inputs=3:duration=longest:normalize=0,"
-        f"loudnorm=I=-16:TP=-1.0:LRA=16:linear=true[mix]"
+        f"loudnorm=I=-16:TP=-1.0:LRA=16:linear=true,alimiter=limit=0.95[mix]"
         if include_loudnorm
-        else f"[0:a][ducked_music][2:a]amix=inputs=3:duration=longest:normalize=0[mix]"
+        else f"[0:a][ducked_music][2:a]amix=inputs=3:duration=longest:normalize=0,"
+        f"alimiter=limit=0.95[mix]"
     )
     filter_complex = (
         f"[1:a][0:a]sidechaincompress=threshold={duck_threshold}:ratio={duck_ratio}:"
@@ -278,16 +350,23 @@ class VoiceCloner:
     _KOKORO_CACHE: dict[tuple[str, str], Kokoro] = {}
     _CHATTERBOX_CACHE: dict[str, Any] = {}
     _PARLER_CACHE: dict[str, Any] = {}
+    _INDIGF5_CACHE: dict[str, Any] = {}
+    _MMS_TTS_CACHE: dict[str, Any] = {}
 
     def __init__(
         self,
         settings: DubForgeSettings,
         mode: str | None = None,
         remote_worker_url: str | None = None,
+        casting_mode: str | None = None,
     ) -> None:
         self.settings = settings
         self.mode = mode or settings.default_voice_mode
+        self.casting_mode = casting_mode or (
+            "dubbing_artist_bank" if self.mode == "dubbing_artist_bank" else "actor_clone"
+        )
         self.remote_worker_url = (remote_worker_url or settings.remote_worker_url or "").strip() or None
+        self.actor_bank = ActorVoiceBank(settings)
 
     def _get_kokoro(self) -> Kokoro:
         onnx_path = self.settings.kokoro_onnx_path
@@ -503,20 +582,124 @@ class VoiceCloner:
             speaking_rate=segment.speaking_rate,
         )
 
-        prompt_wav = self._prepare_segment_reference_prompt(
-            segment=segment,
-            speaker=speaker,
-            dialogue_wav_path=dialogue_wav_path,
-            output_dir=output_dir,
-        )
+        # Resolve per-character locked casting reference WAV + ref_text
+        bank_clip = None
+        if (
+            speaker is not None
+            and speaker.casting_artist_id
+            and speaker.casting_artist_id != "actor_clone"
+            and (speaker.casting_mode == "dubbing_artist_bank" or self.mode == "dubbing_artist_bank" or self.casting_mode == "dubbing_artist_bank")
+        ):
+            bank_clip = self.actor_bank.select_emotional_clip(
+                artist_id=speaker.casting_artist_id,
+                emotion=segment.emotion,
+                target_language=target_language,
+                prefer_gender=eff_gender,
+            )
+
+        if bank_clip is not None:
+            clip_wav = self.actor_bank.resolve_clip_path(bank_clip)
+            prompt_wav = clip_wav if clip_wav.exists() else self._prepare_segment_reference_prompt(
+                segment=segment,
+                speaker=speaker,
+                dialogue_wav_path=dialogue_wav_path,
+                output_dir=output_dir,
+            )
+            ref_text = (bank_clip.ref_transcript or segment.source_text or "").strip()
+        else:
+            prompt_wav = self._prepare_segment_reference_prompt(
+                segment=segment,
+                speaker=speaker,
+                dialogue_wav_path=dialogue_wav_path,
+                output_dir=output_dir,
+            )
+            ref_text = (segment.source_text or "").strip()
+
+        scene_acoustics = "indoor"
+        if cinema_reverb and dialogue_wav_path is not None and dialogue_wav_path.exists():
+            try:
+                dpcm, dsr = read_wav_float32(dialogue_wav_path)
+                sl = slice_audio(to_mono(dpcm), dsr, segment.chunk_start_sec, segment.chunk_end_sec)
+                if len(sl) >= int(0.35 * dsr):
+                    scene_acoustics = detect_scene_acoustics(resample_mono(sl, dsr, 16000), 16000)
+            except Exception:
+                scene_acoustics = "indoor"
 
         samples: np.ndarray | None = None
         sr = 24000
         engine_used = VoiceClonerEngine.KOKORO_82M_ONNX.value
         voice_name = f"{eff_gender}_dynamic"
 
+        # Route 0: ai4bharat/IndicF5 / Dubbing Artist Bank zero-shot emotional cloning
+        if self.mode in ("indicf5_actor_clone", "dubbing_artist_bank"):
+            if self.remote_worker_url:
+                try:
+                    t4_wav = output_dir / f"{segment.id}_t4_indicf5.wav"
+                    _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
+                        text=text,
+                        target_language=target_language,
+                        output_wav=t4_wav,
+                        voice_engine="indicf5",
+                        emotion=segment.emotion,
+                        intensity=segment.intensity,
+                        exaggeration=exag,
+                        cfg_weight=cfg_w,
+                        description=parler_desc,
+                        speaker_ref_wav=prompt_wav,
+                        ref_text=ref_text,
+                    )
+                    pcm, t4_sr = read_wav_float32(t4_wav)
+                    samples = to_mono(pcm)
+                    sr = t4_sr
+                    engine_used = remote_backend or VoiceClonerEngine.INDIC_F5.value
+                    voice_name = f"indicf5:{bank_clip.artist_id if bank_clip else segment.speaker_label}"
+                except Exception as exc:
+                    logger.debug("Remote T4 IndicF5 unavailable (%s); trying Chatterbox/Indic fallbacks.", exc)
+
+            if samples is None:
+                cb_model = self._get_chatterbox_local()
+                if cb_model is not None:
+                    try:
+                        kwargs: dict[str, Any] = {
+                            "text": text,
+                            "language_id": (target_language or "hi")[:2].lower(),
+                            "exaggeration": exag,
+                            "cfg_weight": cfg_w,
+                        }
+                        if prompt_wav and prompt_wav.exists():
+                            kwargs["audio_prompt_path"] = str(prompt_wav)
+                        wav_tensor = cb_model.generate(**kwargs)
+                        samples = to_mono(wav_tensor.detach().cpu().numpy().squeeze())
+                        sr = int(getattr(cb_model, "sr", 24000))
+                        engine_used = VoiceClonerEngine.CHATTERBOX_HI.value
+                    except Exception as exc:
+                        logger.warning("Local Chatterbox fallback failed (%s).", exc)
+
+            if samples is None and self.remote_worker_url:
+                try:
+                    t4_wav = output_dir / f"{segment.id}_t4.wav"
+                    _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
+                        text=text,
+                        target_language=target_language,
+                        output_wav=t4_wav,
+                        voice_engine="chatterbox_hi",
+                        emotion=segment.emotion,
+                        intensity=segment.intensity,
+                        exaggeration=exag,
+                        cfg_weight=cfg_w,
+                        description=parler_desc,
+                        speaker_ref_wav=prompt_wav,
+                        ref_text=ref_text,
+                    )
+                    pcm, t4_sr = read_wav_float32(t4_wav)
+                    samples = to_mono(pcm)
+                    sr = t4_sr
+                    engine_used = remote_backend
+                except Exception as exc:
+                    logger.debug("Remote T4 Chatterbox unavailable (%s); trying Indic fallbacks.", exc)
+
         # Route 1: Chatterbox-Multilingual-hi (default cinema voice cloning)
-        if self.mode in ("chatterbox_hi", "cloned"):
+        elif self.mode in ("chatterbox_hi", "cloned"):
             cb_model = self._get_chatterbox_local()
             if cb_model is not None:
                 try:
@@ -549,6 +732,7 @@ class VoiceCloner:
                         cfg_weight=cfg_w,
                         description=parler_desc,
                         speaker_ref_wav=prompt_wav,
+                        ref_text=ref_text,
                     )
                     pcm, t4_sr = read_wav_float32(t4_wav)
                     samples = to_mono(pcm)
@@ -596,7 +780,7 @@ class VoiceCloner:
                 except Exception as exc:
                     logger.debug("Remote T4 Indic-Parler unavailable (%s); falling back to CPU Kokoro.", exc)
 
-        # Tier 3: Native Neural Indic Fallback via edge-tts (NEVER feed Hindi/Indic scripts into English Kokoro!)
+        # Tier 3: Native Neural Indic Fallback via edge-tts (3 retries) -> offline MMS-TTS Indic
         if (samples is None or len(samples) == 0) and is_indic:
             edge_res = self._synthesize_edge_tts_indic(
                 text=text,
@@ -610,6 +794,11 @@ class VoiceCloner:
             if edge_res is not None:
                 samples, sr, voice_name = edge_res
                 engine_used = f"{VoiceClonerEngine.EDGE_TTS_NEURAL.value}:{voice_name}"
+            else:
+                mms_res = self._synthesize_mms_tts_indic(text=text, target_language=short_tgt)
+                if mms_res is not None:
+                    samples, sr, voice_name = mms_res
+                    engine_used = f"mms-tts-indic:{voice_name}"
 
         # Non-Indic / air-gapped offline last-resort fallback ONLY (banned from routing Indic text to English voices)
         if samples is None or len(samples) == 0:
@@ -623,7 +812,7 @@ class VoiceCloner:
                 segment_gender=eff_gender,
             )
             samples, sr = self._run_kokoro_safe(kokoro, text, voice_name, kokoro_lang, target_language)
-            if self.mode in ("chatterbox_hi", "cloned", "indic_parler"):
+            if self.mode in ("indicf5_actor_clone", "dubbing_artist_bank", "chatterbox_hi", "cloned", "indic_parler"):
                 engine_used = f"{self.mode}:kokoro-emotion-fallback"
             else:
                 engine_used = VoiceClonerEngine.KOKORO_82M_ONNX.value
@@ -634,19 +823,19 @@ class VoiceCloner:
 
         raw_dur = len(samples) / float(sr)
         target_dur = max(0.25, segment.chunk_end_sec - segment.chunk_start_sec)
-        # Allow up to +0.25s tail breathing room & smooth 0.85x-1.30x atempo so words never clip mid-syllable
+        # Allow up to +0.25s tail breathing room & smooth 0.85x-1.28x atempo so words never clip mid-syllable
         rate_bias = 1.04 if segment.emotion in ("shouting", "playful") else (0.96 if segment.emotion in ("romantic", "pleading") else 1.0)
         fit_budget_sec = max(target_dur, target_dur + min(0.25, max(0.0, raw_dur - target_dur)))
         atempo_factor = compute_atempo_factor(
             raw_dur,
             fit_budget_sec / rate_bias,
             min_rate=0.85,
-            max_rate=1.30,
+            max_rate=1.28,
         )
 
         # Apply gender-safe pitch shift only within coherent gender octave (preventing male->female drift)
         pitch_filter = ""
-        if self.mode in ("chatterbox_hi", "cloned") and "kokoro" in engine_used and speaker and speaker.pitch_median_hz > 60.0:
+        if self.mode in ("indicf5_actor_clone", "dubbing_artist_bank", "chatterbox_hi", "cloned") and "kokoro" in engine_used and speaker and speaker.pitch_median_hz > 60.0:
             base_voice_pitch = 122.0 if eff_gender == "male" else 208.0
             clamped_spk_pitch = min(168.0, speaker.pitch_median_hz) if eff_gender == "male" else max(172.0, speaker.pitch_median_hz)
             ratio = max(0.90, min(1.10, clamped_spk_pitch / base_voice_pitch))
@@ -655,7 +844,14 @@ class VoiceCloner:
                 pitch_filter = f"asetrate={int(sr * ratio)},aresample={sr},atempo={inv_tempo:.4f},"
 
         cinema_eq = "highpass=f=80,lowpass=f=12000,"
-        stage_reverb = "aecho=0.8:0.86:18|32:0.10|0.05," if cinema_reverb else ""
+        if not cinema_reverb:
+            stage_reverb = ""
+        elif scene_acoustics == "hall":
+            stage_reverb = "aecho=0.8:0.86:24|48:0.16|0.09,"
+        elif scene_acoustics == "open-air":
+            stage_reverb = "aecho=0.85:0.88:12:0.04,"
+        else:
+            stage_reverb = "aecho=0.8:0.86:18|32:0.10|0.05,"
         af_parts = f"{cinema_eq}{stage_reverb}{pitch_filter}"
         if abs(atempo_factor - 1.0) > 0.015:
             af_parts += build_atempo_filter_chain(atempo_factor)
@@ -738,8 +934,8 @@ class VoiceCloner:
                 rate=prosody["rate"],
                 pitch=prosody["pitch"],
                 volume=prosody["volume"],
-                connect_timeout=5,
-                receive_timeout=20,
+                connect_timeout=4,
+                receive_timeout=10,
             )
             await comm.save(str(mp3_path))
 
@@ -747,27 +943,42 @@ class VoiceCloner:
             asyncio.run(_save_edge())
 
         try:
-            try:
-                asyncio.get_running_loop()
-                # Avoid nested event-loop RuntimeError inside async FastAPI handlers
-                exc_box: list[BaseException] = []
-
-                def _thread_runner() -> None:
+            import time as _time
+            last_exc: Exception | None = None
+            for attempt_idx, backoff_s in enumerate((0.8, 1.6, 3.2)):
+                mp3_path.unlink(missing_ok=True)
+                try:
                     try:
+                        asyncio.get_running_loop()
+                        exc_box: list[BaseException] = []
+
+                        def _thread_runner() -> None:
+                            try:
+                                _run_in_fresh_loop()
+                            except BaseException as exc:  # pragma: no cover
+                                exc_box.append(exc)
+
+                        t = threading.Thread(target=_thread_runner, daemon=True)
+                        t.start()
+                        t.join(timeout=14.0)
+                        if t.is_alive():
+                            raise TimeoutError("edge-tts socket timed out")
+                        if exc_box:
+                            raise exc_box[0]
+                    except RuntimeError:
                         _run_in_fresh_loop()
-                    except BaseException as exc:  # pragma: no cover
-                        exc_box.append(exc)
 
-                t = threading.Thread(target=_thread_runner, daemon=True)
-                t.start()
-                t.join(timeout=25.0)
-                if exc_box:
-                    raise exc_box[0]
-            except RuntimeError:
-                _run_in_fresh_loop()
+                    if mp3_path.exists() and mp3_path.stat().st_size >= 256:
+                        last_exc = None
+                        break
+                    last_exc = RuntimeError(f"Empty edge-tts output on attempt {attempt_idx + 1}")
+                except Exception as exc:
+                    last_exc = exc
+                if attempt_idx < 2:
+                    _time.sleep(backoff_s)
 
-            if not mp3_path.exists() or mp3_path.stat().st_size < 256:
-                return None
+            if last_exc is not None or not mp3_path.exists() or mp3_path.stat().st_size < 256:
+                raise last_exc or RuntimeError("Edge-TTS failed after 3 attempts")
 
             run_media_cmd(
                 [
@@ -792,11 +1003,61 @@ class VoiceCloner:
                 return None
             return to_mono(pcm), int(sr), voice_name
         except Exception as exc:
-            logger.warning("Edge-TTS (%s) unavailable (%s); checking offline Indic handler.", voice_name, exc)
+            logger.warning("Edge-TTS (%s) unavailable after 3 attempts (%s); checking offline MMS-TTS Indic.", voice_name, exc)
             return None
         finally:
             mp3_path.unlink(missing_ok=True)
             wav_path.unlink(missing_ok=True)
+
+    @classmethod
+    def _synthesize_mms_tts_indic(
+        cls,
+        *,
+        text: str,
+        target_language: str,
+    ) -> tuple[np.ndarray, int, str] | None:
+        """Offline neural Indic VITS fallback (`facebook/mms-tts-*`) when cached locally."""
+        iso_map = {
+            "hi": "hin",
+            "te": "tel",
+            "kn": "kan",
+            "ta": "tam",
+            "ml": "mal",
+            "mr": "mar",
+            "bn": "ben",
+            "gu": "guj",
+            "pa": "pan",
+            "or": "ory",
+            "as": "asm",
+        }
+        iso3 = iso_map.get((target_language or "").lower()[:2])
+        if not iso3:
+            return None
+        repo_id = f"facebook/mms-tts-{iso3}"
+        try:
+            import torch  # type: ignore
+            from transformers import AutoTokenizer, VitsModel  # type: ignore
+        except Exception:
+            return None
+
+        try:
+            with cls._MODEL_LOCK:
+                bundle = cls._MMS_TTS_CACHE.get(repo_id)
+                if bundle is None:
+                    tok = AutoTokenizer.from_pretrained(repo_id, local_files_only=True)
+                    mdl = VitsModel.from_pretrained(repo_id, local_files_only=True)
+                    bundle = (tok, mdl)
+                    cls._MMS_TTS_CACHE[repo_id] = bundle
+            tok, mdl = bundle
+            inputs = tok(text, return_tensors="pt")
+            with torch.no_grad():
+                out = mdl(**inputs).waveform
+            arr = to_mono(out.squeeze().cpu().numpy().astype(np.float32))
+            if len(arr) < 64:
+                return None
+            return arr, int(getattr(mdl.config, "sampling_rate", 16000)), repo_id
+        except Exception:
+            return None
 
     @staticmethod
     def _run_kokoro_safe(
@@ -1046,23 +1307,10 @@ class VoiceCloner:
                 mixed_pcm = np.repeat(mixed_pcm, 2, axis=1)
             n_common = min(mixed_pcm.shape[0], orig_pcm.shape[0])
             final_bus = mixed_pcm[:n_common].copy()
-            fade_n = int(0.025 * mixed_sr)
-
-            for seg in segments:
-                if not seg.skip_dub:
-                    continue
-                s_i = max(0, int(round(seg.chunk_start_sec * mixed_sr)))
-                e_i = min(n_common, int(round(seg.chunk_end_sec * mixed_sr)))
-                if e_i - s_i <= 10:
-                    continue
-                alpha = np.ones((e_i - s_i, 1), dtype=np.float32)
-                f = min(fade_n, (e_i - s_i) // 3)
-                if f > 0:
-                    alpha[:f, 0] = np.linspace(0.0, 1.0, f, dtype=np.float32)
-                    alpha[-f:, 0] = np.linspace(1.0, 0.0, f, dtype=np.float32)
-                final_bus[s_i:e_i] = (
-                    alpha * orig_pcm[s_i:e_i] + (1.0 - alpha) * final_bus[s_i:e_i]
-                )
+            orig_weight = compute_orig_mix_mask(segments, n_common, mixed_sr)
+            final_bus = (
+                orig_weight * orig_pcm[:n_common] + (1.0 - orig_weight) * final_bus
+            )
             write_wav_pcm16(master_wav, np.clip(final_bus, -0.98, 0.98), mixed_sr)
         else:
             write_wav_pcm16(master_wav, mixed_pcm, mixed_sr)

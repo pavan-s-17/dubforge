@@ -36,7 +36,9 @@ import {
   fetchHealth,
   fetchJobs,
   fetchJobStatus,
+  fetchVoiceBankArtists,
   pickNativeVideoFile,
+  reassignSpeakerCast,
   regenerateSegment,
   resolveEngineUrl,
   resolveWsUrl,
@@ -53,6 +55,7 @@ import type {
   LanguageAnalysisResult,
   LipSyncMode,
   SegmentInfo,
+  VoiceBankArtist,
   VoiceMode,
 } from "@/types/studio";
 
@@ -111,6 +114,8 @@ export function App() {
   const [previewCacheBust, setPreviewCacheBust] = useState(1);
   const [liveMessage, setLiveMessage] = useState<string>("");
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [voiceBankArtists, setVoiceBankArtists] = useState<VoiceBankArtist[]>([]);
+  const [castingSpeakerLabel, setCastingSpeakerLabel] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const blobUrlRef = useRef<string | null>(null);
@@ -186,6 +191,20 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    fetchVoiceBankArtists(engineUrl, targetLang)
+      .then((res) => {
+        if (active) setVoiceBankArtists(res.artists ?? []);
+      })
+      .catch(() => {
+        if (active) setVoiceBankArtists([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [engineUrl, targetLang]);
+
   // Poll / subscribe via WebSocket when running a live job
   useEffect(() => {
     if (!isLiveJob || !bundle.job.id) return;
@@ -236,7 +255,11 @@ export function App() {
           setPlayheadSec(0);
           setPreviewCacheBust(Date.now());
           refresh();
-        } else if (msg.event === "chunk_ready" || msg.event === "segment_regenerated") {
+        } else if (
+          msg.event === "chunk_ready" ||
+          msg.event === "segment_regenerated" ||
+          msg.event === "speaker_recast"
+        ) {
           setPreviewCacheBust(Date.now());
           refresh();
         } else if (
@@ -394,6 +417,7 @@ export function App() {
         target_language: targetLang,
         dub_only_source_lang: dubOnlySourceLang,
         voice_mode: voiceMode,
+        casting_mode: voiceMode === "dubbing_artist_bank" ? "dubbing_artist_bank" : "actor_clone",
         asr_mode: asrMode,
         lipsync_mode: lipsyncMode,
         remote_worker_url: lipsyncMode === "remote_t4" ? remoteWorkerUrl.trim() : null,
@@ -720,9 +744,11 @@ export function App() {
                 onValueChange={(v) => setVoiceMode(v as VoiceMode)}
               >
                 <TabsList>
+                  <TabsTrigger value="indicf5_actor_clone">IndicF5 Actor Clone + Emotion</TabsTrigger>
+                  <TabsTrigger value="dubbing_artist_bank">Dubbing Artist Bank</TabsTrigger>
                   <TabsTrigger value="chatterbox_hi">Chatterbox Clone + Emotion</TabsTrigger>
                   <TabsTrigger value="indic_parler">Indic-Parler Emotion</TabsTrigger>
-                  <TabsTrigger value="fast_cpu">Fast CPU</TabsTrigger>
+                  <TabsTrigger value="fast_cpu">Fast CPU (Neural)</TabsTrigger>
                 </TabsList>
               </Tabs>
 
@@ -873,6 +899,50 @@ export function App() {
               engineUrl={engineUrl}
               isLiveJob={isLiveJob}
               previewCacheBust={previewCacheBust}
+              voiceBankArtists={voiceBankArtists}
+              castingSpeakerLabel={castingSpeakerLabel}
+              onReassignSpeaker={async (speakerLabel, artistId) => {
+                if (!isLiveJob) {
+                  const chosen = voiceBankArtists.find((a) => a.artist_id === artistId);
+                  setBundle((prev) => ({
+                    ...prev,
+                    speakers: prev.speakers.map((s) =>
+                      s.speaker_label === speakerLabel
+                        ? {
+                            ...s,
+                            casting_mode: artistId === "actor_clone" ? "actor_clone" : "dubbing_artist_bank",
+                            casting_artist_id: artistId,
+                            casting_artist_name:
+                              artistId === "actor_clone"
+                                ? "On-Screen Actor Clone"
+                                : chosen?.display_name || artistId,
+                          }
+                        : s
+                    ),
+                  }));
+                  return;
+                }
+                setCastingSpeakerLabel(speakerLabel);
+                try {
+                  const res = await reassignSpeakerCast(engineUrl, bundle.job.id, speakerLabel, {
+                    casting_artist_id: artistId,
+                    casting_mode: artistId === "actor_clone" ? "actor_clone" : "dubbing_artist_bank",
+                    regenerate: true,
+                  });
+                  const fresh = await fetchJobStatus(engineUrl, bundle.job.id);
+                  setBundle(fresh);
+                  setPreviewCacheBust(Date.now());
+                  setStatusBanner(
+                    `Locked ${speakerLabel} → ${res.speaker.casting_artist_name || artistId} (${res.regenerated_segments} line(s) re-rendered).`
+                  );
+                } catch (err) {
+                  setStatusBanner(
+                    err instanceof Error ? err.message : "Failed to reassign character voice"
+                  );
+                } finally {
+                  setCastingSpeakerLabel(null);
+                }
+              }}
               onSelectChunk={(idx) => {
                 setSelectedChunkIdx(idx);
                 setViewMode("chunk");

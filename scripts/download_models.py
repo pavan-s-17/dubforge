@@ -267,6 +267,11 @@ def main() -> int:
         action="store_true",
         help="Re-download files even if already present and verified",
     )
+    parser.add_argument(
+        "--skip-voice-bank",
+        action="store_true",
+        help="Skip downloading the public dubbing-artist voice bank",
+    )
     args = parser.parse_args()
 
     models_dir: Path = args.models_dir.resolve()
@@ -285,6 +290,11 @@ def main() -> int:
 
     if args.preset == "full":
         _download_full_extras(models_dir)
+
+    if not args.skip_voice_bank:
+        from scripts.download_actor_voice_bank import download_actor_voice_bank
+
+        download_actor_voice_bank(models_dir=models_dir, force=args.force)
 
     print(f"\n=== Verified {len(manifest)} minimal artifacts ({total_bytes / 1e6:.1f} MB) ===")
     return 0

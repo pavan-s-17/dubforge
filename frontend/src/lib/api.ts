@@ -3,6 +3,7 @@ import type {
   AIStudioSettings,
   AIStudioTestResult,
   AsrMode,
+  CastingMode,
   HealthStatus,
   JobBundle,
   JobInfo,
@@ -10,6 +11,8 @@ import type {
   LipSyncMode,
   RemoteWorkerTestResult,
   SegmentInfo,
+  SpeakerInfo,
+  VoiceBankArtist,
   VoiceMode,
   WaveformBundle,
 } from "@/types/studio";
@@ -97,6 +100,7 @@ export async function createDubJob(
     target_language: string;
     dub_only_source_lang?: boolean;
     voice_mode?: VoiceMode;
+    casting_mode?: CastingMode;
     asr_mode?: AsrMode;
     lipsync_mode?: LipSyncMode;
     remote_worker_url?: string | null;
@@ -266,6 +270,49 @@ export async function analyzeVideoLanguages(
 
 export function buildLocalMediaStreamUrl(baseUrl: string, localPath: string): string {
   return `${baseUrl}/media/stream?path=${encodeURIComponent(sanitizeLocalPath(localPath))}`;
+}
+
+export async function fetchVoiceBankArtists(
+  baseUrl: string,
+  targetLang?: string
+): Promise<{ artists: VoiceBankArtist[]; available: boolean }> {
+  const q = targetLang ? `?lang=${encodeURIComponent(targetLang)}` : "";
+  const res = await fetch(`${baseUrl}/voice-bank/artists${q}`);
+  if (!res.ok) throw new Error(`Voice bank fetch failed (${res.status})`);
+  return (await res.json()) as { artists: VoiceBankArtist[]; available: boolean };
+}
+
+export function buildVoiceBankClipAudioUrl(baseUrl: string, clipId: string): string {
+  return `${baseUrl}/voice-bank/clips/${encodeURIComponent(clipId)}/audio`;
+}
+
+export async function reassignSpeakerCast(
+  baseUrl: string,
+  jobId: string,
+  speakerLabel: string,
+  payload: {
+    casting_artist_id: string;
+    casting_mode?: string;
+    regenerate?: boolean;
+  }
+): Promise<{ status: string; speaker: SpeakerInfo; regenerated_segments: number }> {
+  const res = await fetch(
+    `${baseUrl}/jobs/${encodeURIComponent(jobId)}/speakers/${encodeURIComponent(speakerLabel)}/cast`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `Speaker cast update failed (${res.status})`);
+  }
+  return (await res.json()) as {
+    status: string;
+    speaker: SpeakerInfo;
+    regenerated_segments: number;
+  };
 }
 
 export async function testRemoteWorker(

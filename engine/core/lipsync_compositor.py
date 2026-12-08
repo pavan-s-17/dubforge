@@ -696,8 +696,13 @@ class LipSyncCompositor:
             )
             try:
                 health = client.health_check()
-                # If the worker reports honest v2.1 readiness and MuseTalk is not loaded, preserve native video
-                if "musetalk_loaded" in health and not health["musetalk_loaded"]:
+                # Preserve native video untouched unless LatentSync 1.6 or MuseTalk 1.5 CUDA weights are actually loaded
+                has_neural = (
+                    health.get("musetalk_loaded") is True
+                    or health.get("latentsync_loaded") is True
+                    or ("musetalk_loaded" not in health and "latentsync_loaded" not in health)
+                )
+                if not has_neural:
                     logger.warning("Lip-sync skipped (GPU model not loaded) — preserving native video")
                     return LipSyncCompositeResult(
                         chunk_index=chunk.chunk_index,

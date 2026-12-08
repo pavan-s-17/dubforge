@@ -1,6 +1,13 @@
 export type SegmentType = "dialogue" | "singing" | "music" | "sfx" | "silence";
 export type LipSyncMode = "off" | "draft_musetalk" | "master_latentsync" | "remote_t4";
-export type VoiceMode = "chatterbox_hi" | "indic_parler" | "fast_cpu" | "cloned";
+export type VoiceMode =
+  | "indicf5_actor_clone"
+  | "dubbing_artist_bank"
+  | "chatterbox_hi"
+  | "indic_parler"
+  | "fast_cpu"
+  | "cloned";
+export type CastingMode = "actor_clone" | "dubbing_artist_bank";
 export type AsrMode = "whisper_large_v3" | "gemini_cinema" | "fast_small";
 export type EmotionType =
   | "angry"
@@ -75,6 +82,26 @@ export interface SpeakerInfo {
   total_speaking_sec: number;
   pitch_median_hz: number;
   gender?: string;
+  timbre_profile?: string;
+  casting_mode?: string;
+  casting_artist_id?: string | null;
+  casting_artist_name?: string | null;
+}
+
+export interface VoiceBankArtist {
+  artist_id: string;
+  display_name: string;
+  dataset_source: string;
+  language: string;
+  gender: string;
+  timbre_profile: string;
+  emotions: string[];
+  median_f0_hz: number;
+  formant_vtl_hz: number;
+  preview_clip_id: string | null;
+  preview_url: string | null;
+  clip_count: number;
+  lang_match: boolean;
 }
 
 export interface SegmentInfo {

@@ -165,6 +165,11 @@ export function VideoPreviewPanel({
             <ShieldCheck className="h-3 w-3" />
             -c:v copy 4K
           </Badge>
+          {activeChunk && !activeChunk.bypass_stem_sep && (
+            <Badge variant="emerald">
+              SOURCE VOCALS REMOVED (MDX-NET)
+            </Badge>
+          )}
 
           {isMasterReady ? (
             <a

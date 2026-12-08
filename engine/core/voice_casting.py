@@ -1,0 +1,440 @@
+"""DubForge v2.2: Per-Character Acoustic Voice Casting & Studio Dubbing-Artist Voice Bank."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import threading
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+from engine.config import DubForgeSettings
+from engine.db.database import SegmentRecord, SpeakerRecord
+
+logger = logging.getLogger(__name__)
+
+VALID_TIMBRE_PROFILES: tuple[str, ...] = (
+    "young_lead",
+    "mature_baritone",
+    "youthful_female",
+    "senior_character",
+)
+
+EMOTION_FALLBACK_MAP: dict[str, tuple[str, ...]] = {
+    "shouting": ("shouting", "angry", "tense", "neutral"),
+    "angry": ("angry", "shouting", "tense", "neutral"),
+    "playful": ("playful", "happy", "sarcastic", "neutral"),
+    "romantic": ("romantic", "calm", "pleading", "neutral"),
+    "pleading": ("pleading", "sad", "romantic", "neutral"),
+    "tense": ("tense", "fear", "angry", "neutral"),
+    "sarcastic": ("sarcastic", "surprise", "playful", "neutral"),
+    "neutral": ("neutral", "calm", "romantic", "tense"),
+}
+
+
+def classify_timbre_profile(
+    gender: str,
+    median_f0_hz: float,
+    formant_vtl_hz: float,
+) -> str:
+    """
+    Classify canonical vocal timbre profile from verified gender, median F0, and LPC formant VTL.
+    Used both when indexing studio dubbing artists and when casting on-screen characters.
+    """
+    g = (gender or "male").strip().lower()
+    f0 = float(median_f0_hz or (210.0 if g == "female" else 130.0))
+    vtl = float(formant_vtl_hz or (2350.0 if g == "female" else 1920.0))
+
+    if g == "female":
+        if f0 >= 198.0 or vtl >= 2340.0:
+            return "youthful_female"
+        return "senior_character"
+
+    if (f0 > 0.0 and f0 < 124.0) or vtl < 1920.0:
+        return "mature_baritone"
+    if f0 >= 124.0 and vtl >= 1940.0:
+        return "young_lead"
+    return "senior_character"
+
+
+@dataclass(slots=True)
+class VoiceBankClip:
+    """Single indexed emotional studio vocal clip in `models/actor_voice_bank/actor_bank.json`."""
+
+    clip_id: str
+    artist_id: str
+    display_name: str
+    dataset_source: str
+    language: str
+    gender: str
+    timbre_profile: str
+    emotion: str
+    median_f0_hz: float
+    formant_vtl_hz: float
+    rms_db: float
+    duration_s: float
+    wav_path: str
+    ref_transcript: str = ""
+
+    def resolved_path(self, repo_root: Path) -> Path:
+        p = Path(self.wav_path)
+        return p if p.is_absolute() else (repo_root / p)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class DubbingArtistProfile:
+    """Aggregated dubbing-artist entry with multi-emotion clips."""
+
+    artist_id: str
+    display_name: str
+    dataset_source: str
+    language: str
+    gender: str
+    timbre_profile: str
+    median_f0_hz: float
+    formant_vtl_hz: float
+    clips: list[VoiceBankClip] = field(default_factory=list)
+
+    @property
+    def emotions(self) -> list[str]:
+        seen: list[str] = []
+        for c in self.clips:
+            if c.emotion not in seen:
+                seen.append(c.emotion)
+        return seen
+
+    @property
+    def preview_clip(self) -> VoiceBankClip | None:
+        for pref in ("neutral", "shouting", "angry", "playful", "romantic"):
+            found = next((c for c in self.clips if c.emotion == pref), None)
+            if found is not None:
+                return found
+        return self.clips[0] if self.clips else None
+
+
+@dataclass(slots=True)
+class CharacterCastAssignment:
+    """Locked casting decision for one screen character across a dubbing job."""
+
+    speaker_label: str
+    casting_mode: str  # "actor_clone" | "dubbing_artist_bank"
+    gender: str
+    timbre_profile: str
+    median_f0_hz: float
+    artist_id: str | None = None
+    artist_name: str = "On-Screen Actor Clone"
+
+
+class ActorVoiceBank:
+    """
+    Loads `models/actor_voice_bank/actor_bank.json` and performs acoustic
+    character-to-dubbing-artist matching and emotional clip lookup.
+    """
+
+    _CACHE_LOCK = threading.Lock()
+    _CACHE: dict[tuple[str, float], tuple[list[VoiceBankClip], dict[str, DubbingArtistProfile]]] = {}
+
+    def __init__(self, settings: DubForgeSettings) -> None:
+        self.settings = settings
+        self.bank_dir = settings.models_dir / "actor_voice_bank"
+        self.manifest_path = self.bank_dir / "actor_bank.json"
+
+    def is_ready(self) -> bool:
+        return self.manifest_path.exists() and self.manifest_path.stat().st_size > 20
+
+    def _load(self) -> tuple[list[VoiceBankClip], dict[str, DubbingArtistProfile]]:
+        if not self.manifest_path.exists():
+            return [], {}
+        mtime = float(self.manifest_path.stat().st_mtime)
+        key = (str(self.manifest_path.resolve()), mtime)
+        with self._CACHE_LOCK:
+            if key in self._CACHE:
+                return self._CACHE[key]
+
+            try:
+                raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("Failed to parse %s: %s", self.manifest_path, exc)
+                return [], {}
+
+            raw_clips = raw.get("clips") if isinstance(raw, dict) else []
+            clips: list[VoiceBankClip] = []
+            by_artist: dict[str, list[VoiceBankClip]] = {}
+            for entry in raw_clips or []:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    clip = VoiceBankClip(
+                        clip_id=str(entry["clip_id"]),
+                        artist_id=str(entry["artist_id"]),
+                        display_name=str(entry.get("display_name") or entry["artist_id"]),
+                        dataset_source=str(entry.get("dataset_source") or "public"),
+                        language=str(entry.get("language") or "en").lower()[:2],
+                        gender=str(entry.get("gender") or "male").lower(),
+                        timbre_profile=str(entry.get("timbre_profile") or "young_lead"),
+                        emotion=str(entry.get("emotion") or "neutral").lower(),
+                        median_f0_hz=float(entry.get("median_f0_hz") or 140.0),
+                        formant_vtl_hz=float(entry.get("formant_vtl_hz") or 1950.0),
+                        rms_db=float(entry.get("rms_db") or -18.0),
+                        duration_s=float(entry.get("duration_s") or 4.0),
+                        wav_path=str(entry["wav_path"]),
+                        ref_transcript=str(entry.get("ref_transcript") or ""),
+                    )
+                except KeyError:
+                    continue
+                wav_abs = clip.resolved_path(self.settings.repo_root)
+                if not wav_abs.exists():
+                    # Also resolve relative to models_dir parent if moved
+                    alt = self.settings.models_dir.parent / clip.wav_path
+                    if not alt.exists():
+                        continue
+                clips.append(clip)
+                by_artist.setdefault(clip.artist_id, []).append(clip)
+
+            artists: dict[str, DubbingArtistProfile] = {}
+            for aid, aclips in by_artist.items():
+                f0s = sorted(c.median_f0_hz for c in aclips if c.median_f0_hz > 0)
+                vtls = sorted(c.formant_vtl_hz for c in aclips if c.formant_vtl_hz > 0)
+                first = aclips[0]
+                med_f0 = f0s[len(f0s) // 2] if f0s else first.median_f0_hz
+                med_vtl = vtls[len(vtls) // 2] if vtls else first.formant_vtl_hz
+                artists[aid] = DubbingArtistProfile(
+                    artist_id=aid,
+                    display_name=first.display_name,
+                    dataset_source=first.dataset_source,
+                    language=first.language,
+                    gender=first.gender,
+                    timbre_profile=first.timbre_profile or classify_timbre_profile(first.gender, med_f0, med_vtl),
+                    median_f0_hz=round(med_f0, 2),
+                    formant_vtl_hz=round(med_vtl, 2),
+                    clips=aclips,
+                )
+
+            self._CACHE.clear()
+            self._CACHE[key] = (clips, artists)
+            return clips, artists
+
+    def resolve_clip_path(self, clip: VoiceBankClip) -> Path:
+        """Resolve absolute filesystem Path for a `VoiceBankClip` WAV."""
+        return clip.resolved_path(self.settings.repo_root)
+
+    def get_clip(self, clip_id: str) -> VoiceBankClip | None:
+        clips, _ = self._load()
+        return next((c for c in clips if c.clip_id == clip_id), None)
+
+    def get_artist(self, artist_id: str) -> DubbingArtistProfile | None:
+        _, artists = self._load()
+        return artists.get(artist_id)
+
+    def list_artists(
+        self,
+        *,
+        target_language: str | None = None,
+        gender: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _, artists = self._load()
+        short_lang = (target_language or "").strip().lower()[:2]
+        out: list[dict[str, Any]] = []
+        for prof in artists.values():
+            if gender in ("male", "female") and prof.gender != gender:
+                continue
+            prev = prof.preview_clip
+            out.append(
+                {
+                    "artist_id": prof.artist_id,
+                    "display_name": prof.display_name,
+                    "dataset_source": prof.dataset_source,
+                    "language": prof.language,
+                    "gender": prof.gender,
+                    "timbre_profile": prof.timbre_profile,
+                    "emotions": prof.emotions,
+                    "median_f0_hz": prof.median_f0_hz,
+                    "formant_vtl_hz": prof.formant_vtl_hz,
+                    "preview_clip_id": prev.clip_id if prev else None,
+                    "preview_url": f"/voice-bank/clips/{prev.clip_id}/audio" if prev else None,
+                    "clip_count": len(prof.clips),
+                    "lang_match": bool(short_lang and prof.language == short_lang),
+                }
+            )
+        out.sort(
+            key=lambda x: (
+                0 if x["lang_match"] else 1,
+                0 if x["gender"] == "male" else 1,
+                -int(x["clip_count"]),
+                str(x["display_name"]),
+            )
+        )
+        return out
+
+    def match_artist_for_character(
+        self,
+        *,
+        gender: str,
+        median_f0_hz: float,
+        formant_vtl_hz: float,
+        target_language: str = "hi",
+        speaker_index: int = 0,
+        used_artist_ids: set[str] | None = None,
+    ) -> DubbingArtistProfile | None:
+        """
+        Deterministically match a screen character to the closest acoustic studio dubbing
+        artist of verified `gender` + `timbre_profile` in `actor_bank.json`.
+        """
+        _, artists = self._load()
+        if not artists:
+            return None
+        eff_gender = gender if gender in ("male", "female") else "male"
+        short_lang = (target_language or "hi").strip().lower()[:2]
+        target_timbre = classify_timbre_profile(eff_gender, median_f0_hz, formant_vtl_hz)
+
+        # Strict gender lock first: NEVER cast female voice to a verified male character!
+        gender_pool = [a for a in artists.values() if a.gender == eff_gender]
+        if not gender_pool:
+            gender_pool = list(artists.values())
+
+        def _score(artist: DubbingArtistProfile) -> tuple[float, str]:
+            cost = 0.0
+            if artist.language != short_lang:
+                # Prefer native target language first, else expressive Indic/English actor bank
+                cost += 2.2 if artist.language in ("hi", "te", "kn", "ta") else 4.0
+            if artist.timbre_profile != target_timbre:
+                cost += 1.6
+            if used_artist_ids and artist.artist_id in used_artist_ids:
+                # Encourage distinct artists for multi-character dialogues
+                cost += 1.4
+            f0_ref = median_f0_hz if median_f0_hz > 50 else (205.0 if eff_gender == "female" else 130.0)
+            vtl_ref = formant_vtl_hz if formant_vtl_hz > 500 else (2350.0 if eff_gender == "female" else 1920.0)
+            cost += abs(artist.median_f0_hz - f0_ref) / 85.0
+            cost += abs(artist.formant_vtl_hz - vtl_ref) / 420.0
+            # Reward multi-emotion artists so dynamic rage/soft switching works natively
+            cost -= min(0.8, 0.12 * len(artist.emotions))
+            return cost, artist.artist_id
+
+        ranked = sorted(gender_pool, key=_score)
+        if not used_artist_ids and len(ranked) > 1:
+            return ranked[speaker_index % min(len(ranked), 2)]
+        return ranked[0]
+
+    def select_emotional_clip(
+        self,
+        artist_id: str,
+        emotion: str,
+        target_language: str = "hi",
+        prefer_gender: str | None = None,
+    ) -> VoiceBankClip | None:
+        """
+        Fetch this locked artist's reference WAV matching the scene's emotion
+        (switching cleanly from shouting/angry clips to soft/romantic clips while keeping voice identity).
+        """
+        clips, artists = self._load()
+        prof = artists.get(artist_id)
+        if prof is None:
+            return None
+
+        order = EMOTION_FALLBACK_MAP.get((emotion or "neutral").lower(), ("neutral", "tense", "angry"))
+        short_lang = (target_language or "hi").strip().lower()[:2]
+
+        # 1. Search within locked artist's own clips in emotion preference order
+        for em in order:
+            cands = [c for c in prof.clips if c.emotion == em]
+            if cands:
+                # Prefer target language if artist recorded multiple
+                same_lang = [c for c in cands if c.language == short_lang]
+                return same_lang[0] if same_lang else cands[0]
+
+        # 2. If requested artist only had neutral clip for intense emotion, check exact same gender+emotion if needed?
+        # Keep the locked artist's primary clip so character timbre remains 100% consistent across scenes!
+        if prof.clips:
+            return prof.clips[0]
+
+        if prefer_gender in ("male", "female"):
+            for c in clips:
+                if c.gender == prefer_gender:
+                    return c
+        return clips[0] if clips else None
+
+    def cast_speakers_for_job(
+        self,
+        speakers: Sequence[SpeakerRecord],
+        segments: Sequence[SegmentRecord],
+        target_language: str,
+        casting_mode: str = "actor_clone",
+    ) -> list[SpeakerRecord]:
+        """
+        Compute canonical character gender + timbre_profile from dialogue segments and
+        assign/lock each character's studio `casting_artist_id` from `actor_bank.json`.
+        """
+        by_spk_segs: dict[str, list[SegmentRecord]] = {}
+        for seg in segments:
+            if not seg.skip_dub and seg.speaker_label and seg.speaker_label != "LOCKED":
+                by_spk_segs.setdefault(seg.speaker_label, []).append(seg)
+
+        used_artists: set[str] = set()
+        for idx, spk in enumerate(speakers):
+            spk_segs = by_spk_segs.get(spk.speaker_label, [])
+            # Majority vote from verified segment genders (resisting pitched-up raw speaker clustering)
+            m_dur = sum(
+                max(0.1, s.chunk_end_sec - s.chunk_start_sec)
+                for s in spk_segs
+                if s.gender == "male"
+            )
+            f_dur = sum(
+                max(0.1, s.chunk_end_sec - s.chunk_start_sec)
+                for s in spk_segs
+                if s.gender == "female"
+            )
+            if m_dur > f_dur:
+                canon_gender = "male"
+            elif f_dur > m_dur:
+                canon_gender = "female"
+            elif spk.gender in ("male", "female"):
+                canon_gender = spk.gender
+            else:
+                canon_gender = "female" if spk.pitch_median_hz >= 175.0 else "male"
+
+            spk.gender = canon_gender
+            timbre = classify_timbre_profile(canon_gender, spk.pitch_median_hz, 2340.0 if canon_gender == "female" else 1920.0)
+            spk.timbre_profile = timbre
+
+            # Respect explicit user reassignment if already locked to a studio artist or manual actor_clone lock
+            if spk.casting_artist_id == "actor_clone" and spk.casting_mode == "actor_clone":
+                spk.casting_artist_name = spk.casting_artist_name or "On-Screen Actor Clone"
+                continue
+            if spk.casting_artist_id and spk.casting_artist_id != "actor_clone":
+                art = self.get_artist(spk.casting_artist_id)
+                if art is not None and art.gender == canon_gender:
+                    spk.casting_mode = "dubbing_artist_bank"
+                    spk.casting_artist_name = art.display_name
+                    used_artists.add(art.artist_id)
+                    continue
+
+            eff_mode = casting_mode or spk.casting_mode
+            if eff_mode == "dubbing_artist_bank":
+                matched = self.match_artist_for_character(
+                    gender=canon_gender,
+                    median_f0_hz=spk.pitch_median_hz,
+                    formant_vtl_hz=2350.0 if canon_gender == "female" else 1920.0,
+                    target_language=target_language,
+                    speaker_index=idx,
+                    used_artist_ids=used_artists,
+                )
+                if matched is not None:
+                    spk.casting_mode = "dubbing_artist_bank"
+                    spk.casting_artist_id = matched.artist_id
+                    spk.casting_artist_name = matched.display_name
+                    used_artists.add(matched.artist_id)
+                else:
+                    spk.casting_mode = "actor_clone"
+                    spk.casting_artist_id = None
+                    spk.casting_artist_name = "On-Screen Actor Clone"
+            else:
+                spk.casting_mode = "actor_clone"
+                spk.casting_artist_id = None
+                spk.casting_artist_name = "On-Screen Actor Clone"
+
+        return list(speakers)

@@ -165,12 +165,13 @@ def enforce_singing_locks(
     segments: list[SegmentRecord],
     singing_windows: list[list[float]] | list[tuple[float, float]] | None = None,
     gemini_lines: dict[str, _GeminiCinemaLine] | None = None,
-    overlap_threshold: float = 0.35,
+    overlap_threshold: float = 0.55,
 ) -> list[SegmentRecord]:
     """
     Re-enforce singing locks after Gemini Cinema Audio / ASR:
-    Any segment overlapping a YAMNet + pitch-stability singing window by >=35% OR
+    Any segment overlapping a YAMNet + pitch-stability singing window by >=0.55 OR
     marked `is_singing=True` MUST stay skip_dub=True, lock_reason='singing_detected'.
+    Spoken dialogue lines near faint background music (<0.55 overlap) remain dubbable.
     """
     windows: list[tuple[float, float]] = []
     for win in singing_windows or []:
@@ -384,11 +385,11 @@ class ASREngine:
             f"For EVERY segment_id in the cue windows:\n"
             f"1. Listen directly to the exact time window [start_sec, end_sec] in the WAV audio.\n"
             f"2. Mark any sung lyrics, background vocals, chorus, or title songs as is_singing=true and do NOT translate them as spoken dialogue (leave translated_text empty).\n"
-            f"3. For spoken lines, transcribe word-accurately in source_text keeping English loanwords naturally.\n"
-            f"4. Write translated_text as natural, cinematic, idiomatic spoken {tgt_label} strictly in native target script "
-            f"(for Hindi use pure Devanagari Unicode only—transliterate English loanwords naturally like लव लेटर, मिस्टर, प्रॉब्लम; "
-            f"NEVER write Latin/Romanized Hinglish or '(en)'/'In' markers) matching original rhythm and syllable cadence.\n"
-            f"5. Verify biological vocal gender ('male' or 'female' directly from vocal-tract resonance, ignoring shouting pitch spikes).\n"
+            f"3. For spoken lines, transcribe word-accurately in source_text keeping English movie loanwords naturally.\n"
+            f"4. Write translated_text as cultural, idiomatic spoken {tgt_label} (never literal word-for-word) strictly in native target script "
+            f"(for Hindi use pure Devanagari Unicode only—transliterate natural cinema loanwords like लव लेटर, लीव लेटर, पैन-इंडिया, प्रॉब्लम into Devanagari; "
+            f"NEVER write Latin/Romanized Hinglish or '(en)'/'In' markers) keeping syllable count within +/- 15% of the source line's rhythm.\n"
+            f"5. Verify biological vocal gender ('male' or 'female' strictly from vocal-tract resonance of this exact segment, ignoring high F0 pitch during shouting).\n"
             f"6. Classify emotion from {list(VALID_EMOTIONS)} and vocal intensity from 0.1 to 1.0."
         )
 

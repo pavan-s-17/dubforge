@@ -101,6 +101,10 @@ class SpeakerRecord:
     total_speaking_sec: float
     pitch_median_hz: float
     gender: str = "unknown"
+    timbre_profile: str = "young_lead"
+    casting_mode: str = "actor_clone"
+    casting_artist_id: str | None = None
+    casting_artist_name: str = ""
     embedding: list[float] = field(default_factory=list)
     voice_override_path: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
@@ -239,6 +243,10 @@ class DatabaseManager:
                     total_speaking_sec REAL NOT NULL DEFAULT 0.0,
                     pitch_median_hz REAL NOT NULL DEFAULT 0.0,
                     gender TEXT NOT NULL DEFAULT 'unknown',
+                    timbre_profile TEXT NOT NULL DEFAULT 'young_lead',
+                    casting_mode TEXT NOT NULL DEFAULT 'actor_clone',
+                    casting_artist_id TEXT,
+                    casting_artist_name TEXT NOT NULL DEFAULT '',
                     embedding_json TEXT NOT NULL DEFAULT '[]',
                     voice_override_path TEXT,
                     created_at TEXT NOT NULL,
@@ -309,10 +317,17 @@ class DatabaseManager:
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(speakers);").fetchall()
             }
-            if "gender" not in spk_cols:
-                conn.execute(
-                    "ALTER TABLE speakers ADD COLUMN gender TEXT NOT NULL DEFAULT 'unknown';"
-                )
+            for col_name, ddl_def in (
+                ("gender", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("timbre_profile", "TEXT NOT NULL DEFAULT 'young_lead'"),
+                ("casting_mode", "TEXT NOT NULL DEFAULT 'actor_clone'"),
+                ("casting_artist_id", "TEXT"),
+                ("casting_artist_name", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in spk_cols:
+                    conn.execute(
+                        f"ALTER TABLE speakers ADD COLUMN {col_name} {ddl_def};"
+                    )
 
     def get_journal_mode(self) -> str:
         """Return active SQLite journal mode (expected: 'wal')."""
@@ -598,8 +613,10 @@ class DatabaseManager:
                         INSERT INTO speakers (
                             job_id, speaker_label, display_name, ref_wav_path,
                             ref_start_sec, ref_end_sec, snr_db, total_speaking_sec,
-                            pitch_median_hz, gender, embedding_json, voice_override_path, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            pitch_median_hz, gender, timbre_profile, casting_mode,
+                            casting_artist_id, casting_artist_name, embedding_json,
+                            voice_override_path, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             spk.job_id,
@@ -612,6 +629,10 @@ class DatabaseManager:
                             spk.total_speaking_sec,
                             spk.pitch_median_hz,
                             spk.gender,
+                            spk.timbre_profile,
+                            spk.casting_mode,
+                            spk.casting_artist_id,
+                            spk.casting_artist_name,
                             json.dumps(spk.embedding),
                             spk.voice_override_path,
                             spk.created_at,
@@ -623,6 +644,30 @@ class DatabaseManager:
                 conn.execute("ROLLBACK")
                 raise
         return speakers
+
+    def update_speaker_casting(
+        self,
+        job_id: str,
+        speaker_label: str,
+        casting_mode: str,
+        casting_artist_id: str | None,
+        casting_artist_name: str,
+    ) -> SpeakerRecord | None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE speakers
+                SET casting_mode = ?, casting_artist_id = ?, casting_artist_name = ?
+                WHERE job_id = ? AND speaker_label = ?
+                """,
+                (casting_mode, casting_artist_id, casting_artist_name, job_id, speaker_label),
+            )
+            row = conn.execute(
+                "SELECT * FROM speakers WHERE job_id = ? AND speaker_label = ?",
+                (job_id, speaker_label),
+            ).fetchone()
+            conn.commit()
+            return self._row_to_speaker(row) if row is not None else None
 
     def get_speakers(self, job_id: str) -> list[SpeakerRecord]:
         with self._connect() as conn:
@@ -868,6 +913,26 @@ class DatabaseManager:
                 str(row["gender"])
                 if "gender" in row.keys() and row["gender"]
                 else "unknown"
+            ),
+            timbre_profile=(
+                str(row["timbre_profile"])
+                if "timbre_profile" in row.keys() and row["timbre_profile"]
+                else "young_lead"
+            ),
+            casting_mode=(
+                str(row["casting_mode"])
+                if "casting_mode" in row.keys() and row["casting_mode"]
+                else "actor_clone"
+            ),
+            casting_artist_id=(
+                row["casting_artist_id"]
+                if "casting_artist_id" in row.keys()
+                else None
+            ),
+            casting_artist_name=(
+                str(row["casting_artist_name"])
+                if "casting_artist_name" in row.keys() and row["casting_artist_name"]
+                else ""
             ),
             embedding=json.loads(row["embedding_json"] or "[]"),
             voice_override_path=row["voice_override_path"],

@@ -182,15 +182,16 @@ class RemoteWorkerClient:
         text: str,
         target_language: str,
         output_wav: Path,
-        voice_engine: str = "chatterbox_hi",
+        voice_engine: str = "indicf5",
         emotion: str = "neutral",
         intensity: float = 0.55,
         exaggeration: float = 0.65,
         cfg_weight: float = 0.0,
         description: str = "",
         speaker_ref_wav: Path | None = None,
+        ref_text: str = "",
     ) -> tuple[Path, str]:
-        """Offload Chatterbox-Multilingual / Indic-Parler emotional synthesis to free T4 GPU."""
+        """Offload IndicF5 / Chatterbox-Multilingual / Indic-Parler emotional synthesis to free T4 GPU."""
         output_wav.parent.mkdir(parents=True, exist_ok=True)
         files: dict[str, Any] = {}
         ref_fp = None
@@ -208,6 +209,7 @@ class RemoteWorkerClient:
                 "exaggeration": str(exaggeration),
                 "cfg_weight": str(cfg_weight),
                 "description": description,
+                "ref_text": ref_text,
             }
             with httpx2.Client(
                 timeout=httpx2.Timeout(20.0, read=self.timeout_sec, write=60.0),

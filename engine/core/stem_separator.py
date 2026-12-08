@@ -132,11 +132,11 @@ class ThreeGateStemSeparator:
         mono_16k = resample_mono(mid, sample_rate, 16000)
         sustained_tonal_ratio = self._estimate_sustained_tonal_ratio(mono_16k, 16000)
 
-        # Score cleanliness
-        is_narrow_stereo = stereo_side_ratio < 0.14
-        has_clean_pauses = pause_floor_db < -40.0 or dynamic_range_db > 22.0
-        has_speech_spectrum = speech_band_ratio >= 0.72
-        low_tonal_sustain = sustained_tonal_ratio < 0.20
+        # Score cleanliness strictly so movie scenes with any background score always run MDX-Net
+        is_narrow_stereo = stereo_side_ratio < 0.12
+        has_clean_pauses = pause_floor_db < -45.0 or dynamic_range_db > 25.0
+        has_speech_spectrum = speech_band_ratio >= 0.75
+        low_tonal_sustain = sustained_tonal_ratio < 0.14
 
         score = 0.0
         score += 0.30 if is_narrow_stereo else 0.0
@@ -148,7 +148,7 @@ class ThreeGateStemSeparator:
             score >= self.settings.clean_speech_bypass_threshold
             and is_narrow_stereo
             and low_tonal_sustain
-            and (pause_floor_db < -38.0 or speech_band_ratio >= 0.80)
+            and (pause_floor_db < -44.0 or speech_band_ratio >= 0.85)
         )
 
         reasons: list[str] = []
@@ -204,17 +204,20 @@ class ThreeGateStemSeparator:
             return dialogue_path, music_path, effects_path, "gate1_bypass"
 
         onnx_model = self._find_stem_onnx_model()
-        if onnx_model is not None and ort is not None:
-            try:
-                dialogue, music, effects = self._separate_stems_onnx(
-                    arr, sample_rate, onnx_model
+        if onnx_model is not None:
+            if ort is None:
+                raise RuntimeError(
+                    f"Neural stem model {onnx_model.name} exists, but onnxruntime is unavailable. "
+                    "Refusing weak mid-side DSP fallback."
                 )
-                write_wav_pcm16(dialogue_path, dialogue, sample_rate)
-                write_wav_pcm16(music_path, music, sample_rate)
-                write_wav_pcm16(effects_path, effects, sample_rate)
-                return dialogue_path, music_path, effects_path, f"mdx_net_onnx:{onnx_model.name}"
-            except Exception as exc:
-                logger.warning("ONNX neural stem separation failed (%s); checking audio-separator.", exc)
+            # Mandatory neural MDX-Net vocal/instrumental separation whenever ONNX weights are present
+            dialogue, music, effects = self._separate_stems_onnx(
+                arr, sample_rate, onnx_model
+            )
+            write_wav_pcm16(dialogue_path, dialogue, sample_rate)
+            write_wav_pcm16(music_path, music, sample_rate)
+            write_wav_pcm16(effects_path, effects, sample_rate)
+            return dialogue_path, music_path, effects_path, f"mdx_net_onnx:{onnx_model.name}"
 
         sep_res = self._try_audio_separator_pkg(arr, sample_rate)
         if sep_res is not None:

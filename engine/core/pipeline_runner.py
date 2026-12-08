@@ -23,6 +23,7 @@ from engine.core.lipsync_compositor import (
 from engine.core.speaker_bank import SpeakerBankBuilder
 from engine.core.stem_separator import ThreeGateStemSeparator
 from engine.core.translator import IsochronousTranslator
+from engine.core.voice_casting import ActorVoiceBank
 from engine.core.voice_cloner import VoiceCloner
 from engine.db.database import CHUNK_STAGE_ORDER, ChunkRecord, DatabaseManager
 
@@ -51,11 +52,24 @@ class RollingPipelineRunner:
         self.separator = ThreeGateStemSeparator(settings)
         self.asr = ASREngine(settings)
         self.translator = IsochronousTranslator(settings)
+        self.actor_bank = ActorVoiceBank(settings)
+
+    def _casting_mode_for_job(self, job_config: dict[str, Any]) -> str:
+        mode = str(job_config.get("voice_mode") or self.settings.default_voice_mode)
+        return str(
+            job_config.get("casting_mode")
+            or ("dubbing_artist_bank" if mode == "dubbing_artist_bank" else "actor_clone")
+        )
 
     def _cloner_for_job(self, job_config: dict[str, Any]) -> VoiceCloner:
         mode = str(job_config.get("voice_mode") or self.settings.default_voice_mode)
         worker_url = job_config.get("remote_worker_url") or self.settings.remote_worker_url
-        return VoiceCloner(self.settings, mode=mode, remote_worker_url=worker_url)
+        return VoiceCloner(
+            self.settings,
+            mode=mode,
+            remote_worker_url=worker_url,
+            casting_mode=self._casting_mode_for_job(job_config),
+        )
 
     def _compositor_for_job(self, job_config: dict[str, Any]) -> LipSyncCompositor:
         mode_raw = str(job_config.get("lipsync_mode") or self.settings.default_lipsync_mode)
@@ -157,6 +171,15 @@ class RollingPipelineRunner:
                 job_ws,
                 self.db,
             )
+            eff_casting_mode = self._casting_mode_for_job(job.config)
+            speakers = await asyncio.to_thread(
+                self.actor_bank.cast_speakers_for_job,
+                speakers,
+                [],
+                job.target_language,
+                eff_casting_mode,
+            )
+            self.db.replace_speakers(job_id, speakers)
             msg_spk_done = f"Global Speaker Bank locked ({len(speakers)} speaker(s))"
             self.db.update_job_status(
                 job_id, "scanning_speakers", progress=25.0, status_message=msg_spk_done
@@ -165,7 +188,8 @@ class RollingPipelineRunner:
                 job_id,
                 "speaker_bank_ready",
                 {
-                    "speakers": len(speakers),
+                    "speakers": [s.to_dict() for s in speakers],
+                    "speaker_count": len(speakers),
                     "speakers_json": str(speakers_json),
                     "progress": 25.0,
                     "message": msg_spk_done,
@@ -309,6 +333,29 @@ class RollingPipelineRunner:
                     )
                     self.db.replace_chunk_segments(job_id, chunk.chunk_index, chunk_segs)
 
+                    # Re-lock canonical character gender & studio artist across verified dialogue lines
+                    cur_speakers = self.db.get_speakers(job_id)
+                    all_job_segs = self.db.get_segments(job_id)
+                    eff_casting_mode = self._casting_mode_for_job(job.config)
+                    cast_speakers = await asyncio.to_thread(
+                        self.actor_bank.cast_speakers_for_job,
+                        cur_speakers,
+                        all_job_segs,
+                        job.target_language,
+                        eff_casting_mode,
+                    )
+                    self.db.replace_speakers(job_id, cast_speakers)
+                    speakers = cast_speakers
+                    await emit(
+                        job_id,
+                        "speaker_bank_ready",
+                        {
+                            "speakers": [s.to_dict() for s in cast_speakers],
+                            "speaker_count": len(cast_speakers),
+                            "message": f"Character cast locked ({len(cast_speakers)} character(s))",
+                        },
+                    )
+
                 # 3c. Isochronous Translation (CTranslate2 IndicTrans2 INT8) -> 68% .. 78%
                 if self._stage_lt(chunk, "translated"):
                     eff_src = (
@@ -375,6 +422,29 @@ class RollingPipelineRunner:
                         chunk_segs, target_language=job.target_language, max_gap_sec=0.35
                     )
                     self.db.replace_chunk_segments(job_id, chunk.chunk_index, chunk_segs)
+
+                    # Re-lock canonical character gender & studio artist across verified dialogue lines
+                    cur_speakers = self.db.get_speakers(job_id)
+                    all_job_segs = self.db.get_segments(job_id)
+                    eff_casting_mode = self._casting_mode_for_job(job.config)
+                    cast_speakers = await asyncio.to_thread(
+                        self.actor_bank.cast_speakers_for_job,
+                        cur_speakers,
+                        all_job_segs,
+                        job.target_language,
+                        eff_casting_mode,
+                    )
+                    self.db.replace_speakers(job_id, cast_speakers)
+                    speakers = cast_speakers
+                    await emit(
+                        job_id,
+                        "speaker_bank_ready",
+                        {
+                            "speakers": [s.to_dict() for s in cast_speakers],
+                            "speaker_count": len(cast_speakers),
+                            "message": f"Character cast locked ({len(cast_speakers)} character(s))",
+                        },
+                    )
 
                 # 3d. Voice Synthesis + Timing Lock + Audio Mastering -> 80% .. 92%
                 if self._stage_lt(chunk, "completed"):
@@ -642,3 +712,75 @@ class RollingPipelineRunner:
             "rendered_video_path": str(rendered_mp4),
             "segment": final_seg.to_dict(),
         }
+
+    async def recast_speaker(
+        self,
+        job_id: str,
+        speaker_label: str,
+    ) -> int:
+        """Re-synthesize every unlocked dialogue line of `speaker_label` and remux affected chunks."""
+        job = self.db.get_job(job_id)
+        if not job:
+            return 0
+        speakers = self.db.get_speakers(job_id)
+        spk = next((s for s in speakers if s.speaker_label == speaker_label), None)
+        all_segs = self.db.get_segments(job_id)
+        by_chunk: dict[int, list[Any]] = {}
+        for seg in all_segs:
+            by_chunk.setdefault(seg.chunk_index, []).append(seg)
+
+        cloner = self._cloner_for_job(job.config)
+        job_ws = Path(job.workspace_dir)
+        re_rendered = 0
+
+        for chunk in self.db.get_chunks(job_id):
+            c_segs = by_chunk.get(chunk.chunk_index, [])
+            targets = [
+                s for s in c_segs
+                if s.speaker_label == speaker_label and not s.skip_dub and s.segment_type == "dialogue"
+            ]
+            if not targets or not chunk.audio_path:
+                continue
+
+            tts_dir = job_ws / "tts" / f"chunk_{chunk.chunk_index:04d}"
+            dlg_path = Path(chunk.dialogue_stem_path) if chunk.dialogue_stem_path else None
+            for seg in targets:
+                res = await asyncio.to_thread(
+                    cloner.synthesize_segment,
+                    seg,
+                    spk,
+                    job.target_language,
+                    tts_dir,
+                    dlg_path,
+                    not chunk.bypass_stem_sep,
+                )
+                seg.tts_audio_path = str(res.tts_wav_path)
+                seg.atempo_factor = res.atempo_factor
+                seg.status = "regenerated"
+                re_rendered += 1
+
+            self.db.replace_chunk_segments(job_id, chunk.chunk_index, c_segs)
+            rendered_mp4 = await asyncio.to_thread(
+                cloner.compose_and_mux_chunk,
+                chunk,
+                c_segs,
+                job_ws,
+            )
+            chunk.rendered_video_path = str(rendered_mp4)
+            self.db.upsert_chunk(chunk)
+
+        if re_rendered > 0 and job.status == "completed" and job.output_path:
+            rendered_paths = [
+                Path(c.rendered_video_path)
+                for c in self.db.get_chunks(job_id)
+                if c.rendered_video_path and Path(c.rendered_video_path).exists()
+            ]
+            if rendered_paths:
+                await asyncio.to_thread(
+                    self.chunker.concatenate_chunks,
+                    rendered_paths,
+                    Path(job.output_path),
+                    True,
+                )
+
+        return re_rendered

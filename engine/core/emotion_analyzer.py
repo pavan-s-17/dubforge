@@ -245,13 +245,48 @@ def map_emotion_to_synthesis_controls(
     same_lang = (source_language or "")[:2].lower() == (target_language or "")[:2].lower()
     cfg_weight = 0.32 if same_lang else 0.0
 
-    # Safe headroom window [-22 dBFS .. -6 dBFS] anchored to source RMS dBFS
-    target_rms = float(np.clip(source_rms_db, -22.0, -6.0))
+    # Safe headroom window [-22 dBFS .. -5.5 dBFS] anchored to source RMS dBFS
+    target_rms = float(np.clip(source_rms_db, -22.0, -5.5))
     return {
         "chatterbox_exaggeration": round(exag, 3),
         "chatterbox_cfg_weight": round(cfg_weight, 3),
         "target_rms_db": round(target_rms, 2),
     }
+
+
+def detect_scene_acoustics(audio_16k: np.ndarray, sr: int = 16000) -> str:
+    """
+    Classify scene room acoustics ('indoor', 'hall', 'open-air') from decay tail energy,
+    crest factor, and high-frequency air absorption so synthesized voices sit naturally in the mix.
+    """
+    if audio_16k is None or len(audio_16k) < int(0.35 * sr):
+        return "indoor"
+
+    win = max(1, int(0.025 * sr))
+    n_win = len(audio_16k) // win
+    if n_win < 6:
+        return "indoor"
+    frames = np.abs(audio_16k[: n_win * win].reshape(n_win, win))
+    env = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    peak_e = float(np.max(env))
+    if peak_e < 1e-5:
+        return "indoor"
+    # Reverb floor between words (25th percentile relative to active 85th percentile)
+    p25 = float(np.percentile(env, 25))
+    p85 = max(float(np.percentile(env, 85)), 1e-5)
+    reverb_tail_ratio = p25 / p85
+
+    spec = np.abs(np.fft.rfft(audio_16k * np.hanning(len(audio_16k)))) ** 2 + 1e-12
+    freqs = np.fft.rfftfreq(len(audio_16k), d=1.0 / sr)
+    hf_e = float(np.sum(spec[(freqs >= 4000.0) & (freqs <= 7600.0)]))
+    mid_e = max(float(np.sum(spec[(freqs >= 300.0) & (freqs <= 2500.0)])), 1e-9)
+    air_ratio = hf_e / mid_e
+
+    if reverb_tail_ratio >= 0.20:
+        return "hall"
+    if reverb_tail_ratio <= 0.055 and air_ratio >= 0.14:
+        return "open-air"
+    return "indoor"
 
 
 def map_emotion_to_edge_tts_prosody(emotion: str, intensity: float) -> dict[str, str]:

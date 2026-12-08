@@ -1,11 +1,13 @@
-import { CheckCircle2, Cpu, Download, FastForward, Layers, Music, PlayCircle, Users } from "lucide-react";
+import { CheckCircle2, Cpu, Download, FastForward, Layers, Music, PlayCircle, Users, Volume2 } from "lucide-react";
+import { useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { buildLocalMediaStreamUrl, buildVoiceBankClipAudioUrl } from "@/lib/api";
 import { cn, formatTimecode } from "@/lib/utils";
-import type { ChunkInfo, SpeakerInfo } from "@/types/studio";
+import type { ChunkInfo, SpeakerInfo, VoiceBankArtist } from "@/types/studio";
 
 interface ChunkProgressQueueProps {
   chunks: ChunkInfo[];
@@ -14,6 +16,9 @@ interface ChunkProgressQueueProps {
   engineUrl?: string;
   isLiveJob?: boolean;
   previewCacheBust?: number;
+  voiceBankArtists?: VoiceBankArtist[];
+  castingSpeakerLabel?: string | null;
+  onReassignSpeaker?: (speakerLabel: string, artistId: string) => void;
   onSelectChunk: (chunkIdx: number) => void;
   jobProgress: number;
   statusMessage?: string;
@@ -36,10 +41,33 @@ export function ChunkProgressQueue({
   engineUrl = "",
   isLiveJob = false,
   previewCacheBust = 1,
+  voiceBankArtists = [],
+  castingSpeakerLabel = null,
+  onReassignSpeaker,
   onSelectChunk,
   jobProgress,
   statusMessage,
 }: ChunkProgressQueueProps) {
+  const [auditionKey, setAuditionKey] = useState<string | null>(null);
+  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const togglePreviewUrl = (key: string | null, audioUrl: string | null) => {
+    if (!key || !audioUrl) return;
+    if (auditionKey === key) {
+      auditionAudioRef.current?.pause();
+      setAuditionKey(null);
+      return;
+    }
+    if (auditionAudioRef.current) {
+      auditionAudioRef.current.pause();
+    }
+    const audio = new Audio(audioUrl);
+    auditionAudioRef.current = audio;
+    setAuditionKey(key);
+    audio.onended = () => setAuditionKey(null);
+    audio.onerror = () => setAuditionKey(null);
+    void audio.play().catch(() => setAuditionKey(null));
+  };
   return (
     <Card className="flex h-full flex-col overflow-hidden">
       <CardHeader>
@@ -193,7 +221,7 @@ export function ChunkProgressQueue({
           )}
         </ScrollArea>
 
-        {/* Global Speaker Bank Pills */}
+        {/* Global Speaker Bank Casting Controls */}
         <div className="border-t border-[#242933] pt-2">
           <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.05em] text-[#94A3B8]">
             <span className="flex items-center gap-1.5">
@@ -210,36 +238,100 @@ export function ChunkProgressQueue({
                 No solo speaker references extracted yet.
               </div>
             ) : (
-              speakers.map((spk, idx) => (
-                <div
-                  key={spk.speaker_label}
-                  className="flex items-center justify-between gap-2 rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2 py-1.5"
-                >
-                  <div className="min-w-0">
-                    <div
-                      className={cn(
-                        "truncate text-[11px] font-semibold tracking-[0.03em]",
-                        idx === 0
-                          ? "text-[#4CD7F6]"
-                          : idx === 1
-                            ? "text-[#4EDEA3]"
-                            : idx === 2
-                              ? "text-[#FFB95F]"
-                              : "text-[#E1E2EB]"
-                      )}
-                    >
-                      {spk.display_name || spk.speaker_label}
-                      {spk.gender === "male" ? " · ♂" : spk.gender === "female" ? " · ♀" : ""}
+              speakers.map((spk, idx) => {
+                const currentArtistId = spk.casting_artist_id || "actor_clone";
+                const matchedArtist = voiceBankArtists.find(
+                  (a) => a.artist_id === currentArtistId
+                );
+                const sortedArtists = [...voiceBankArtists].sort((a, b) => {
+                  const aGenderMatch = spk.gender && a.gender === spk.gender ? 0 : 1;
+                  const bGenderMatch = spk.gender && b.gender === spk.gender ? 0 : 1;
+                  if (aGenderMatch !== bGenderMatch) return aGenderMatch - bGenderMatch;
+                  return a.lang_match === b.lang_match ? 0 : a.lang_match ? -1 : 1;
+                });
+                const isUpdatingCast = castingSpeakerLabel === spk.speaker_label;
+                const previewId = matchedArtist?.preview_clip_id ?? null;
+                const previewAudioUrl =
+                  previewId && engineUrl
+                    ? buildVoiceBankClipAudioUrl(engineUrl, previewId)
+                    : isLiveJob && spk.ref_wav_path && engineUrl
+                      ? buildLocalMediaStreamUrl(engineUrl, spk.ref_wav_path)
+                      : null;
+                const previewKey = previewId || (previewAudioUrl ? `ref:${spk.speaker_label}` : null);
+
+                return (
+                  <div
+                    key={spk.speaker_label}
+                    className="flex flex-col gap-1.5 rounded-[4px] border border-[#242933] bg-[#0B0D10] px-2 py-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div
+                          className={cn(
+                            "truncate text-[11px] font-semibold tracking-[0.03em]",
+                            idx === 0
+                              ? "text-[#4CD7F6]"
+                              : idx === 1
+                                ? "text-[#4EDEA3]"
+                                : idx === 2
+                                  ? "text-[#FFB95F]"
+                                  : "text-[#E1E2EB]"
+                          )}
+                        >
+                          {spk.display_name || spk.speaker_label}
+                          {spk.gender === "male" ? " · ♂" : spk.gender === "female" ? " · ♀" : ""}
+                        </div>
+                        <div className="font-mono text-[10px] text-[#94A3B8] tabular-nums">
+                          {Math.round(spk.pitch_median_hz)}Hz · {spk.snr_db.toFixed(0)}dB SNR
+                          {spk.timbre_profile ? ` · ${spk.timbre_profile}` : ""}
+                        </div>
+                      </div>
+                      <Badge
+                        variant={idx === 0 ? "default" : idx === 1 ? "emerald" : "secondary"}
+                        className="tabular-nums shrink-0"
+                      >
+                        {spk.total_speaking_sec.toFixed(1)}s
+                      </Badge>
                     </div>
-                    <div className="font-mono text-[10px] text-[#94A3B8] tabular-nums">
-                      {Math.round(spk.pitch_median_hz)}Hz · {spk.snr_db.toFixed(0)}dB SNR
+
+                    <div className="flex items-center gap-1">
+                      <select
+                        aria-label={`Voice cast for ${spk.display_name || spk.speaker_label}`}
+                        disabled={isUpdatingCast}
+                        value={currentArtistId}
+                        onChange={(e) => onReassignSpeaker?.(spk.speaker_label, e.target.value)}
+                        className="h-6 min-w-0 flex-1 rounded-[3px] border border-[#242933] bg-[#13171E] px-1.5 text-[10px] text-[#E1E2EB] focus:border-[#4CD7F6] focus:outline-none disabled:opacity-60"
+                      >
+                        <option value="actor_clone">On-Screen Actor Clone</option>
+                        {sortedArtists.map((art) => (
+                          <option key={art.artist_id} value={art.artist_id}>
+                            {art.display_name} ({art.language.toUpperCase()} · {art.gender === "female" ? "♀" : "♂"} · {art.timbre_profile})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!previewAudioUrl || !previewKey}
+                        onClick={() => togglePreviewUrl(previewKey, previewAudioUrl)}
+                        title={
+                          previewAudioUrl
+                            ? "Preview locked character reference voice"
+                            : "Start a job or select a studio artist from the voice bank to preview"
+                        }
+                        className={cn(
+                          "inline-flex h-6 shrink-0 items-center gap-1 rounded-[3px] border px-1.5 text-[10px] font-medium transition-colors",
+                          auditionKey && auditionKey === previewKey
+                            ? "border-[#4EDEA3] bg-[#10B981]/20 text-[#4EDEA3]"
+                            : "border-[#242933] bg-[#181C24] text-[#94A3B8] hover:border-[#4CD7F6]/60 hover:text-[#E1E2EB] disabled:cursor-not-allowed disabled:opacity-40"
+                        )}
+                      >
+                        <Volume2 className="h-3 w-3" />
+                        {auditionKey && auditionKey === previewKey ? "Playing" : "Preview Voice"}
+                      </button>
                     </div>
                   </div>
-                  <Badge variant={idx === 0 ? "default" : idx === 1 ? "emerald" : "secondary"} className="tabular-nums shrink-0">
-                    {spk.total_speaking_sec.toFixed(1)}s
-                  </Badge>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
