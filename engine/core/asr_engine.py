@@ -29,7 +29,7 @@ from engine.core.media_utils import (
     to_mono,
 )
 from engine.core.remote_worker import RemoteWorkerClient
-from engine.core.speaker_bank import SpeakerBankBuilder
+from engine.core.speaker_bank import SpeakerBankBuilder, partition_speakers_by_gender
 from engine.core.translator import estimate_syllable_budget
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord, SpeakerRecord
 from engine.settings_store import (
@@ -213,8 +213,9 @@ def merge_contiguous_dialogue_segments(
     max_merged_dur_sec: float = 14.0,
 ) -> list[SegmentRecord]:
     """
-    Merge fragmented consecutive unlocked dialogue segments from the same speaker + gender
-    separated by < 0.35s so synthesis speaks complete sentences without staccato chops.
+    Merge fragmented consecutive unlocked dialogue segments ONLY when speaker_label matches
+    AND verified gender matches identically (guarding rapid <1.5s back-and-forth exchanges
+    where male/female speakers alternate quickly).
     """
     if len(segments) <= 1:
         return segments
@@ -223,6 +224,12 @@ def merge_contiguous_dialogue_segments(
     merged: list[SegmentRecord] = []
 
     for seg in ordered:
+        gap = (float(seg.chunk_start_sec) - float(merged[-1].chunk_end_sec)) if merged else 999.0
+        same_gender = (
+            bool(seg.gender)
+            and bool(merged[-1].gender)
+            and seg.gender == merged[-1].gender
+        ) if merged else False
         if (
             merged
             and not seg.skip_dub
@@ -231,8 +238,8 @@ def merge_contiguous_dialogue_segments(
             and merged[-1].segment_type == "dialogue"
             and seg.speaker_label == merged[-1].speaker_label
             and seg.speaker_label != "LOCKED"
-            and (seg.gender == merged[-1].gender or not seg.gender or not merged[-1].gender)
-            and (float(seg.chunk_start_sec) - float(merged[-1].chunk_end_sec)) < max_gap_sec
+            and same_gender
+            and gap < max_gap_sec
             and (float(seg.chunk_end_sec) - float(merged[-1].chunk_start_sec)) <= max_merged_dur_sec
         ):
             prev = merged[-1]
@@ -365,6 +372,7 @@ class ASREngine:
                 "segment_id": s.id,
                 "start_sec": round(s.chunk_start_sec, 2),
                 "end_sec": round(s.chunk_end_sec, 2),
+                "max_words": max(2, int(3.8 * max(0.4, s.chunk_end_sec - s.chunk_start_sec))),
                 "speaker_hint": s.speaker_label,
             }
             for s in segments
@@ -384,12 +392,15 @@ class ASREngine:
             f"You are an expert cinema dubbing director analyzing a clean movie dialogue stem.\n"
             f"For EVERY segment_id in the cue windows:\n"
             f"1. Listen directly to the exact time window [start_sec, end_sec] in the WAV audio.\n"
-            f"2. Mark any sung lyrics, background vocals, chorus, or title songs as is_singing=true and do NOT translate them as spoken dialogue (leave translated_text empty).\n"
+            f"2. Mark ONLY genuine sung lyrics, chorus, or title songs as is_singing=true and leave translated_text empty. "
+            f"Do NOT mark spoken dialogue right before a song as is_singing.\n"
             f"3. For spoken lines, transcribe word-accurately in source_text keeping English movie loanwords naturally.\n"
-            f"4. Write translated_text as cultural, idiomatic spoken {tgt_label} (never literal word-for-word) strictly in native target script "
-            f"(for Hindi use pure Devanagari Unicode only—transliterate natural cinema loanwords like लव लेटर, लीव लेटर, पैन-इंडिया, प्रॉब्लम into Devanagari; "
-            f"NEVER write Latin/Romanized Hinglish or '(en)'/'In' markers) keeping syllable count within +/- 15% of the source line's rhythm.\n"
-            f"5. Verify biological vocal gender ('male' or 'female' strictly from vocal-tract resonance of this exact segment, ignoring high F0 pitch during shouting).\n"
+            f"4. Write translated_text as concise, cultural, idiomatic spoken {tgt_label} strictly in native target script "
+            f"(for Hindi use pure Devanagari Unicode only—like लव लेटर, लीव लेटर, पैन-इंडिया, प्रॉब्लम; NEVER Romanized Hinglish or '(en)'/'In' markers). "
+            f"Stay strictly within `max_words` (2.2-3.8 words/sec, NEVER > 4.2 words/sec), keep syllable count within +/- 15%, "
+            f"and retain the core verb/object punchline without filler repetition.\n"
+            f"5. Verify biological vocal gender ('male' or 'female' strictly from vocal-tract formants, ignoring high shouting F0) "
+            f"and assign distinct speaker_id labels to different characters (NEVER share a speaker_id across male and female characters or distinct male voices).\n"
             f"6. Classify emotion from {list(VALID_EMOTIONS)} and vocal intensity from 0.1 to 1.0."
         )
 
@@ -891,7 +902,8 @@ class ASREngine:
                 seg.status = "transcribed"
             words_by_segment[seg.id] = seg_words
 
-        # Re-enforce YAMNet singing locks and merge fragmented consecutive turns (<0.35s)
+        # Re-enforce YAMNet singing locks, merge contiguous same-speaker/same-gender turns (<0.35s),
+        # and partition speaker IDs strictly by verified gender so cross-gender clusters never occur
         singing_wins = (chunk.metadata or {}).get("singing_windows", [])
         segments = enforce_singing_locks(
             segments,
@@ -903,6 +915,12 @@ class ASREngine:
             target_language=target_language,
             max_gap_sec=0.35,
         )
+        if speakers:
+            segments, updated_speakers = partition_speakers_by_gender(
+                segments, list(speakers), job_id
+            )
+            if len(updated_speakers) != len(speakers):
+                db.replace_speakers(job_id, updated_speakers)
 
         # Persist updated segments & word timestamps metadata
         db.replace_chunk_segments(job_id, chunk.chunk_index, segments)

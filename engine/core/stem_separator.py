@@ -19,6 +19,7 @@ import numpy as np
 from scipy import ndimage, signal
 
 from engine.config import DubForgeSettings
+from engine.core.emotion_analyzer import analyze_gender_and_formants
 from engine.core.media_utils import (
     detect_vad_intervals,
     read_wav_float32,
@@ -594,8 +595,9 @@ class ThreeGateStemSeparator:
             dlg_16k,
             sample_rate=16000,
             silero_onnx_path=self.settings.model_path("silero_vad.onnx"),
-            min_speech_sec=0.30,
-            min_silence_sec=0.25,
+            min_speech_sec=0.25,
+            min_silence_sec=0.18,
+            onset_threshold=0.30,
         )
 
         yamnet_path = self.settings.model_path("yamnet.onnx")
@@ -617,14 +619,17 @@ class ThreeGateStemSeparator:
             )
             raw_labeled.extend(sub_segments)
 
-        # Also scan non-VAD gaps for dominant music/action-SFX events so timeline tracks stay complete
+        # Also scan non-VAD gaps for dominant music/action-SFX events & recover calm post-SFX dialogue
         gap_events = self._detect_non_vocal_events(
             dlg_16k, mus_16k, sfx_16k, 16000, vad_intervals, total_dur
         )
         raw_labeled.extend(gap_events)
         raw_labeled.sort(key=lambda x: x[0])
 
+        raw_labeled = self._recover_post_sfx_dialogue(dlg_16k, sfx_16k, 16000, raw_labeled)
+        raw_labeled = self._split_rapid_gender_turns(dlg_16k, 16000, raw_labeled)
         merged = self._merge_adjacent_segments(raw_labeled)
+        merged = self._trim_singing_boundary_forward(merged, dlg_16k, 16000)
         merged = self._pad_dialogue_tails(merged, total_dur=total_dur, pad_sec=0.18)
 
         records: list[SegmentRecord] = []
@@ -1021,6 +1026,160 @@ class ThreeGateStemSeparator:
             elif mus_rms > 0.015 or dlg_rms > 0.02:
                 events.append((g_s, g_e, "music", 0.88, "music_bed"))
         return events
+
+    def _recover_post_sfx_dialogue(
+        self,
+        dlg_16k: np.ndarray,
+        sfx_16k: np.ndarray,
+        sr: int,
+        segments: list[tuple[float, float, str, float, str | None]],
+    ) -> list[tuple[float, float, str, float, str | None]]:
+        """
+        After sudden loud SFX bursts (e.g. thunder/impacts at 0:50-0:51), re-scan any following
+        gap/music segment up to +4.5s on isolated dialogue.wav with relaxed threshold so calm
+        post-SFX/pre-song lines (e.g. 0:52-0:55) are recovered reliably as `dialogue`.
+        """
+        out: list[tuple[float, float, str, float, str | None]] = []
+        sfx_end_limit = -1.0
+        for s_t, e_t, stype, conf, reason in segments:
+            if stype == "sfx":
+                sfx_end_limit = max(sfx_end_limit, e_t + 4.5)
+                out.append((s_t, e_t, stype, conf, reason))
+                continue
+            if stype in ("music",) and s_t <= sfx_end_limit and (e_t - s_t) >= 0.45:
+                sub_dlg = slice_audio(dlg_16k, sr, s_t, e_t)
+                sub_sfx = slice_audio(sfx_16k, sr, s_t, e_t)
+                d_rms = float(np.sqrt(np.mean(sub_dlg * sub_dlg) + 1e-12))
+                x_rms = float(np.sqrt(np.mean(sub_sfx * sub_sfx) + 1e-12))
+                if d_rms >= 0.016 and d_rms >= x_rms * 0.85:
+                    feat = self._extract_vocal_acoustics(sub_dlg, sr)
+                    if feat["singing_score"] < self.settings.singing_lock_threshold:
+                        # Localized lower-hysteresis DSP scan on isolated dialogue stem
+                        sub_ivs, _ = detect_vad_intervals(
+                            sub_dlg,
+                            sample_rate=sr,
+                            silero_onnx_path=None,
+                            min_speech_sec=0.22,
+                            min_silence_sec=0.18,
+                            onset_threshold=0.24,
+                        )
+                        if sub_ivs:
+                            cur = s_t
+                            for siv in sub_ivs:
+                                ds = round(s_t + siv.start_sec, 3)
+                                de = round(s_t + siv.end_sec, 3)
+                                if ds - cur >= 0.25:
+                                    out.append((cur, ds, "music", conf, reason))
+                                out.append((ds, de, "dialogue", max(0.70, siv.confidence), None))
+                                cur = de
+                            if e_t - cur >= 0.25:
+                                out.append((cur, e_t, "music", conf, reason))
+                            continue
+            out.append((s_t, e_t, stype, conf, reason))
+        return out
+
+    def _split_rapid_gender_turns(
+        self,
+        dlg_16k: np.ndarray,
+        sr: int,
+        segments: list[tuple[float, float, str, float, str | None]],
+    ) -> list[tuple[float, float, str, float, str | None]]:
+        """
+        Guard against rapid <1.5s back-and-forth exchanges (e.g., 0:09 female -> 0:10 male)
+        merging inside a single VAD island: split long dialogue segments at formant/gender transitions.
+        """
+        out: list[tuple[float, float, str, float, str | None]] = []
+        win_sec = 0.65
+        hop_sec = 0.30
+        for s_t, e_t, stype, conf, reason in segments:
+            if stype != "dialogue" or (e_t - s_t) < 1.35:
+                out.append((s_t, e_t, stype, conf, reason))
+                continue
+
+            sub_tags: list[tuple[float, float, str, float, float]] = []
+            t = s_t
+            while t + 0.45 <= e_t:
+                w_e = min(e_t, t + win_sec)
+                sl = slice_audio(dlg_16k, sr, t, w_e)
+                if len(sl) >= int(0.30 * sr) and float(np.sqrt(np.mean(sl * sl) + 1e-12)) >= 0.012:
+                    g, g_conf, _, vtl = analyze_gender_and_formants(sl, sr)
+                    sub_tags.append((t, w_e, g, g_conf, vtl))
+                if w_e >= e_t:
+                    break
+                t += hop_sec
+
+            split_points: list[float] = [s_t]
+            if len(sub_tags) >= 2:
+                prev_t0, prev_t1, prev_g, prev_c, prev_vtl = sub_tags[0]
+                for cur_t0, cur_t1, cur_g, cur_c, cur_vtl in sub_tags[1:]:
+                    gender_flip = (cur_g != prev_g and prev_c >= 0.62 and cur_c >= 0.62)
+                    vtl_jump = abs(cur_vtl - prev_vtl) >= 340.0
+                    if (gender_flip or vtl_jump) and (cur_t0 - split_points[-1]) >= 0.55 and (e_t - cur_t0) >= 0.45:
+                        # Find local minimum RMS boundary between prev_t0 and cur_t1
+                        mid_s = max(split_points[-1] + 0.35, prev_t0 + 0.20)
+                        mid_e = min(e_t - 0.35, cur_t1 - 0.15)
+                        if mid_e > mid_s + 0.08:
+                            cand_sl = slice_audio(dlg_16k, sr, mid_s, mid_e)
+                            hop_m = max(1, int(0.02 * sr))
+                            n_b = max(1, len(cand_sl) // hop_m)
+                            trimmed = cand_sl[: n_b * hop_m].reshape(n_b, hop_m)
+                            b_rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+                            best_b = int(np.argmin(b_rms))
+                            split_t = round(mid_s + (best_b + 0.5) * (hop_m / float(sr)), 3)
+                        else:
+                            split_t = round(0.5 * (prev_t1 + cur_t0), 3)
+                        if split_t - split_points[-1] >= 0.45 and e_t - split_t >= 0.40:
+                            split_points.append(split_t)
+                    prev_t0, prev_t1, prev_g, prev_c, prev_vtl = cur_t0, cur_t1, cur_g, cur_c, cur_vtl
+
+            split_points.append(e_t)
+            for idx in range(len(split_points) - 1):
+                p0, p1 = split_points[idx], split_points[idx + 1]
+                if p1 - p0 >= 0.20:
+                    out.append((round(p0, 3), round(p1, 3), stype, conf, reason))
+        return out
+
+    def _trim_singing_boundary_forward(
+        self,
+        segments: list[tuple[float, float, str, float, str | None]],
+        dlg_16k: np.ndarray,
+        sr: int,
+    ) -> list[tuple[float, float, str, float, str | None]]:
+        """
+        Ensure YAMNet/acoustic singing-window edges never bleed backward into preceding spoken
+        dialogue cues (e.g., 0:52-0:55 dialogue immediately before a 0:55.5 title song).
+        """
+        if len(segments) <= 1:
+            return segments
+        mutable = [list(x) for x in segments]
+        for idx in range(len(mutable) - 1):
+            cur = mutable[idx]
+            nxt = mutable[idx + 1]
+            if cur[2] == "dialogue" and nxt[2] == "singing":
+                # Probe leading edge of the singing segment in 0.25s steps to avoid swallowing trailing speech
+                n_s = float(nxt[0])
+                n_e = float(nxt[1])
+                if n_e - n_s > 0.70:
+                    shift_to = n_s
+                    probe = n_s
+                    while probe + 0.35 < n_e - 0.35 and (probe - n_s) < 0.75:
+                        head_sl = slice_audio(dlg_16k, sr, probe, probe + 0.35)
+                        feat = self._extract_vocal_acoustics(head_sl, sr)
+                        if feat["singing_score"] >= self.settings.singing_lock_threshold * 0.85:
+                            break
+                        shift_to = probe + 0.25
+                        probe += 0.25
+                    if shift_to > n_s + 0.05:
+                        nxt[0] = round(min(n_e - 0.35, shift_to), 3)
+                        if float(nxt[0]) - float(cur[1]) <= 0.25 and float(cur[1]) < float(nxt[0]):
+                            cur[1] = round(min(float(nxt[0]), float(cur[1]) + min(0.18, float(nxt[0]) - float(cur[1]))), 3)
+                if float(nxt[0]) < float(cur[1]):
+                    cur[1] = round(float(nxt[0]), 3)
+        return [
+            (round(float(x[0]), 3), round(float(x[1]), 3), str(x[2]), float(x[3]), x[4])
+            for x in mutable
+            if float(x[1]) > float(x[0]) + 0.05
+        ]
 
     @staticmethod
     def _merge_adjacent_segments(

@@ -20,7 +20,7 @@ from engine.core.lipsync_compositor import (
     LipSyncMode,
     RemoteWorkerConfig,
 )
-from engine.core.speaker_bank import SpeakerBankBuilder
+from engine.core.speaker_bank import SpeakerBankBuilder, partition_speakers_by_gender
 from engine.core.stem_separator import ThreeGateStemSeparator
 from engine.core.translator import IsochronousTranslator
 from engine.core.voice_casting import ActorVoiceBank
@@ -331,6 +331,10 @@ class RollingPipelineRunner:
                     chunk_segs = merge_contiguous_dialogue_segments(
                         chunk_segs, target_language=job.target_language, max_gap_sec=0.35
                     )
+                    chunk_segs, updated_spks = partition_speakers_by_gender(
+                        chunk_segs, self.db.get_speakers(job_id), job_id
+                    )
+                    self.db.replace_speakers(job_id, updated_spks)
                     self.db.replace_chunk_segments(job_id, chunk.chunk_index, chunk_segs)
 
                     # Re-lock canonical character gender & studio artist across verified dialogue lines
@@ -421,6 +425,10 @@ class RollingPipelineRunner:
                     chunk_segs = merge_contiguous_dialogue_segments(
                         chunk_segs, target_language=job.target_language, max_gap_sec=0.35
                     )
+                    chunk_segs, updated_spks = partition_speakers_by_gender(
+                        chunk_segs, self.db.get_speakers(job_id), job_id
+                    )
+                    self.db.replace_speakers(job_id, updated_spks)
                     self.db.replace_chunk_segments(job_id, chunk.chunk_index, chunk_segs)
 
                     # Re-lock canonical character gender & studio artist across verified dialogue lines

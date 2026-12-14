@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import re
 import threading
 from dataclasses import dataclass
@@ -217,6 +218,142 @@ def estimate_syllable_budget(
     }
     factor = lang_factor_map.get(target_language.lower()[:2], 1.0)
     return max(2, int(round(max(0.25, duration_sec) * syllables_per_sec * factor)))
+
+
+def compute_speaking_rate_metrics(text: str, duration_sec: float) -> dict[str, float]:
+    """Compute spoken word-rate (`words_per_sec`) and character density (`chars_per_sec`)."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    words = [w for w in clean.split(" ") if w]
+    dur = max(0.4, float(duration_sec))
+    chars = len(clean.replace(" ", ""))
+    return {
+        "word_count": float(len(words)),
+        "char_count": float(chars),
+        "words_per_sec": round(len(words) / dur, 3),
+        "chars_per_sec": round(chars / dur, 3),
+    }
+
+
+def _has_awkward_word_repetition(words: list[str]) -> bool:
+    if len(words) < 2:
+        return False
+    norm = [re.sub(r"[.,!?।\"']", "", w.lower()) for w in words]
+    norm = [w for w in norm if w]
+    for i in range(1, len(norm)):
+        if norm[i] == norm[i - 1] and len(norm[i]) >= 2:
+            return True
+    if len(norm) >= 4:
+        for i in range(len(norm) - 3):
+            if norm[i] == norm[i + 2] and norm[i + 1] == norm[i + 3]:
+                return True
+    return False
+
+
+def needs_speaking_rate_tightening(
+    text: str,
+    duration_sec: float,
+    max_words_per_sec: float = 4.2,
+) -> bool:
+    """
+    Flag lines exceeding `4.2 words/sec` (e.g. cramming 14 words into 1.7s) OR exhibiting
+    awkward consecutive filler word repetition.
+    """
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return False
+    words = [w for w in clean.split(" ") if w]
+    dur = max(0.4, float(duration_sec))
+    wps = len(words) / dur
+    if len(words) > 2 and wps > max_words_per_sec:
+        return True
+    if _has_awkward_word_repetition(words):
+        return True
+    return False
+
+
+_FILLER_TOKENS_DROP: set[str] = {
+    "ही", "तो", "भी", "एकदम", "बिल्कुल", "सच में", "अरे यार", "वैसे", "मतलब",
+    "जल्दी से", "अभी के अभी", "तुरंत ही", "यहाँ पर", "वहाँ पर", "किसी तरह",
+    "basically", "actually", "literally", "really", "very", "just", "please", "quite",
+}
+
+
+def tighten_clause_offline(
+    translated_text: str,
+    source_text: str,
+    duration_sec: float,
+    target_language: str = "hi",
+    max_words_per_sec: float = 4.2,
+) -> str:
+    """
+    Compact over-budget dialogue clauses deterministically without Gemini:
+    1. Collapse accidental consecutive word/bigram repetition.
+    2. Strip low-information middle filler particles while locking head context +
+       final verb/object punchline intact (respecting Indic SOV verb-final order).
+    3. Keep word rate safely inside `2.2–3.8 words/sec` (strictly <= `max_words_per_sec`).
+    """
+    clean = re.sub(r"\s+", " ", (translated_text or "").strip())
+    if not clean:
+        return clean
+    words = [w for w in clean.split(" ") if w]
+    if not words:
+        return clean
+
+    # 1. Remove immediate duplicate word/bigram echoes
+    deduped: list[str] = []
+    for w in words:
+        w_n = re.sub(r"[.,!?।\"']", "", w.lower())
+        if deduped:
+            p_n = re.sub(r"[.,!?।\"']", "", deduped[-1].lower())
+            if w_n and w_n == p_n:
+                continue
+        deduped.append(w)
+    if len(deduped) >= 4:
+        collapsed: list[str] = []
+        i = 0
+        while i < len(deduped):
+            if (
+                i + 3 < len(deduped)
+                and deduped[i].lower() == deduped[i + 2].lower()
+                and deduped[i + 1].lower() == deduped[i + 3].lower()
+            ):
+                collapsed.extend([deduped[i], deduped[i + 1]])
+                i += 4
+            else:
+                collapsed.append(deduped[i])
+                i += 1
+        deduped = collapsed
+
+    dur = max(0.4, float(duration_sec))
+    target_cap = max(2, int(math.floor(min(max_words_per_sec - 0.1, 3.8) * dur)))
+    hard_cap = max(2, int(math.floor(max_words_per_sec * dur)))
+    if len(deduped) <= hard_cap:
+        return " ".join(deduped)
+
+    # Split into clauses and protect final clause/verb tail (punchline preservation)
+    # Remove mid-sentence filler tokens first while keeping index 0 and last 2 tokens protected
+    pruned: list[str] = []
+    n_tot = len(deduped)
+    for idx, tok in enumerate(deduped):
+        tok_low = re.sub(r"[.,!?।\"']", "", tok.lower())
+        is_protected = idx == 0 or idx >= n_tot - 2
+        if not is_protected and tok_low in _FILLER_TOKENS_DROP:
+            continue
+        pruned.append(tok)
+
+    if len(pruned) <= hard_cap:
+        return " ".join(pruned)
+
+    # Preserve subject/object anchor(s) at the start + core finite verb punchline tail
+    tail_keep = min(3 if target_cap >= 5 else 2, len(pruned))
+    head_keep = max(1, target_cap - tail_keep)
+    if head_keep + tail_keep >= len(pruned):
+        result_words = pruned[:hard_cap]
+    else:
+        result_words = pruned[:head_keep] + pruned[-tail_keep:]
+    if len(result_words) > hard_cap:
+        result_words = result_words[: max(1, hard_cap - 2)] + pruned[-min(2, hard_cap):]
+    return " ".join(result_words[:hard_cap]).strip()
 
 
 def _indic_to_devanagari(text: str, src_flores: str) -> str:
@@ -540,13 +677,14 @@ class IsochronousTranslator:
         api_key: str,
         model: str = DEFAULT_GEMINI_MODEL,
         timeout_ms: int = 90_000,
+        concise_rewrite: bool = False,
     ) -> dict[str, str]:
         """
         Optional Google AI Studio (Gemini Flash) dialogue & idiom refiner.
 
-        Runs once per chunk on translated dialogue cues so spoken emotion, idioms,
-        cultural honorifics, and strict lip-sync syllable budgets improve without
-        altering offline fallback safety: any network/quota/SDK failure returns {}.
+        Runs once per chunk (and optionally as a concise speaking-rate rewrite pass) on translated
+        dialogue cues so spoken emotion, idioms, speaking rate (<= 4.2 words/sec), and strict
+        lip-sync budgets improve without altering offline fallback safety.
         """
         clean_key = clean_gemini_api_key(api_key)
         if not items or not clean_key:
@@ -560,21 +698,39 @@ class IsochronousTranslator:
             return {}
 
         chosen_model = (model or DEFAULT_GEMINI_MODEL).strip()
+        rate_rule = (
+            "CRITICAL: Previous drafts exceeded the actor's speaking window. Shorten each line tightly to "
+            "2.2–3.8 words/sec (STRICTLY <= max_words per cue, NEVER > 4.2 words/sec), retain the core verb/object "
+            "punchline cleanly, and eliminate any repeated or filler words. "
+            if concise_rewrite
+            else ""
+        )
         system_instruction = (
             f"You are an expert cinema dubbing script adapter refining neural draft translations "
             f"from {source_language} into natural, expressive spoken {target_language}. "
+            f"{rate_rule}"
             "Translate idioms culturally (never literal word-for-word), preserve natural movie loanwords "
             "transliterated into native target script (for Hindi use pure Devanagari Unicode only—like "
             "लव लेटर, लीव लेटर, पैन-इंडिया, प्रॉब्लम; NEVER Romanized Hinglish or '(en)'/'In' markers). "
-            "Keep each polished_text tightly matched to its syllable_budget (+/- 15%) for frame-accurate lip sync. "
-            "Never translate speaker names or output markdown commentary. "
+            "Keep each polished_text strictly at 2.2-3.8 words/sec (<= max_words) and matched to syllable_budget (+/- 15%) "
+            "while preserving the core verb/object punchline. Never translate speaker names or output commentary. "
             "Return valid JSON matching the schema with one polished_text for every segment_id."
         )
+        enriched_cues = [
+            {
+                **it,
+                "max_words": int(
+                    it.get("max_words")
+                    or max(2, int(math.floor(3.8 * max(0.4, float(it.get("duration_sec", 2.0))))))
+                ),
+            }
+            for it in items
+        ]
         payload = json.dumps(
             {
                 "source_language": source_language,
                 "target_language": target_language,
-                "cues": items,
+                "cues": enriched_cues,
             },
             ensure_ascii=False,
         )
@@ -616,8 +772,9 @@ class IsochronousTranslator:
             )
             return {}
 
-        by_id_budget = {str(it["segment_id"]): int(it.get("syllable_budget", 8)) for it in items}
-        by_id_draft = {str(it["segment_id"]): str(it.get("draft_text", "")) for it in items}
+        by_id_budget = {str(it["segment_id"]): int(it.get("syllable_budget", 8)) for it in enriched_cues}
+        by_id_draft = {str(it["segment_id"]): str(it.get("draft_text", "")) for it in enriched_cues}
+        by_id_dur = {str(it["segment_id"]): max(0.4, float(it.get("duration_sec", 2.0))) for it in enriched_cues}
         refined: dict[str, str] = {}
         for entry in batch.lines:
             sid = str(entry.segment_id).strip()
@@ -626,9 +783,13 @@ class IsochronousTranslator:
                 continue
             budget = max(2, by_id_budget[sid])
             draft = by_id_draft[sid]
+            dur_s = by_id_dur[sid]
             cand_syls = count_syllables(candidate, target_language)
             max_allowed = max(budget + 4, int(round(budget * 1.35)))
-            if cand_syls <= max_allowed and len(candidate) <= max(140, int(len(draft) * 2.2)):
+            wps = compute_speaking_rate_metrics(candidate, dur_s)["words_per_sec"]
+            draft_wps = compute_speaking_rate_metrics(draft, dur_s)["words_per_sec"]
+            rate_ok = (wps <= 4.2) or (wps < draft_wps)
+            if cand_syls <= max_allowed and len(candidate) <= max(140, int(len(draft) * 2.2)) and rate_ok:
                 refined[sid] = candidate
         return refined
 
@@ -747,6 +908,68 @@ class IsochronousTranslator:
                             res.estimated_syllables / max(1, res.syllable_budget), 3
                         )
                         res.backend = f"{res.backend}+gemini"
+
+        # Unified Speaking-Rate Budget & Punchline Guard (<= 4.2 words/sec across ALL unlocked cues)
+        active_segs = [
+            s for s in segments if not s.skip_dub and s.segment_type == "dialogue" and s.translated_text.strip()
+        ]
+        res_by_id = {r.segment_id: r for r in results}
+        over_budget = [
+            s
+            for s in active_segs
+            if needs_speaking_rate_tightening(
+                s.translated_text, max(0.4, s.end_sec - s.start_sec), max_words_per_sec=4.2
+            )
+        ]
+        if over_budget and eff_polish and eff_key:
+            rewrite_items = [
+                {
+                    "segment_id": s.id,
+                    "speaker_label": s.speaker_label,
+                    "source_text": s.source_text,
+                    "draft_text": s.translated_text,
+                    "syllable_budget": s.syllable_budget or estimate_syllable_budget(max(0.4, s.end_sec - s.start_sec), target_language),
+                    "duration_sec": round(max(0.4, s.end_sec - s.start_sec), 2),
+                    "max_words": max(2, int(math.floor(3.8 * max(0.4, s.end_sec - s.start_sec)))),
+                }
+                for s in over_budget
+            ]
+            rewritten = self.refine_batch_with_gemini(
+                rewrite_items,
+                source_language=source_language,
+                target_language=target_language,
+                api_key=eff_key,
+                model=eff_model,
+                concise_rewrite=True,
+            )
+            for s in over_budget:
+                tight_txt = rewritten.get(s.id)
+                if tight_txt:
+                    s.translated_text = tight_txt
+                    r_obj = res_by_id.get(s.id)
+                    if r_obj is not None:
+                        r_obj.translated_text = tight_txt
+                        r_obj.estimated_syllables = count_syllables(tight_txt, target_language)
+                        r_obj.duration_ratio = round(r_obj.estimated_syllables / max(1, r_obj.syllable_budget), 3)
+
+        # Deterministic offline clause tightener if any segment still exceeds 4.2 words/sec or repeats words
+        for s in active_segs:
+            dur_s = max(0.4, s.end_sec - s.start_sec)
+            if needs_speaking_rate_tightening(s.translated_text, dur_s, max_words_per_sec=4.2):
+                compact = tighten_clause_offline(
+                    s.translated_text,
+                    s.source_text,
+                    dur_s,
+                    target_language=target_language,
+                    max_words_per_sec=4.2,
+                )
+                if compact:
+                    s.translated_text = compact
+                    r_obj = res_by_id.get(s.id)
+                    if r_obj is not None:
+                        r_obj.translated_text = compact
+                        r_obj.estimated_syllables = count_syllables(compact, target_language)
+                        r_obj.duration_ratio = round(r_obj.estimated_syllables / max(1, r_obj.syllable_budget), 3)
 
         if db is not None and job_id is not None and chunk is not None:
             db.replace_chunk_segments(job_id, chunk.chunk_index, list(segments))

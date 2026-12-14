@@ -250,30 +250,164 @@ def build_atempo_filter_chain(factor: float) -> str:
     return f"atempo={clamped:.4f}"
 
 
+def measure_ebur128_stats(ffmpeg_bin: str, media_path: Path) -> tuple[float, float, float]:
+    """
+    Measure (integrated_lufs, lra_lu, true_peak_dbfs) using FFmpeg EBU R128 `ebur128` filter.
+    Falls back cleanly to active RMS LUFS estimate if stream is <0.4s or silent.
+    """
+    if not media_path.exists():
+        return -18.0, 5.0, -3.0
+    try:
+        res = run_media_cmd(
+            [
+                ffmpeg_bin,
+                "-nostdin",
+                "-i",
+                str(media_path),
+                "-af",
+                "ebur128=framelog=quiet",
+                "-f",
+                "null",
+                "-",
+            ]
+        )
+        stderr = res.stderr or ""
+        # Extract the final Summary block printed at EOF
+        idx_sum = stderr.rfind("Summary:")
+        tail = stderr[idx_sum:] if idx_sum >= 0 else stderr[-1200:]
+        m_i = re.search(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", tail)
+        m_lra = re.search(r"LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", tail)
+        m_tp = re.search(r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", tail)
+        if m_i and m_lra:
+            return (
+                float(m_i.group(1)),
+                max(0.0, float(m_lra.group(1))),
+                float(m_tp.group(1)) if m_tp else -1.5,
+            )
+    except Exception as exc:
+        logger.debug("FFmpeg ebur128 fallback to PCM estimate (%s)", exc)
+
+    try:
+        pcm, _ = read_wav_float32(media_path)
+        mono = to_mono(pcm)
+        rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
+        lufs = round(float(np.clip(20.0 * math.log10(max(rms, 1e-5)) - 0.6, -45.0, -5.0)), 2)
+        return lufs, 4.0, -1.5
+    except Exception:
+        return -18.0, 5.0, -3.0
+
+
+def _active_speech_rms(samples: np.ndarray, floor_db: float = -36.0) -> tuple[float, float]:
+    """Compute gated 20ms-block speech RMS (linear) and peak amplitude over voiced frames."""
+    arr = to_mono(np.asarray(samples, dtype=np.float32))
+    if arr.size < 64:
+        return 0.0, 0.0
+    peak = float(np.max(np.abs(arr)))
+    if peak < 1e-5:
+        return 0.0, 0.0
+    block = min(1024, max(128, arr.size // 40))
+    n_blk = arr.size // block
+    if n_blk >= 4:
+        blk_rms = np.sqrt(np.mean(arr[: n_blk * block].reshape(n_blk, block) ** 2, axis=1) + 1e-12)
+        p95 = float(np.percentile(blk_rms, 95))
+        floor_amp = float(10.0 ** (floor_db / 20.0))
+        thr = max(p95 * 0.28, floor_amp * 0.5)
+        active_blk = blk_rms[blk_rms >= thr]
+        if active_blk.size > 0:
+            return float(np.sqrt(np.mean(active_blk * active_blk) + 1e-12)), peak
+    mask = np.abs(arr) >= (peak * 0.015)
+    active = arr[mask] if np.any(mask) else arr
+    return float(np.sqrt(np.mean(active * active) + 1e-12)), peak
+
+
+def _measure_active_rms_db(samples: np.ndarray, floor_db: float = -36.0) -> float:
+    """Measure active vocal RMS loudness (dBFS) over voiced frames without inter-word pause/BGM bias."""
+    cur_rms, peak = _active_speech_rms(samples, floor_db=floor_db)
+    if peak < 1e-5 or cur_rms <= 1e-6:
+        return floor_db
+    return round(float(np.clip(20.0 * math.log10(max(cur_rms, 1e-5)), -36.0, -4.0)), 2)
+
+
+def _compute_bgm_duck_envelope(
+    segments: Sequence[SegmentRecord],
+    total_samples: int,
+    sample_rate: int,
+    duck_db: float = 3.25,
+) -> np.ndarray:
+    """
+    Build smooth broadcast BGM ducking envelope (`-3.25 dB` = `3.0–3.5 dB` dip during active
+    dialogue windows, smoothly ramped 55 ms attack / 220 ms release) without aggressive LRA pumping.
+    """
+    if total_samples <= 0 or sample_rate <= 0:
+        return np.ones((0, 1), dtype=np.float32)
+
+    duck_gain = float(10.0 ** (-abs(duck_db) / 20.0))
+    raw_active = np.zeros(total_samples, dtype=np.float32)
+    for seg in segments:
+        if getattr(seg, "skip_dub", False) or getattr(seg, "segment_type", "dialogue") != "dialogue":
+            continue
+        s_i = max(0, int(round(seg.chunk_start_sec * sample_rate)))
+        e_i = min(total_samples, int(round(seg.chunk_end_sec * sample_rate)))
+        if e_i > s_i:
+            raw_active[s_i:e_i] = 1.0
+
+    if not np.any(raw_active):
+        return np.ones((total_samples, 1), dtype=np.float32)
+
+    # Smooth attack/release via linear box filter over active indicator (no sudden jumps)
+    env_active = raw_active.copy()
+    att_n = max(1, int(round(0.055 * sample_rate)))
+    rel_n = max(1, int(round(0.220 * sample_rate)))
+    padded = np.concatenate(([False], raw_active > 0.5, [False]))
+    starts = np.where((~padded[:-1]) & padded[1:])[0]
+    ends = np.where(padded[:-1] & (~padded[1:]))[0]
+
+    for rs in starts:
+        r0 = max(0, int(rs) - att_n)
+        span = int(rs) - r0
+        if span > 0:
+            env_active[r0:rs] = np.maximum(
+                env_active[r0:rs], np.linspace(0.0, 1.0, span, dtype=np.float32)
+            )
+    for re_idx in ends:
+        r1 = min(total_samples, int(re_idx) + rel_n)
+        span = r1 - int(re_idx)
+        if span > 0:
+            env_active[re_idx:r1] = np.maximum(
+                env_active[re_idx:r1], np.linspace(1.0, 0.0, span, dtype=np.float32)
+            )
+
+    gain_curve = 1.0 - env_active * (1.0 - duck_gain)
+    return gain_curve.astype(np.float32).reshape(-1, 1)
+
+
 def build_sidechain_duck_command(
     ffmpeg_bin: str,
     dubbed_dialogue_wav: Path,
     music_stem_wav: Path,
     effects_stem_wav: Path,
     output_wav: Path,
-    duck_threshold: float = 0.04,
-    duck_ratio: float = 4.0,
+    duck_threshold: float = 0.05,
+    duck_ratio: float = 1.6,
     include_loudnorm: bool = True,
+    target_i_lufs: float = -16.0,
+    target_lra: float = 8.0,
 ) -> list[str]:
     """
-    Construct a Windows-safe FFmpeg command that ducks music under active dubbed speech,
-    mixes untouched SFX, and applies EBU R128 loudnorm (-16 LUFS).
+    Construct a Windows-safe FFmpeg command that ducks music smoothly (-3.0 to -3.5 dB) under active
+    dubbed speech, mixes untouched SFX, and matches broadcast EBU R128 loudness without inflating LRA.
     """
+    safe_lra = max(1.0, min(20.0, float(target_lra)))
     post_filter = (
         f"[0:a][ducked_music][2:a]amix=inputs=3:duration=longest:normalize=0,"
-        f"loudnorm=I=-16:TP=-1.0:LRA=16:linear=true,alimiter=limit=0.95[mix]"
+        f"loudnorm=I={target_i_lufs:.2f}:TP=-1.0:LRA={safe_lra:.1f}:linear=true,alimiter=limit=0.95[mix]"
         if include_loudnorm
         else f"[0:a][ducked_music][2:a]amix=inputs=3:duration=longest:normalize=0,"
         f"alimiter=limit=0.95[mix]"
     )
     filter_complex = (
         f"[1:a][0:a]sidechaincompress=threshold={duck_threshold}:ratio={duck_ratio}:"
-        f"attack=25:release=220[ducked_music];{post_filter}"
+        f"attack=35:release=250[ducked_music];{post_filter}"
     )
     return [
         ffmpeg_bin,
@@ -308,25 +442,94 @@ def _format_srt_timestamp(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
 
 
+def format_clean_subtitle_text(
+    raw_text: str,
+    max_chars_per_line: int = 42,
+    max_lines: int = 2,
+) -> str:
+    """
+    Strip internal diarization debug tags (`[SPEAKER_00]`, `[LOCKED]`, etc.) and wrap
+    viewer-ready dialogue cleanly to <= 42 chars/line, max 2 lines.
+    """
+    cleaned = re.sub(
+        r"\[(?:SPEAKER_[A-Za-z0-9_]+|LOCKED)\]\s*",
+        "",
+        str(raw_text or ""),
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars_per_line:
+        return cleaned
+
+    words = cleaned.split(" ")
+    wrapped: list[str] = []
+    cur = ""
+    for w_idx, word in enumerate(words):
+        cand = f"{cur} {word}".strip() if cur else word
+        if len(cand) <= max_chars_per_line or len(wrapped) >= max_lines - 1:
+            if len(wrapped) >= max_lines - 1 and len(cand) > max_chars_per_line and cur and len(words) - w_idx > 1:
+                # Try balanced split cleanly on final allowed line
+                cur = cand
+            else:
+                cur = cand
+        else:
+            wrapped.append(cur)
+            cur = word
+    if cur:
+        wrapped.append(cur)
+
+    # Re-balance a 2-line wrap at the nearest space to midpoint if line 2 ran long
+    if len(wrapped) == 2 and (len(wrapped[1]) > max_chars_per_line or abs(len(wrapped[0]) - len(wrapped[1])) > 18):
+        mid = len(cleaned) // 2
+        best_split = None
+        best_dist = 999
+        for pos, ch in enumerate(cleaned):
+            if ch == " ":
+                l1 = pos
+                l2 = len(cleaned) - pos - 1
+                if l1 <= max_chars_per_line and l2 <= max_chars_per_line and abs(pos - mid) < best_dist:
+                    best_dist = abs(pos - mid)
+                    best_split = pos
+        if best_split is not None:
+            wrapped = [cleaned[:best_split].strip(), cleaned[best_split + 1 :].strip()]
+
+    out_lines = wrapped[:max_lines]
+    # Hard clamp line lengths cleanly on word boundaries if any line remains > max_chars_per_line
+    clamped_lines: list[str] = []
+    for ln in out_lines:
+        if len(ln) <= max_chars_per_line:
+            clamped_lines.append(ln)
+        else:
+            cut = ln.rfind(" ", 0, max_chars_per_line + 1)
+            clamped_lines.append((ln[:cut] if cut > 0 else ln[:max_chars_per_line]).strip())
+    return "\n".join(line for line in clamped_lines if line)
+
+
 def _write_chunk_srt(segments: Sequence[SegmentRecord], srt_path: Path) -> Path:
     lines: list[str] = []
     idx = 1
     for seg in segments:
         if seg.skip_dub or not seg.translated_text.strip():
             continue
+        clean_sub = format_clean_subtitle_text(seg.translated_text)
+        if not clean_sub:
+            continue
         lines.append(str(idx))
         lines.append(
             f"{_format_srt_timestamp(seg.chunk_start_sec)} --> "
             f"{_format_srt_timestamp(seg.chunk_end_sec)}"
         )
-        lines.append(f"[{seg.speaker_label}] {seg.translated_text.strip()}")
+        lines.append(clean_sub)
         lines.append("")
         idx += 1
     if not lines:
+        # Valid non-visible empty caption so FFmpeg mov_text mux never fails and zero debug text shows
         lines = [
             "1",
-            "00:00:00,000 --> 00:00:00,500",
-            "[Original Audio Preserved]",
+            "00:00:00,000 --> 00:00:00,100",
+            " ",
             "",
         ]
     srt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -515,14 +718,9 @@ class VoiceCloner:
         arr = np.asarray(samples, dtype=np.float32)
         if arr.size < 64:
             return arr
-        abs_a = np.abs(arr)
-        peak = float(np.max(abs_a))
+        cur_rms, peak = _active_speech_rms(arr, floor_db=-36.0)
         if peak < 1e-5:
             return arr
-        # Active samples above -42 dB below peak
-        mask = abs_a >= (peak * 0.015)
-        active = arr[mask] if np.any(mask) else arr
-        cur_rms = float(np.sqrt(np.mean(active * active) + 1e-12))
         target_amp = 10.0 ** (float(np.clip(target_rms_db, -24.0, -5.5)) / 20.0)
         gain = float(np.clip(target_amp / max(cur_rms, 1e-5), 0.18, 4.5))
         scaled = arr * gain
@@ -574,6 +772,16 @@ class VoiceCloner:
         exag = controls["chatterbox_exaggeration"]
         cfg_w = controls["chatterbox_cfg_weight"]
         target_rms_db = controls["target_rms_db"]
+        # Broadcast calibration: match isolated original dialogue.wav active RMS + 0.5 dB clarity lift
+        if dialogue_wav_path is not None and dialogue_wav_path.exists():
+            try:
+                dpcm_raw, dsr_raw = read_wav_float32(dialogue_wav_path)
+                dlg_sl = slice_audio(to_mono(dpcm_raw), dsr_raw, segment.chunk_start_sec, segment.chunk_end_sec)
+                if len(dlg_sl) >= int(0.18 * dsr_raw) and float(np.max(np.abs(dlg_sl))) > 1e-4:
+                    orig_dlg_rms = _measure_active_rms_db(dlg_sl)
+                    target_rms_db = float(np.clip(orig_dlg_rms + 0.5, -24.0, -5.0))
+            except Exception:
+                pass
         parler_desc = segment.delivery_style.strip() or build_indic_parler_description(
             gender=eff_gender,
             emotion=segment.emotion,
@@ -1281,20 +1489,55 @@ class VoiceCloner:
                 effects_wav = silent_wav
 
         ducked_wav = mix_dir / f"chunk_{chunk.chunk_index:04d}_ducked.wav"
-        use_loudnorm = chunk.duration_sec >= 2.0
-        cmd = build_sidechain_duck_command(
-            ffmpeg_bin=self.settings.ffmpeg_bin,
-            dubbed_dialogue_wav=dubbed_dlg_wav,
-            music_stem_wav=music_wav,
-            effects_stem_wav=effects_wav,
-            output_wav=ducked_wav,
-            include_loudnorm=use_loudnorm,
-        )
-        run_media_cmd(cmd)
+        has_real_stems = bool(chunk.music_stem_path and Path(chunk.music_stem_path).exists())
+        if has_real_stems:
+            # Smooth broadcast BGM ducking (-3.25 dB during active dialogue) without pumping LRA
+            mus_raw, mus_sr = read_wav_float32(music_wav)
+            if mus_sr != sr and mus_raw.size > 0:
+                m0 = resample_mono(mus_raw[:, 0], mus_sr, sr)
+                m1 = resample_mono(mus_raw[:, 1], mus_sr, sr) if mus_raw.shape[1] > 1 else m0
+                mus_pcm = np.stack([m0, m1], axis=1)
+            elif mus_raw.shape[1] == 1:
+                mus_pcm = np.repeat(mus_raw, 2, axis=1)
+            else:
+                mus_pcm = mus_raw[:, :2]
+
+            if chunk.effects_stem_path and Path(chunk.effects_stem_path).exists():
+                sfx_raw, sfx_sr = read_wav_float32(effects_wav)
+                if sfx_sr != sr and sfx_raw.size > 0:
+                    s0 = resample_mono(sfx_raw[:, 0], sfx_sr, sr)
+                    s1 = resample_mono(sfx_raw[:, 1], sfx_sr, sr) if sfx_raw.shape[1] > 1 else s0
+                    sfx_pcm = np.stack([s0, s1], axis=1)
+                elif sfx_raw.shape[1] == 1:
+                    sfx_pcm = np.repeat(sfx_raw, 2, axis=1)
+                else:
+                    sfx_pcm = sfx_raw[:, :2]
+            else:
+                sfx_pcm = np.zeros_like(dialogue_bus)
+
+            n_mix = max(dialogue_bus.shape[0], mus_pcm.shape[0], sfx_pcm.shape[0])
+            d_pad = np.pad(dialogue_bus, ((0, max(0, n_mix - dialogue_bus.shape[0])), (0, 0)))[:n_mix]
+            m_pad = np.pad(mus_pcm, ((0, max(0, n_mix - mus_pcm.shape[0])), (0, 0)))[:n_mix]
+            s_pad = np.pad(sfx_pcm, ((0, max(0, n_mix - sfx_pcm.shape[0])), (0, 0)))[:n_mix]
+            bgm_duck_env = _compute_bgm_duck_envelope(ordered_segs, n_mix, sr, duck_db=3.25)
+            mixed_pcm = np.clip(d_pad + (bgm_duck_env * m_pad) + s_pad, -0.98, 0.98).astype(np.float32)
+            mixed_sr = sr
+            write_wav_pcm16(ducked_wav, mixed_pcm, mixed_sr)
+        else:
+            use_loudnorm = chunk.duration_sec >= 2.0
+            cmd = build_sidechain_duck_command(
+                ffmpeg_bin=self.settings.ffmpeg_bin,
+                dubbed_dialogue_wav=dubbed_dlg_wav,
+                music_stem_wav=music_wav,
+                effects_stem_wav=effects_wav,
+                output_wav=ducked_wav,
+                include_loudnorm=use_loudnorm,
+            )
+            run_media_cmd(cmd)
+            mixed_pcm, mixed_sr = read_wav_float32(ducked_wav)
 
         # Preserve original untouched audio verbatim across all locked singing/music/SFX intervals
         master_wav = mix_dir / f"chunk_{chunk.chunk_index:04d}_master.wav"
-        mixed_pcm, mixed_sr = read_wav_float32(ducked_wav)
         if chunk.audio_path and Path(chunk.audio_path).exists():
             orig_pcm, orig_sr = read_wav_float32(Path(chunk.audio_path))
             if orig_sr != mixed_sr and orig_pcm.size > 0:
@@ -1311,7 +1554,72 @@ class VoiceCloner:
             final_bus = (
                 orig_weight * orig_pcm[:n_common] + (1.0 - orig_weight) * final_bus
             )
-            write_wav_pcm16(master_wav, np.clip(final_bus, -0.98, 0.98), mixed_sr)
+
+            pre_master_wav = mix_dir / f"chunk_{chunk.chunk_index:04d}_premaster.wav"
+            write_wav_pcm16(pre_master_wav, np.clip(final_bus, -0.98, 0.98), mixed_sr)
+
+            # EBU R128 broadcast LUFS (+-0.8 LUFS) & LRA (<= +0.8 LU) parity calibration
+            if chunk.duration_sec >= 1.5 and any(not s.skip_dub and s.segment_type == "dialogue" and s.tts_audio_path for s in ordered_segs):
+                try:
+                    orig_i, orig_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, Path(chunk.audio_path))
+                    cur_i, cur_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, pre_master_wav)
+                    work_bus = final_bus.copy()
+
+                    # Tighten excessive dynamic range expansion before final integrated loudness match
+                    if orig_lra >= 0.3 and cur_lra > (orig_lra + 0.55):
+                        comp_wav = mix_dir / f"chunk_{chunk.chunk_index:04d}_comp.wav"
+                        run_media_cmd(
+                            [
+                                self.settings.ffmpeg_bin,
+                                "-y",
+                                "-nostdin",
+                                "-v",
+                                "error",
+                                "-i",
+                                str(pre_master_wav),
+                                "-af",
+                                f"acompressor=threshold=-24dB:ratio=1.8:attack=25:release=250:makeup=1,alimiter=limit=0.95",
+                                "-acodec",
+                                "pcm_s16le",
+                                "-ar",
+                                str(mixed_sr),
+                                "-ac",
+                                "2",
+                                str(comp_wav),
+                            ]
+                        )
+                        work_pcm, _ = read_wav_float32(comp_wav)
+                        work_bus = work_pcm[:, :2] if work_pcm.shape[1] >= 2 else np.repeat(work_pcm, 2, axis=1)
+                        cur_i, cur_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, comp_wav)
+                        comp_wav.unlink(missing_ok=True)
+
+                    delta_db = float(np.clip(orig_i - cur_i, -9.0, 9.0))
+                    if abs(delta_db) > 0.15:
+                        gain_lin = float(10.0 ** (delta_db / 20.0))
+                        # Keep locked songs/SFX untouched (orig_weight=1.0) while matching dubbed regions to source LUFS
+                        n_g = min(work_bus.shape[0], orig_weight.shape[0])
+                        seg_scale = orig_weight[:n_g] + (1.0 - orig_weight[:n_g]) * gain_lin
+                        work_bus[:n_g] = work_bus[:n_g] * seg_scale
+                        max_pk = float(np.max(np.abs(work_bus))) if work_bus.size else 0.0
+                        if max_pk > 0.95:
+                            work_bus = np.tanh(work_bus * (0.95 / max_pk) * 1.12) * 0.95
+
+                    write_wav_pcm16(master_wav, np.clip(work_bus, -0.98, 0.98), mixed_sr)
+                    # Second micro-verification pass if soft limiting shaved >0.35 LU
+                    fin_i, _, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, master_wav)
+                    rem_db = float(np.clip(orig_i - fin_i, -4.0, 4.0))
+                    if abs(rem_db) > 0.35:
+                        rem_gain = float(10.0 ** (rem_db / 20.0))
+                        n_g = min(work_bus.shape[0], orig_weight.shape[0])
+                        seg_scale2 = orig_weight[:n_g] + (1.0 - orig_weight[:n_g]) * rem_gain
+                        work_bus[:n_g] = np.clip(work_bus[:n_g] * seg_scale2, -0.97, 0.97)
+                        write_wav_pcm16(master_wav, work_bus, mixed_sr)
+                except Exception as exc:
+                    logger.debug("EBU R128 broadcast calibration skipped (%s)", exc)
+                    write_wav_pcm16(master_wav, np.clip(final_bus, -0.98, 0.98), mixed_sr)
+            else:
+                write_wav_pcm16(master_wav, np.clip(final_bus, -0.98, 0.98), mixed_sr)
+            pre_master_wav.unlink(missing_ok=True)
         else:
             write_wav_pcm16(master_wav, mixed_pcm, mixed_sr)
 

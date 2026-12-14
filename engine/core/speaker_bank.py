@@ -275,12 +275,11 @@ class SpeakerBankBuilder:
         dlg_mono = to_mono(dlg_pcm)
         onnx_model = self._find_speaker_onnx_model()
 
-        spk_vecs = [
-            (s.speaker_label, np.asarray(s.embedding, dtype=np.float32))
+        spk_items = [
+            (s, np.asarray(s.embedding, dtype=np.float32) if s.embedding else np.zeros(1, dtype=np.float32))
             for s in speakers
-            if s.embedding
         ]
-        if not spk_vecs:
+        if not spk_items:
             return segments
 
         updates: list[tuple[str, str]] = []
@@ -288,21 +287,64 @@ class SpeakerBankBuilder:
             if seg.skip_dub or seg.segment_type != "dialogue":
                 continue
             sl = slice_audio(dlg_mono, sr, seg.chunk_start_sec, seg.chunk_end_sec)
+            hint_g = seg.gender if seg.gender in ("male", "female") else None
             if len(sl) < int(0.20 * sr):
-                seg.speaker_label = spk_vecs[0][0]
+                cand_pool = [it for it in spk_items if (not hint_g or it[0].gender == hint_g)] or spk_items
+                seg.speaker_label = cand_pool[0][0].speaker_label
+                if cand_pool[0][0].gender in ("male", "female"):
+                    seg.gender = cand_pool[0][0].gender
                 updates.append((seg.id, seg.speaker_label))
                 continue
+
             sl_16k = resample_mono(sl, sr, 16000)
-            emb, _, _, _ = self._extract_embedding(sl_16k, 16000, onnx_model)
-            best_label = max(
-                spk_vecs,
-                key=lambda item: float(np.dot(emb, item[1]) / ((np.linalg.norm(emb) * np.linalg.norm(item[1])) + 1e-9)),
-            )[0]
-            seg.speaker_label = best_label
-            matched_spk = next((s for s in speakers if s.speaker_label == best_label), None)
-            if matched_spk and matched_spk.gender in ("male", "female"):
-                seg.gender = matched_spk.gender
-            updates.append((seg.id, best_label))
+            emb, _, ac_gender, _ = self._extract_embedding(sl_16k, 16000, onnx_model)
+            eff_gender = hint_g or (ac_gender if ac_gender in ("male", "female") else "male")
+
+            # Strict gender partition: NEVER match a verified male segment onto a female speaker (or vice versa)
+            same_gender_pool = [
+                (s, vec)
+                for s, vec in spk_items
+                if s.gender == eff_gender and vec.size == emb.size and np.linalg.norm(vec) > 1e-6
+            ]
+            if same_gender_pool:
+                best_spk, _ = max(
+                    same_gender_pool,
+                    key=lambda item: float(np.dot(emb, item[1]) / ((np.linalg.norm(emb) * np.linalg.norm(item[1])) + 1e-9)),
+                )
+                seg.speaker_label = best_spk.speaker_label
+                seg.gender = eff_gender
+            else:
+                # Bank had no pre-scanned speaker of this gender; keep gender locked and assign unique label
+                existing_same = [s for s, _ in spk_items if s.gender == eff_gender]
+                if existing_same:
+                    seg.speaker_label = existing_same[0].speaker_label
+                else:
+                    new_idx = len(spk_items)
+                    new_lbl = f"SPEAKER_{new_idx:02d}"
+                    spk_dir = Path(speakers[0].ref_wav_path).parent if speakers and speakers[0].ref_wav_path else Path(".")
+                    ref_24 = resample_mono(sl, sr, 24000)
+                    new_ref_wav = spk_dir / f"ref_{new_lbl}.wav"
+                    if spk_dir.exists():
+                        write_wav_pcm16(new_ref_wav, _normalize_peak(ref_24), 24000)
+                    new_spk = SpeakerRecord(
+                        job_id=seg.job_id,
+                        speaker_label=new_lbl,
+                        display_name=f"Speaker {new_idx + 1}",
+                        ref_wav_path=str(new_ref_wav) if new_ref_wav.exists() else "",
+                        ref_start_sec=round(seg.start_sec, 3),
+                        ref_end_sec=round(seg.end_sec, 3),
+                        snr_db=18.0,
+                        total_speaking_sec=round(max(0.2, seg.end_sec - seg.start_sec), 3),
+                        pitch_median_hz=125.0 if eff_gender == "male" else 220.0,
+                        gender=eff_gender,
+                        embedding=[round(float(v), 5) for v in emb.tolist()],
+                    )
+                    speakers.append(new_spk)
+                    spk_items.append((new_spk, emb))
+                    db.replace_speakers(seg.job_id, list(speakers))
+                    seg.speaker_label = new_lbl
+                seg.gender = eff_gender
+            updates.append((seg.id, seg.speaker_label))
 
         if updates:
             db.bulk_update_segment_speakers(updates)
@@ -314,23 +356,51 @@ class SpeakerBankBuilder:
         analyzed: list[_AnalyzedSegment],
         speakers_dir: Path,
     ) -> tuple[list[SpeakerRecord], list[tuple[str, str]]]:
-        cluster_ids = self._cluster_embeddings([item.embedding for item in analyzed])
-        grouped: dict[int, list[_AnalyzedSegment]] = {}
-        for item, cid in zip(analyzed, cluster_ids):
-            grouped.setdefault(int(cid), []).append(item)
+        """
+        Hard Gender-Partitioned Diarization:
+        Partition verified male & female segments BEFORE clustering so a shouting male and female
+        character can never merge into one SPEAKER_XX ID, while splitting distinct male timbres
+        (young lead vs. heavy baritone) via formant VTL + MFCC distance.
+        """
+        male_items: list[_AnalyzedSegment] = []
+        female_items: list[_AnalyzedSegment] = []
+        for item in analyzed:
+            eff_g = item.gender if item.gender in ("male", "female") else ("female" if item.vtl_hz >= 2120.0 else "male")
+            item.gender = eff_g
+            if eff_g == "female":
+                female_items.append(item)
+            else:
+                male_items.append(item)
+
+        partition_groups: list[tuple[str, list[_AnalyzedSegment]]] = []
+        # Use sharper same-gender distance threshold (<= 0.24) so distinct male timbres split cleanly
+        intra_thresh = min(float(self.settings.speaker_distance_threshold), 0.24)
+        for p_gender, p_items in (("male", male_items), ("female", female_items)):
+            if not p_items:
+                continue
+            cids = self._cluster_embeddings(
+                [it.embedding for it in p_items],
+                threshold_override=intra_thresh,
+            )
+            by_cid: dict[int, list[_AnalyzedSegment]] = {}
+            for it, cid in zip(p_items, cids):
+                by_cid.setdefault(int(cid), []).append(it)
+            for grp in by_cid.values():
+                partition_groups.append((p_gender, grp))
 
         sorted_clusters = sorted(
-            grouped.values(),
-            key=lambda grp: sum(max(0.1, g.segment.end_sec - g.segment.start_sec) for g in grp),
+            partition_groups,
+            key=lambda pg: sum(max(0.1, g.segment.end_sec - g.segment.start_sec) for g in pg[1]),
             reverse=True,
         )[: self.settings.max_speakers]
 
         speaker_records: list[SpeakerRecord] = []
         seg_speaker_updates: list[tuple[str, str]] = []
 
-        for spk_idx, group in enumerate(sorted_clusters):
+        for spk_idx, (canon_gender, group) in enumerate(sorted_clusters):
             label = f"SPEAKER_{spk_idx:02d}"
             for item in group:
+                item.segment.gender = canon_gender
                 seg_speaker_updates.append((item.segment.id, label))
 
             ref_wav, ref_start, ref_end, best_snr = self._build_reference_clip(
@@ -341,16 +411,7 @@ class SpeakerBankBuilder:
 
             total_sec = sum(max(0.0, g.segment.end_sec - g.segment.start_sec) for g in group)
             pitches = [g.pitch_hz for g in group if g.pitch_hz > 50.0]
-            median_pitch = float(np.median(pitches)) if pitches else 0.0
-            # Aggregate formant-aware gender across segments and ref_wav rather than raw pitch alone
-            male_w = sum(max(0.2, g.segment.end_sec - g.segment.start_sec) for g in group if g.gender == "male")
-            female_w = sum(max(0.2, g.segment.end_sec - g.segment.start_sec) for g in group if g.gender == "female")
-            ref_16k = resample_mono(ref_wav, 24000, 16000)
-            ref_gender, ref_conf, _, _ = analyze_gender_and_formants(ref_16k, 16000)
-            if abs(female_w - male_w) > 0.4:
-                cluster_gender = "female" if female_w > male_w else "male"
-            else:
-                cluster_gender = ref_gender if ref_conf >= 0.55 else "male"
+            median_pitch = float(np.median(pitches)) if pitches else (215.0 if canon_gender == "female" else 130.0)
             mean_emb = np.mean(np.stack([g.embedding for g in group], axis=0), axis=0)
             norm = float(np.linalg.norm(mean_emb)) + 1e-9
             mean_emb = (mean_emb / norm).tolist()
@@ -366,7 +427,7 @@ class SpeakerBankBuilder:
                     snr_db=round(best_snr, 2),
                     total_speaking_sec=round(total_sec, 3),
                     pitch_median_hz=round(median_pitch, 2),
-                    gender=cluster_gender,
+                    gender=canon_gender,
                     embedding=[round(float(v), 5) for v in mean_emb],
                 )
             )
@@ -439,14 +500,14 @@ class SpeakerBankBuilder:
         rolloff_idx = int(np.searchsorted(np.cumsum(spec), 0.85 * np.sum(spec)))
         rolloff = (float(freqs[min(rolloff_idx, len(freqs) - 1)]) - 2400.0) / 1500.0
         pitch_feat = (pitch_hz - 160.0) / 55.0 if pitch_hz > 0.0 else 0.0
-        vtl_feat = (vtl_hz - 1960.0) / 320.0
+        vtl_feat = (vtl_hz - 1960.0) / 240.0
 
         emb = np.concatenate(
             [
-                0.60 * mfcc_mean_unit,
-                0.25 * mfcc_std_unit,
+                0.55 * mfcc_mean_unit,
+                0.22 * mfcc_std_unit,
                 np.array(
-                    [0.35 * pitch_feat, 0.55 * vtl_feat, 0.25 * centroid, 0.20 * rolloff],
+                    [0.25 * pitch_feat, 0.75 * vtl_feat, 0.35 * centroid, 0.25 * rolloff],
                     dtype=np.float32,
                 ),
             ]
@@ -522,13 +583,22 @@ class SpeakerBankBuilder:
             noise_rms = max(float(np.percentile(block_rms, 15)), 1e-5)
         return float(np.clip(20.0 * np.log10((dlg_rms + 1e-6) / (noise_rms + 1e-6)), -10.0, 45.0))
 
-    def _cluster_embeddings(self, embeddings: list[np.ndarray]) -> list[int]:
+    def _cluster_embeddings(
+        self,
+        embeddings: list[np.ndarray],
+        threshold_override: float | None = None,
+    ) -> list[int]:
         if len(embeddings) <= 1:
             return [1] * len(embeddings)
         mat = np.stack(embeddings, axis=0)
         # Cosine distance agglomerative clustering
         Z = linkage(mat, method="average", metric="cosine")
-        labels = fcluster(Z, t=self.settings.speaker_distance_threshold, criterion="distance")
+        thresh = (
+            float(threshold_override)
+            if threshold_override is not None
+            else float(self.settings.speaker_distance_threshold)
+        )
+        labels = fcluster(Z, t=thresh, criterion="distance")
         return [int(lbl) for lbl in labels]
 
     @staticmethod
@@ -585,3 +655,74 @@ def _normalize_peak(audio: np.ndarray, target_peak: float = 0.707) -> np.ndarray
     if peak < 1e-6:
         return audio.astype(np.float32)
     return (audio * (target_peak / peak)).astype(np.float32)
+
+
+def partition_speakers_by_gender(
+    segments: list[SegmentRecord],
+    speakers: list[SpeakerRecord],
+    job_id: str,
+) -> tuple[list[SegmentRecord], list[SpeakerRecord]]:
+    """
+    Hard guarantee: verify no `SPEAKER_XX` ID ever holds both male and female segments
+    (e.g., if Gemini Audio returned colliding speaker IDs or clusters merged across pitch).
+    Splits conflicting opposite-gender segments onto dedicated `SPEAKER_XX` labels.
+    """
+    dlg = [s for s in segments if not s.skip_dub and s.segment_type == "dialogue" and s.speaker_label != "LOCKED"]
+    if not dlg:
+        return segments, speakers
+
+    by_lbl_genders: dict[str, dict[str, float]] = {}
+    for seg in dlg:
+        g = seg.gender if seg.gender in ("male", "female") else "male"
+        by_lbl_genders.setdefault(seg.speaker_label, {"male": 0.0, "female": 0.0})
+        by_lbl_genders[seg.speaker_label][g] += max(0.2, float(seg.end_sec) - float(seg.start_sec))
+
+    # Determine dominant gender per existing speaker label
+    dom_gender: dict[str, str] = {}
+    for lbl, weights in by_lbl_genders.items():
+        dom_gender[lbl] = "female" if weights["female"] > weights["male"] else "male"
+
+    existing_nums = []
+    for sp in speakers:
+        if sp.speaker_label.startswith("SPEAKER_"):
+            try:
+                existing_nums.append(int(sp.speaker_label.split("_")[-1]))
+            except ValueError:
+                pass
+    next_num = (max(existing_nums) + 1) if existing_nums else len(speakers)
+    spk_by_lbl = {s.speaker_label: s for s in speakers}
+    split_target_by_pair: dict[tuple[str, str], str] = {}
+
+    for seg in dlg:
+        seg_g = seg.gender if seg.gender in ("male", "female") else dom_gender.get(seg.speaker_label, "male")
+        orig_lbl = seg.speaker_label
+        if dom_gender.get(orig_lbl) != seg_g:
+            pair = (orig_lbl, seg_g)
+            if pair not in split_target_by_pair:
+                # Reuse existing speaker of same target gender ONLY if one matches exact orig_lbl split, else mint new ID
+                new_lbl = f"SPEAKER_{next_num:02d}"
+                next_num += 1
+                split_target_by_pair[pair] = new_lbl
+                if new_lbl not in spk_by_lbl:
+                    base_spk = spk_by_lbl.get(orig_lbl)
+                    new_spk = SpeakerRecord(
+                        job_id=job_id,
+                        speaker_label=new_lbl,
+                        display_name=f"Speaker {next_num}",
+                        ref_wav_path="",
+                        ref_start_sec=round(seg.start_sec, 3),
+                        ref_end_sec=round(seg.end_sec, 3),
+                        snr_db=base_spk.snr_db if base_spk else 18.0,
+                        total_speaking_sec=round(max(0.2, seg.end_sec - seg.start_sec), 3),
+                        pitch_median_hz=220.0 if seg_g == "female" else 130.0,
+                        gender=seg_g,
+                        embedding=list(base_spk.embedding) if base_spk else [],
+                    )
+                    speakers.append(new_spk)
+                    spk_by_lbl[new_lbl] = new_spk
+            seg.speaker_label = split_target_by_pair[pair]
+        # Ensure SpeakerRecord gender stays consistent with its dominant verified gender
+        if seg.speaker_label in spk_by_lbl:
+            spk_by_lbl[seg.speaker_label].gender = seg_g
+
+    return segments, speakers

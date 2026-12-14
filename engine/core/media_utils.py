@@ -262,10 +262,12 @@ def detect_vad_intervals(
     silero_onnx_path: Path | None = None,
     min_speech_sec: float = 0.25,
     min_silence_sec: float = 0.25,
+    onset_threshold: float = 0.32,
 ) -> tuple[list[VadInterval], str]:
     """
     Detect voice activity intervals using Silero VAD ONNX when present,
     or a calibrated multi-band speech-band energy + spectral flatness VAD fallback.
+    Uses lowered onset hysteresis so calm speech after sudden loud SFX peaks is captured cleanly.
 
     Returns (intervals, backend_name).
     """
@@ -282,14 +284,25 @@ def detect_vad_intervals(
     if silero_onnx_path is not None and silero_onnx_path.exists() and ort is not None:
         try:
             intervals = _run_silero_vad_onnx(
-                audio_16k, sr, silero_onnx_path, min_speech_sec, min_silence_sec
+                audio_16k,
+                sr,
+                silero_onnx_path,
+                min_speech_sec,
+                min_silence_sec,
+                onset_threshold=onset_threshold,
             )
             return intervals, "silero_vad_onnx"
         except Exception:
             # Fall back transparently to calibrated DSP VAD if ONNX graph mismatches.
             pass
 
-    intervals = _run_dsp_vad(audio_16k, sr, min_speech_sec, min_silence_sec)
+    intervals = _run_dsp_vad(
+        audio_16k,
+        sr,
+        min_speech_sec,
+        min_silence_sec,
+        onset_threshold=onset_threshold,
+    )
     return intervals, "calibrated_dsp_vad"
 
 
@@ -311,6 +324,7 @@ def _run_silero_vad_onnx(
     onnx_path: Path,
     min_speech_sec: float,
     min_silence_sec: float,
+    onset_threshold: float = 0.32,
 ) -> list[VadInterval]:
     session = _get_silero_session(onnx_path)
     input_names = {inp.name: inp for inp in session.get_inputs()}
@@ -349,7 +363,8 @@ def _run_silero_vad_onnx(
         np.asarray(probs, dtype=np.float32),
         frame_hop_sec=chunk_size / float(sr),
         total_duration_sec=len(audio_16k) / float(sr),
-        threshold=0.38,
+        threshold=onset_threshold,
+        sustain_threshold=max(0.18, onset_threshold - 0.09),
         min_speech_sec=min_speech_sec,
         min_silence_sec=min_silence_sec,
     )
@@ -360,6 +375,7 @@ def _run_dsp_vad(
     sr: int,
     min_speech_sec: float,
     min_silence_sec: float,
+    onset_threshold: float = 0.36,
 ) -> list[VadInterval]:
     total_dur = len(audio_16k) / float(sr)
     if total_dur <= 0.05:
@@ -373,7 +389,7 @@ def _run_dsp_vad(
     hop_len = int(0.010 * sr)    # 10ms
     if len(band) < frame_len:
         rms = float(np.sqrt(np.mean(band * band) + 1e-12))
-        if rms > 0.015:
+        if rms > 0.012:
             return [VadInterval(0.0, round(total_dur, 3), 0.75)]
         return []
 
@@ -386,24 +402,26 @@ def _run_dsp_vad(
     band_ratio = rms_band / (rms_full + 1e-9)
 
     rms_db = 20.0 * np.log10(rms_band + 1e-9)
+    # Local baseline resistance: prevent a short thunder/SFX spike from raising threshold chunk-wide
     noise_floor_db = float(np.percentile(rms_db, 15))
-    peak_db = float(np.percentile(rms_db, 95))
-    dynamic_thresh_db = max(-45.0, min(-22.0, noise_floor_db + max(6.0, 0.35 * (peak_db - noise_floor_db))))
+    peak_db = float(np.percentile(rms_db, 82))
+    dynamic_thresh_db = max(-48.0, min(-26.0, noise_floor_db + max(5.0, 0.30 * (peak_db - noise_floor_db))))
 
-    # Normalize score to [0, 1] probability proxy
-    snr_score = np.clip((rms_db - dynamic_thresh_db + 4.0) / 14.0, 0.0, 1.0)
-    band_gate = np.clip((band_ratio - 0.18) / 0.35, 0.0, 1.0)
+    # Lower post-impact floor: calm speech (>= -38 dB) right after loud SFX bursts stays well above 0.36
+    snr_score = np.clip((rms_db - dynamic_thresh_db + 5.0) / 14.0, 0.0, 1.0)
+    band_gate = np.clip((band_ratio - 0.15) / 0.35, 0.0, 1.0)
     probs = (0.75 * snr_score + 0.25 * band_gate).astype(np.float32)
 
-    # Smooth over 70ms to bridge brief stop consonants without merging real pauses
-    kernel = np.ones(7, dtype=np.float32) / 7.0
+    # Smooth over 50ms to preserve rapid back-and-forth exchanges cleanly
+    kernel = np.ones(5, dtype=np.float32) / 5.0
     probs_smooth = np.convolve(probs, kernel, mode="same")
 
     return _probabilities_to_intervals(
         probs_smooth,
         frame_hop_sec=hop_len / float(sr),
         total_duration_sec=total_dur,
-        threshold=0.42,
+        threshold=min(0.40, onset_threshold + 0.04),
+        sustain_threshold=max(0.24, onset_threshold - 0.08),
         min_speech_sec=min_speech_sec,
         min_silence_sec=min_silence_sec,
     )
@@ -416,17 +434,18 @@ def _probabilities_to_intervals(
     threshold: float,
     min_speech_sec: float,
     min_silence_sec: float,
+    sustain_threshold: float | None = None,
 ) -> list[VadInterval]:
-    active = probs >= threshold
+    sust = threshold if sustain_threshold is None else min(threshold, float(sustain_threshold))
     raw_segments: list[tuple[float, float, float]] = []
 
     in_seg = False
     seg_start_idx = 0
-    for idx, flag in enumerate(active):
-        if flag and not in_seg:
+    for idx, p in enumerate(probs):
+        if not in_seg and p >= threshold:
             in_seg = True
             seg_start_idx = idx
-        elif not flag and in_seg:
+        elif in_seg and p < sust:
             in_seg = False
             s_t = seg_start_idx * frame_hop_sec
             e_t = min(total_duration_sec, idx * frame_hop_sec)
