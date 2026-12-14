@@ -260,14 +260,16 @@ def detect_vad_intervals(
     audio_16k_mono: np.ndarray,
     sample_rate: int = 16000,
     silero_onnx_path: Path | None = None,
-    min_speech_sec: float = 0.25,
-    min_silence_sec: float = 0.25,
-    onset_threshold: float = 0.32,
+    min_speech_sec: float = 0.22,
+    min_silence_sec: float = 0.28,
+    onset_threshold: float = 0.35,
+    speech_pad_sec: float = 0.06,
 ) -> tuple[list[VadInterval], str]:
     """
     Detect voice activity intervals using Silero VAD ONNX when present,
-    or a calibrated multi-band speech-band energy + spectral flatness VAD fallback.
-    Uses lowered onset hysteresis so calm speech after sudden loud SFX peaks is captured cleanly.
+    or a calibrated multi-band spectral-flux + adaptive RMS VAD fallback.
+    Defaults match v2.4 tight Stage 2 sensitivity (threshold=0.35, min_speech=220ms,
+    min_silence=280ms, speech_pad=60ms).
 
     Returns (intervals, backend_name).
     """
@@ -281,19 +283,26 @@ def detect_vad_intervals(
         audio_16k = audio_16k_mono
         sr = sample_rate
 
-    if silero_onnx_path is not None and silero_onnx_path.exists() and ort is not None:
+    cand_onnx = silero_onnx_path
+    if cand_onnx is not None and not cand_onnx.exists():
+        alt_vad = cand_onnx.parent / "vad" / cand_onnx.name
+        if alt_vad.exists():
+            cand_onnx = alt_vad
+
+    if cand_onnx is not None and cand_onnx.exists() and ort is not None:
         try:
             intervals = _run_silero_vad_onnx(
                 audio_16k,
                 sr,
-                silero_onnx_path,
+                cand_onnx,
                 min_speech_sec,
                 min_silence_sec,
                 onset_threshold=onset_threshold,
+                speech_pad_sec=speech_pad_sec,
             )
             return intervals, "silero_vad_onnx"
         except Exception:
-            # Fall back transparently to calibrated DSP VAD if ONNX graph mismatches.
+            # Fall back transparently to calibrated multi-band DSP VAD if ONNX graph mismatches.
             pass
 
     intervals = _run_dsp_vad(
@@ -302,6 +311,7 @@ def detect_vad_intervals(
         min_speech_sec,
         min_silence_sec,
         onset_threshold=onset_threshold,
+        speech_pad_sec=speech_pad_sec,
     )
     return intervals, "calibrated_dsp_vad"
 
@@ -324,7 +334,8 @@ def _run_silero_vad_onnx(
     onnx_path: Path,
     min_speech_sec: float,
     min_silence_sec: float,
-    onset_threshold: float = 0.32,
+    onset_threshold: float = 0.35,
+    speech_pad_sec: float = 0.06,
 ) -> list[VadInterval]:
     session = _get_silero_session(onnx_path)
     input_names = {inp.name: inp for inp in session.get_inputs()}
@@ -367,6 +378,7 @@ def _run_silero_vad_onnx(
         sustain_threshold=max(0.18, onset_threshold - 0.09),
         min_speech_sec=min_speech_sec,
         min_silence_sec=min_silence_sec,
+        speech_pad_sec=speech_pad_sec,
     )
 
 
@@ -375,7 +387,8 @@ def _run_dsp_vad(
     sr: int,
     min_speech_sec: float,
     min_silence_sec: float,
-    onset_threshold: float = 0.36,
+    onset_threshold: float = 0.35,
+    speech_pad_sec: float = 0.06,
 ) -> list[VadInterval]:
     total_dur = len(audio_16k) / float(sr)
     if total_dur <= 0.05:
@@ -401,16 +414,30 @@ def _run_dsp_vad(
     rms_full = np.sqrt(np.mean(raw_frames * raw_frames, axis=1) + 1e-12)
     band_ratio = rms_band / (rms_full + 1e-9)
 
+    # Multi-band spectral flux across vocal formants catches consonant/vowel articulation
+    win = np.hanning(frame_len).astype(np.float32)
+    mag = np.abs(np.fft.rfft(frames * win, axis=1)) + 1e-9
+    freqs = np.fft.rfftfreq(frame_len, d=1.0 / sr)
+    b_lo = np.sum(mag[:, (freqs >= 200.0) & (freqs < 900.0)], axis=1)
+    b_mid = np.sum(mag[:, (freqs >= 900.0) & (freqs < 2400.0)], axis=1)
+    b_hi = np.sum(mag[:, (freqs >= 2400.0) & (freqs <= 3800.0)], axis=1)
+    mb = np.stack([b_lo, b_mid, b_hi], axis=1)
+    mb_norm = mb / (np.linalg.norm(mb, axis=1, keepdims=True) + 1e-8)
+    flux = np.zeros(n_frames, dtype=np.float32)
+    if n_frames > 1:
+        flux[1:] = np.linalg.norm(np.diff(mb_norm, axis=0), axis=1)
+
     rms_db = 20.0 * np.log10(rms_band + 1e-9)
     # Local baseline resistance: prevent a short thunder/SFX spike from raising threshold chunk-wide
     noise_floor_db = float(np.percentile(rms_db, 15))
     peak_db = float(np.percentile(rms_db, 82))
     dynamic_thresh_db = max(-48.0, min(-26.0, noise_floor_db + max(5.0, 0.30 * (peak_db - noise_floor_db))))
 
-    # Lower post-impact floor: calm speech (>= -38 dB) right after loud SFX bursts stays well above 0.36
+    # Lower post-impact floor: calm speech (>= -38 dB) right after loud SFX bursts stays above threshold
     snr_score = np.clip((rms_db - dynamic_thresh_db + 5.0) / 14.0, 0.0, 1.0)
     band_gate = np.clip((band_ratio - 0.15) / 0.35, 0.0, 1.0)
-    probs = (0.75 * snr_score + 0.25 * band_gate).astype(np.float32)
+    flux_score = np.clip((flux - 0.03) / 0.22, 0.0, 1.0)
+    probs = (0.62 * snr_score + 0.23 * band_gate + 0.15 * flux_score).astype(np.float32)
 
     # Smooth over 50ms to preserve rapid back-and-forth exchanges cleanly
     kernel = np.ones(5, dtype=np.float32) / 5.0
@@ -420,10 +447,11 @@ def _run_dsp_vad(
         probs_smooth,
         frame_hop_sec=hop_len / float(sr),
         total_duration_sec=total_dur,
-        threshold=min(0.40, onset_threshold + 0.04),
-        sustain_threshold=max(0.24, onset_threshold - 0.08),
+        threshold=min(0.42, onset_threshold + 0.04),
+        sustain_threshold=max(0.22, onset_threshold - 0.09),
         min_speech_sec=min_speech_sec,
         min_silence_sec=min_silence_sec,
+        speech_pad_sec=speech_pad_sec,
     )
 
 
@@ -435,6 +463,7 @@ def _probabilities_to_intervals(
     min_speech_sec: float,
     min_silence_sec: float,
     sustain_threshold: float | None = None,
+    speech_pad_sec: float = 0.06,
 ) -> list[VadInterval]:
     sust = threshold if sustain_threshold is None else min(threshold, float(sustain_threshold))
     raw_segments: list[tuple[float, float, float]] = []
@@ -473,13 +502,31 @@ def _probabilities_to_intervals(
         else:
             merged.append((s_t, e_t, conf))
 
-    # Filter micro-blips shorter than min_speech_sec
-    return [
-        VadInterval(
-            start_sec=round(s_t, 3),
-            end_sec=round(e_t, 3),
-            confidence=round(conf, 3),
-        )
+    filtered = [
+        (s_t, e_t, conf)
         for s_t, e_t, conf in merged
         if (e_t - s_t) >= min_speech_sec
     ]
+    if not filtered:
+        return []
+
+    # Apply speech_pad_sec cleanly without crossing adjacent segment midpoints
+    pad = max(0.0, float(speech_pad_sec))
+    out: list[VadInterval] = []
+    for idx, (s_t, e_t, conf) in enumerate(filtered):
+        min_s = 0.0 if idx == 0 else max(out[-1].end_sec, 0.5 * (filtered[idx - 1][1] + s_t))
+        max_e = (
+            total_duration_sec
+            if idx + 1 >= len(filtered)
+            else min(total_duration_sec, 0.5 * (e_t + filtered[idx + 1][0]))
+        )
+        ps = max(min_s, s_t - pad)
+        pe = min(max_e, e_t + pad)
+        out.append(
+            VadInterval(
+                start_sec=round(ps, 3),
+                end_sec=round(max(ps, pe), 3),
+                confidence=round(conf, 3),
+            )
+        )
+    return out
