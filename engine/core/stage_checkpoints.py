@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import shutil
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -379,8 +380,18 @@ class StageCheckpointManager:
             if cached is not None and cached.get("source_language_requested", source_language) == source_language:
                 return {**cached, "cache_hit": True, "stage1": st1, "stage2": st2}
 
-        db = DatabaseManager(cdir / "audit.sqlite")
-        job_id = f"ckpt_{vhash}"
+        audit_db_path = cdir / "stage4_audit.db"
+        for stale_suffix in ("", "-wal", "-shm"):
+            stale_p = Path(f"{audit_db_path}{stale_suffix}")
+            if stale_p.exists():
+                try:
+                    stale_p.unlink()
+                except OSError:
+                    pass
+        db = DatabaseManager(audit_db_path)
+        job_id = f"audit_{vhash}_{uuid.uuid4().hex[:8]}"
+        if db.get_job(job_id) is not None:
+            db.delete_job(job_id)
         dur = float(st1["duration_sec"])
         db.create_job(
             JobRecord(
@@ -422,8 +433,13 @@ class StageCheckpointManager:
         segs: list[SegmentRecord] = []
         raw_segs = st2.get("segments") or []
         if raw_segs:
-            for item in raw_segs:
+            for idx, item in enumerate(raw_segs):
                 valid_fields = {f: item[f] for f in SegmentRecord.__dataclass_fields__ if f in item}
+                valid_fields["job_id"] = job_id
+                if not valid_fields.get("id"):
+                    valid_fields["id"] = f"{job_id}_c0000_s{idx:04d}"
+                elif db.get_segment(str(valid_fields["id"])) is not None:
+                    valid_fields["id"] = f"{job_id}_c0000_s{idx:04d}"
                 segs.append(SegmentRecord(**valid_fields))
         else:
             for idx, sp in enumerate(st2.get("speech_segments") or []):

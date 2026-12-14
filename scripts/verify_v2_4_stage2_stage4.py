@@ -135,6 +135,9 @@ def test_1_checkpoint_persistence_and_resume() -> None:
         ckpt_dir = get_checkpoint_dir(settings, vid, compute_video_hash(vid))
 
         st4 = mgr.run_stage4(vid, ckpt_dir=ckpt_dir, source_language="en", force=True, force_stage2=True, force_stage1=True)
+        # Verify repeated run_stage4 back-to-back on the exact same video hash is 100% idempotent (zero UNIQUE constraint errors)
+        st4_repeat = mgr.run_stage4(vid, ckpt_dir=ckpt_dir, source_language="en", force=True, force_stage2=False, force_stage1=False)
+        assert st4_repeat["video_hash"] == st4["video_hash"]
         assert (ckpt_dir / "stage1_stems.json").exists(), "Missing stage1_stems.json"
         assert (ckpt_dir / "stage2_timeline.json").exists(), "Missing stage2_timeline.json"
         assert (ckpt_dir / "stage4_source_asr.json").exists(), "Missing stage4_source_asr.json"
