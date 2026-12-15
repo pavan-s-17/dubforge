@@ -34,6 +34,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from engine.config import DubForgeSettings  # noqa: E402
 from engine.core.emotion_analyzer import analyze_gender_and_formants  # noqa: E402
+from engine.core.license_registry import enrich_actor_bank_manifest  # noqa: E402
 from engine.core.media_utils import read_wav_float32, resample_mono, to_mono  # noqa: E402
 from engine.core.voice_casting import classify_timbre_profile  # noqa: E402
 
@@ -794,7 +795,7 @@ def download_actor_voice_bank(
             entry["emotions"].append(c["emotion"])
 
     manifest = {
-        "version": "2.2",
+        "version": "2.5",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "total_clips": len(deduped),
         "total_artists": len(artists_summary),
@@ -802,6 +803,7 @@ def download_actor_voice_bank(
         "clips": deduped,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    enrich_actor_bank_manifest(manifest_path)
     print(f"=== Indexed {len(deduped)} clips across {len(artists_summary)} artists -> {manifest_path} ===")
     return manifest_path
 

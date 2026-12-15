@@ -109,6 +109,7 @@ class AIStudioSettingsRequest(BaseModel):
     gemini_model: str | None = Field(default=None, max_length=64)
     remote_worker_url: str | None = Field(default=None, max_length=512)
     use_vertexai: bool | None = Field(default=None)
+    commercial_safe_only: bool | None = Field(default=None)
 
 
 class TestAIStudioKeyRequest(BaseModel):
@@ -322,6 +323,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
                 else None
             ),
             use_vertexai=payload.use_vertexai,
+            commercial_safe_only=payload.commercial_safe_only,
         )
         if updated.remote_worker_url:
             settings.remote_worker_url = updated.remote_worker_url
@@ -766,11 +768,21 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             await ws_hub.disconnect(job_id, websocket)
 
     @app.get("/voice-bank/artists")
-    def list_voice_bank_artists(lang: str | None = None) -> dict[str, Any]:
+    def list_voice_bank_artists(
+        lang: str | None = None,
+        commercial_safe_only: bool | None = None,
+    ) -> dict[str, Any]:
         """List indexed studio dubbing artists from `models/actor_voice_bank/actor_bank.json`."""
-        bank = ActorVoiceBank(settings)
+        rt_cfg = load_runtime_settings(settings)
+        eff_commercial = (
+            bool(commercial_safe_only)
+            if commercial_safe_only is not None
+            else bool(rt_cfg.commercial_safe_only)
+        )
+        bank = ActorVoiceBank(settings, commercial_safe_only=eff_commercial)
         return {
-            "artists": bank.list_artists(target_language=lang),
+            "artists": bank.list_artists(target_language=lang, commercial_safe_only=eff_commercial),
+            "commercial_safe_only": eff_commercial,
             "manifest_path": str(bank.manifest_path),
             "available": bank.manifest_path.exists(),
         }

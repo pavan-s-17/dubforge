@@ -24,6 +24,7 @@ src-tauri/gen/
 # Downloaded AI model weights (user/runtime downloaded, never committed)
 models/*
 !models/README.md
+!models/model_registry.json
 *.onnx
 *.bin
 *.safetensors

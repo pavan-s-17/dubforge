@@ -32,6 +32,7 @@ from engine.core.media_utils import (
     to_mono,
 )
 from engine.core.remote_worker import RemoteWorkerClient
+from engine.core.stage3_diarizer import Stage3NeuralDiarizer
 from engine.core.stem_separator import ThreeGateStemSeparator
 from engine.db.database import ChunkRecord, DatabaseManager, JobRecord, SegmentRecord
 from engine.settings_store import load_runtime_settings
@@ -200,6 +201,7 @@ class StageCheckpointManager:
         self.settings = settings
         self.separator = ThreeGateStemSeparator(settings)
         self.asr = ASREngine(settings)
+        self.stage3 = Stage3NeuralDiarizer(settings)
 
     def load_stage1_stems(self, ckpt_dir: Path) -> dict[str, Any] | None:
         data = _read_json_if_valid(ckpt_dir / "stage1_stems.json")
@@ -221,6 +223,9 @@ class StageCheckpointManager:
     def load_stage4_source_asr(self, ckpt_dir: Path) -> dict[str, Any] | None:
         return _read_json_if_valid(ckpt_dir / "stage4_source_asr.json")
 
+    def load_stage3_cast(self, ckpt_dir: Path) -> dict[str, Any] | None:
+        return _read_json_if_valid(ckpt_dir / "stage3_cast.json")
+
     def save_stage1_stems(self, ckpt_dir: Path, payload: dict[str, Any]) -> Path:
         return _write_json_atomic(ckpt_dir / "stage1_stems.json", payload)
 
@@ -229,6 +234,9 @@ class StageCheckpointManager:
 
     def save_stage4_source_asr(self, ckpt_dir: Path, payload: dict[str, Any]) -> Path:
         return _write_json_atomic(ckpt_dir / "stage4_source_asr.json", payload)
+
+    def save_stage3_cast(self, ckpt_dir: Path, payload: dict[str, Any]) -> Path:
+        return _write_json_atomic(ckpt_dir / "stage3_cast.json", payload)
 
     def run_stage1(
         self,
@@ -533,3 +541,55 @@ class StageCheckpointManager:
         }
         self.save_stage4_source_asr(cdir, payload)
         return {**payload, "stage1": st1, "stage2": st2}
+
+    def run_stage3(
+        self,
+        video_path: Path | str,
+        ckpt_dir: Path | None = None,
+        source_language: str = "auto",
+        target_language: str = "hi",
+        commercial_safe_only: bool | None = None,
+        asr_mode: str = "whisper_large_v3",
+        use_t4_worker: bool = False,
+        force: bool = False,
+        force_stage4: bool = False,
+        force_stage2: bool = False,
+        force_stage1: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Run or resume Stage 3 (Neural Speaker Diarization, Cross-Speaker Turn Splitting,
+        Visual Face/Age Casting & Clean Reference WAV Building) cleanly from cached Stage 1/2/4 artifacts.
+        """
+        src = Path(video_path).resolve()
+        vhash = compute_video_hash(src)
+        cdir = ckpt_dir or get_checkpoint_dir(self.settings, src, vhash)
+
+        st4 = self.run_stage4(
+            src,
+            ckpt_dir=cdir,
+            source_language=source_language,
+            asr_mode=asr_mode,
+            use_t4_worker=use_t4_worker,
+            force=force_stage4,
+            force_stage2=force_stage2,
+            force_stage1=force_stage1,
+        )
+        st1 = st4["stage1"]
+        st2 = st4["stage2"]
+
+        if not force and not force_stage4 and not force_stage2 and not force_stage1:
+            cached = self.load_stage3_cast(cdir)
+            if cached is not None:
+                return {**cached, "cache_hit": True, "stage1": st1, "stage2": st2, "stage4": st4}
+
+        payload = self.stage3.run(
+            stage1_stems=st1,
+            stage2_timeline=st2,
+            stage4_source_asr=st4,
+            ckpt_dir=cdir,
+            video_path=src if src.exists() else None,
+            target_language=target_language,
+            commercial_safe_only=commercial_safe_only,
+        )
+        self.save_stage3_cast(cdir, payload)
+        return {**payload, "stage1": st1, "stage2": st2, "stage4": st4}

@@ -1,0 +1,176 @@
+{
+  "version": "2.5",
+  "description": "DubForge canonical SPDX license & commercial-safety governance registry for local/remote AI models.",
+  "models": [
+    {
+      "model_id": "UVR-MDX-NET-Voc_FT.onnx",
+      "stage": "stage1_stem_separation",
+      "license_spdx": "MIT",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Vocal/BGM stem separation via UVR-MDX-NET-Voc_FT (MIT).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "silero_vad_onnx",
+      "stage": "stage2_vad",
+      "license_spdx": "MIT",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Speech activity detection via Silero VAD ONNX (MIT).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "yamnet_onnx",
+      "stage": "stage2_song_lock",
+      "license_spdx": "Apache-2.0",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Audio event and singing classification via YAMNet ONNX (Apache-2.0).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "pyannote/speaker-diarization-community-1",
+      "stage": "stage3_diarization",
+      "license_spdx": "CC-BY-4.0",
+      "commercial_safe": true,
+      "gated_hf": true,
+      "attribution_required": true,
+      "attribution_text": "Speaker diarization powered by pyannote/speaker-diarization-community-1 (CC-BY-4.0).",
+      "commercial_safe_fallback": "offline_spectral_embeddings"
+    },
+    {
+      "model_id": "opencv_yunet_sface",
+      "stage": "stage3_visual_cast",
+      "license_spdx": "MIT / Apache-2.0",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Face detection & clustering via OpenCV Zoo YuNet (MIT) + SFace (Apache-2.0).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "manasdutta04/indic-conformer-600m-multilingual-onnx",
+      "stage": "stage4_indic_asr",
+      "license_spdx": "MIT",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "22-language Indic CTC ASR via IndicConformer-600M-ONNX (MIT).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "faster-whisper-large-v3",
+      "stage": "stage4_global_asr",
+      "license_spdx": "MIT",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Multilingual ASR via faster-whisper CTranslate2 (MIT).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "ai4bharat/IndicTrans2",
+      "stage": "stage5_translation",
+      "license_spdx": "MIT",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Indic cinema translation via AI4Bharat IndicTrans2 (MIT).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "ai4bharat/IndicF5",
+      "stage": "stage6_voice_cloning",
+      "license_spdx": "MIT",
+      "commercial_safe": true,
+      "gated_hf": true,
+      "attribution_required": false,
+      "attribution_text": "Zero-shot Indic emotional voice cloning via AI4Bharat IndicF5 (MIT).",
+      "commercial_safe_fallback": "ai4bharat/indic-parler-tts"
+    },
+    {
+      "model_id": "ai4bharat/indic-parler-tts",
+      "stage": "stage6_emotion_tts",
+      "license_spdx": "Apache-2.0",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Caption-driven Indian prosody synthesis via AI4Bharat Indic-Parler-TTS (Apache-2.0).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "bodhan-ai/indic-speak",
+      "stage": "stage6_commercial_tts",
+      "license_spdx": "Open-Commercial-With-Notice",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": true,
+      "attribution_text": "Synthesized using Bodhan AI Indic-Speak (open commercial license; attribution notice required).",
+      "commercial_safe_fallback": "ai4bharat/indic-parler-tts"
+    },
+    {
+      "model_id": "chatterbox-multilingual",
+      "stage": "stage6_voice_cloning",
+      "license_spdx": "MIT",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Emotional multilingual voice cloning via ResembleAI Chatterbox (MIT).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "musetalk-1.5",
+      "stage": "stage7_lipsync",
+      "license_spdx": "MIT",
+      "commercial_safe": true,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Real-time facial lip-sync via MuseTalk 1.5 (MIT).",
+      "commercial_safe_fallback": null
+    },
+    {
+      "model_id": "insightface_buffalo_l",
+      "stage": "stage3_visual_cast",
+      "license_spdx": "Non-Commercial-Research",
+      "commercial_safe": false,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "InsightFace buffalo_l models are restricted to non-commercial research use only.",
+      "commercial_safe_fallback": "opencv_yunet_sface"
+    },
+    {
+      "model_id": "meta_nllb_200",
+      "stage": "stage5_translation",
+      "license_spdx": "CC-BY-NC-4.0",
+      "commercial_safe": false,
+      "gated_hf": false,
+      "attribution_required": true,
+      "attribution_text": "Meta NLLB-200 is licensed under CC-BY-NC-4.0 (Non-Commercial Only).",
+      "commercial_safe_fallback": "ai4bharat/IndicTrans2"
+    },
+    {
+      "model_id": "edge_tts",
+      "stage": "stage6_fast_cpu_tts",
+      "license_spdx": "Proprietary-Unofficial-Endpoint",
+      "commercial_safe": false,
+      "gated_hf": false,
+      "attribution_required": false,
+      "attribution_text": "Microsoft Edge-TTS relies on an unofficial web endpoint and is excluded in commercial_safe_only mode.",
+      "commercial_safe_fallback": "ai4bharat/indic-parler-tts"
+    },
+    {
+      "model_id": "latentsync_1_5",
+      "stage": "stage7_lipsync",
+      "license_spdx": "OpenRAIL++",
+      "commercial_safe": false,
+      "gated_hf": false,
+      "attribution_required": true,
+      "attribution_text": "ByteDance LatentSync 1.5 requires license review; falls back to MuseTalk 1.5 in commercial_safe_only mode.",
+      "commercial_safe_fallback": "musetalk-1.5"
+    }
+  ]
+}

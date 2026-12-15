@@ -255,6 +255,7 @@ class RuntimeAISettings:
     gemini_model: str = DEFAULT_GEMINI_MODEL
     remote_worker_url: str = ""
     use_vertexai: bool = False
+    commercial_safe_only: bool = False
 
     @property
     def has_api_key(self) -> bool:
@@ -277,6 +278,7 @@ class RuntimeAISettings:
             "available_models": list(AVAILABLE_GEMINI_MODELS),
             "remote_worker_url": self.remote_worker_url,
             "use_vertexai": bool(self.use_vertexai),
+            "commercial_safe_only": bool(self.commercial_safe_only),
         }
 
 
@@ -305,6 +307,7 @@ def load_runtime_settings(settings: DubForgeSettings) -> RuntimeAISettings:
         gemini_model=model,
         remote_worker_url=remote_url,
         use_vertexai=bool(raw.get("use_vertexai", False)),
+        commercial_safe_only=bool(raw.get("commercial_safe_only", False)),
     )
 
 
@@ -316,6 +319,7 @@ def save_runtime_settings(
     gemini_model: str | None = None,
     remote_worker_url: str | None = None,
     use_vertexai: bool | None = None,
+    commercial_safe_only: bool | None = None,
 ) -> RuntimeAISettings:
     """Persist runtime AI Studio / Vertex Express and T4 worker preferences into workspace/settings.json."""
     settings.ensure_directories()
@@ -337,6 +341,8 @@ def save_runtime_settings(
         current.remote_worker_url = remote_worker_url.strip()
     if use_vertexai is not None:
         current.use_vertexai = bool(use_vertexai)
+    if commercial_safe_only is not None:
+        current.commercial_safe_only = bool(commercial_safe_only)
 
     path = settings_json_path(settings)
     with _SETTINGS_LOCK:

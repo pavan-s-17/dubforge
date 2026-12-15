@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from engine.config import DubForgeSettings
+from engine.core.license_registry import classify_dataset_license, estimate_age_band
 from engine.db.database import SegmentRecord, SpeakerRecord
+from engine.settings_store import load_runtime_settings
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,10 @@ class VoiceBankClip:
     duration_s: float
     wav_path: str
     ref_transcript: str = ""
+    license_spdx: str = "Unknown"
+    commercial_safe: bool = True
+    age_band: str = "young_adult"
+    attribution_text: str = ""
 
     def resolved_path(self, repo_root: Path) -> Path:
         p = Path(self.wav_path)
@@ -98,6 +104,10 @@ class DubbingArtistProfile:
     timbre_profile: str
     median_f0_hz: float
     formant_vtl_hz: float
+    license_spdx: str = "Unknown"
+    commercial_safe: bool = True
+    age_band: str = "young_adult"
+    attribution_text: str = ""
     clips: list[VoiceBankClip] = field(default_factory=list)
 
     @property
@@ -139,10 +149,25 @@ class ActorVoiceBank:
     _CACHE_LOCK = threading.Lock()
     _CACHE: dict[tuple[str, float], tuple[list[VoiceBankClip], dict[str, DubbingArtistProfile]]] = {}
 
-    def __init__(self, settings: DubForgeSettings) -> None:
+    def __init__(
+        self,
+        settings: DubForgeSettings,
+        commercial_safe_only: bool | None = None,
+    ) -> None:
         self.settings = settings
+        self._explicit_commercial_safe_only = commercial_safe_only
         self.bank_dir = settings.models_dir / "actor_voice_bank"
         self.manifest_path = self.bank_dir / "actor_bank.json"
+
+    def _effective_commercial_safe_only(self, override: bool | None = None) -> bool:
+        if override is not None:
+            return bool(override)
+        if self._explicit_commercial_safe_only is not None:
+            return bool(self._explicit_commercial_safe_only)
+        try:
+            return bool(load_runtime_settings(self.settings).commercial_safe_only)
+        except Exception:
+            return False
 
     def is_ready(self) -> bool:
         return self.manifest_path.exists() and self.manifest_path.stat().st_size > 20
@@ -169,21 +194,47 @@ class ActorVoiceBank:
                 if not isinstance(entry, dict):
                     continue
                 try:
+                    ds_src = str(entry.get("dataset_source") or "public")
+                    lic_info = classify_dataset_license(ds_src)
+                    comm_safe = (
+                        bool(entry["commercial_safe"])
+                        if "commercial_safe" in entry
+                        else bool(lic_info.commercial_safe)
+                    )
+                    lic_spdx = str(entry.get("license_spdx") or lic_info.license_spdx)
+                    attr_txt = str(entry.get("attribution_text") or lic_info.attribution_text)
+                    t_prof = str(entry.get("timbre_profile") or "young_lead")
+                    f0_val = float(entry.get("median_f0_hz") or 140.0)
+                    vtl_val = float(entry.get("formant_vtl_hz") or 1950.0)
+                    g_val = str(entry.get("gender") or "male").lower()
+                    age_b = str(
+                        entry.get("age_band")
+                        or estimate_age_band(
+                            timbre_profile=t_prof,
+                            median_f0_hz=f0_val,
+                            formant_vtl_hz=vtl_val,
+                            gender=g_val,
+                        )
+                    )
                     clip = VoiceBankClip(
                         clip_id=str(entry["clip_id"]),
                         artist_id=str(entry["artist_id"]),
                         display_name=str(entry.get("display_name") or entry["artist_id"]),
-                        dataset_source=str(entry.get("dataset_source") or "public"),
+                        dataset_source=ds_src,
                         language=str(entry.get("language") or "en").lower()[:2],
-                        gender=str(entry.get("gender") or "male").lower(),
-                        timbre_profile=str(entry.get("timbre_profile") or "young_lead"),
+                        gender=g_val,
+                        timbre_profile=t_prof,
                         emotion=str(entry.get("emotion") or "neutral").lower(),
-                        median_f0_hz=float(entry.get("median_f0_hz") or 140.0),
-                        formant_vtl_hz=float(entry.get("formant_vtl_hz") or 1950.0),
+                        median_f0_hz=f0_val,
+                        formant_vtl_hz=vtl_val,
                         rms_db=float(entry.get("rms_db") or -18.0),
                         duration_s=float(entry.get("duration_s") or 4.0),
                         wav_path=str(entry["wav_path"]),
                         ref_transcript=str(entry.get("ref_transcript") or ""),
+                        license_spdx=lic_spdx,
+                        commercial_safe=comm_safe,
+                        age_band=age_b,
+                        attribution_text=attr_txt,
                     )
                 except KeyError:
                     continue
@@ -203,15 +254,20 @@ class ActorVoiceBank:
                 first = aclips[0]
                 med_f0 = f0s[len(f0s) // 2] if f0s else first.median_f0_hz
                 med_vtl = vtls[len(vtls) // 2] if vtls else first.formant_vtl_hz
+                t_prof = first.timbre_profile or classify_timbre_profile(first.gender, med_f0, med_vtl)
                 artists[aid] = DubbingArtistProfile(
                     artist_id=aid,
                     display_name=first.display_name,
                     dataset_source=first.dataset_source,
                     language=first.language,
                     gender=first.gender,
-                    timbre_profile=first.timbre_profile or classify_timbre_profile(first.gender, med_f0, med_vtl),
+                    timbre_profile=t_prof,
                     median_f0_hz=round(med_f0, 2),
                     formant_vtl_hz=round(med_vtl, 2),
+                    license_spdx=first.license_spdx,
+                    commercial_safe=all(c.commercial_safe for c in aclips),
+                    age_band=first.age_band or estimate_age_band(t_prof, med_f0, med_vtl, first.gender),
+                    attribution_text=first.attribution_text,
                     clips=aclips,
                 )
 
@@ -223,24 +279,46 @@ class ActorVoiceBank:
         """Resolve absolute filesystem Path for a `VoiceBankClip` WAV."""
         return clip.resolved_path(self.settings.repo_root)
 
-    def get_clip(self, clip_id: str) -> VoiceBankClip | None:
+    def get_clip(
+        self,
+        clip_id: str,
+        *,
+        commercial_safe_only: bool | None = None,
+    ) -> VoiceBankClip | None:
         clips, _ = self._load()
-        return next((c for c in clips if c.clip_id == clip_id), None)
+        enforce = self._effective_commercial_safe_only(commercial_safe_only)
+        clip = next((c for c in clips if c.clip_id == clip_id), None)
+        if clip is not None and enforce and not clip.commercial_safe:
+            return None
+        return clip
 
-    def get_artist(self, artist_id: str) -> DubbingArtistProfile | None:
+    def get_artist(
+        self,
+        artist_id: str,
+        *,
+        commercial_safe_only: bool | None = None,
+    ) -> DubbingArtistProfile | None:
         _, artists = self._load()
-        return artists.get(artist_id)
+        enforce = self._effective_commercial_safe_only(commercial_safe_only)
+        art = artists.get(artist_id)
+        if art is not None and enforce and not art.commercial_safe:
+            return None
+        return art
 
     def list_artists(
         self,
         *,
         target_language: str | None = None,
         gender: str | None = None,
+        commercial_safe_only: bool | None = None,
     ) -> list[dict[str, Any]]:
         _, artists = self._load()
+        enforce = self._effective_commercial_safe_only(commercial_safe_only)
         short_lang = (target_language or "").strip().lower()[:2]
         out: list[dict[str, Any]] = []
         for prof in artists.values():
+            if enforce and not prof.commercial_safe:
+                continue
             if gender in ("male", "female") and prof.gender != gender:
                 continue
             prev = prof.preview_clip
@@ -252,6 +330,10 @@ class ActorVoiceBank:
                     "language": prof.language,
                     "gender": prof.gender,
                     "timbre_profile": prof.timbre_profile,
+                    "age_band": prof.age_band,
+                    "license_spdx": prof.license_spdx,
+                    "commercial_safe": prof.commercial_safe,
+                    "attribution_text": prof.attribution_text,
                     "emotions": prof.emotions,
                     "median_f0_hz": prof.median_f0_hz,
                     "formant_vtl_hz": prof.formant_vtl_hz,
@@ -280,22 +362,32 @@ class ActorVoiceBank:
         target_language: str = "hi",
         speaker_index: int = 0,
         used_artist_ids: set[str] | None = None,
+        age_band: str | None = None,
+        timbre_profile: str | None = None,
+        commercial_safe_only: bool | None = None,
     ) -> DubbingArtistProfile | None:
         """
         Deterministically match a screen character to the closest acoustic studio dubbing
-        artist of verified `gender` + `timbre_profile` in `actor_bank.json`.
+        artist of verified `gender` + `age_band` + `timbre_profile` in `actor_bank.json`,
+        strictly honoring `commercial_safe_only`.
         """
         _, artists = self._load()
         if not artists:
             return None
+        enforce = self._effective_commercial_safe_only(commercial_safe_only)
+        eff_artists = [a for a in artists.values() if not (enforce and not a.commercial_safe)]
+        if not eff_artists:
+            return None
+
         eff_gender = gender if gender in ("male", "female") else "male"
         short_lang = (target_language or "hi").strip().lower()[:2]
-        target_timbre = classify_timbre_profile(eff_gender, median_f0_hz, formant_vtl_hz)
+        target_timbre = timbre_profile or classify_timbre_profile(eff_gender, median_f0_hz, formant_vtl_hz)
+        target_age = age_band or estimate_age_band(target_timbre, median_f0_hz, formant_vtl_hz, eff_gender)
 
         # Strict gender lock first: NEVER cast female voice to a verified male character!
-        gender_pool = [a for a in artists.values() if a.gender == eff_gender]
+        gender_pool = [a for a in eff_artists if a.gender == eff_gender]
         if not gender_pool:
-            gender_pool = list(artists.values())
+            gender_pool = eff_artists
 
         def _score(artist: DubbingArtistProfile) -> tuple[float, str]:
             cost = 0.0
@@ -304,9 +396,12 @@ class ActorVoiceBank:
                 cost += 2.2 if artist.language in ("hi", "te", "kn", "ta") else 4.0
             if artist.timbre_profile != target_timbre:
                 cost += 1.6
+            if target_age and artist.age_band != target_age:
+                # Strongly penalize pairing a young lead with a senior/baritone artist or vice versa
+                cost += 3.2 if {artist.age_band, target_age} == {"young_adult", "senior"} else 1.8
             if used_artist_ids and artist.artist_id in used_artist_ids:
                 # Encourage distinct artists for multi-character dialogues
-                cost += 1.4
+                cost += 10.0
             f0_ref = median_f0_hz if median_f0_hz > 50 else (205.0 if eff_gender == "female" else 130.0)
             vtl_ref = formant_vtl_hz if formant_vtl_hz > 500 else (2350.0 if eff_gender == "female" else 1920.0)
             cost += abs(artist.median_f0_hz - f0_ref) / 85.0
@@ -326,37 +421,35 @@ class ActorVoiceBank:
         emotion: str,
         target_language: str = "hi",
         prefer_gender: str | None = None,
+        commercial_safe_only: bool | None = None,
     ) -> VoiceBankClip | None:
         """
         Fetch this locked artist's reference WAV matching the scene's emotion
         (switching cleanly from shouting/angry clips to soft/romantic clips while keeping voice identity).
         """
         clips, artists = self._load()
+        enforce = self._effective_commercial_safe_only(commercial_safe_only)
         prof = artists.get(artist_id)
-        if prof is None:
-            return None
+        if prof is not None and not (enforce and not prof.commercial_safe):
+            valid_prof_clips = [c for c in prof.clips if not (enforce and not c.commercial_safe)]
+            order = EMOTION_FALLBACK_MAP.get((emotion or "neutral").lower(), ("neutral", "tense", "angry"))
+            short_lang = (target_language or "hi").strip().lower()[:2]
 
-        order = EMOTION_FALLBACK_MAP.get((emotion or "neutral").lower(), ("neutral", "tense", "angry"))
-        short_lang = (target_language or "hi").strip().lower()[:2]
+            for em in order:
+                cands = [c for c in valid_prof_clips if c.emotion == em]
+                if cands:
+                    same_lang = [c for c in cands if c.language == short_lang]
+                    return same_lang[0] if same_lang else cands[0]
 
-        # 1. Search within locked artist's own clips in emotion preference order
-        for em in order:
-            cands = [c for c in prof.clips if c.emotion == em]
-            if cands:
-                # Prefer target language if artist recorded multiple
-                same_lang = [c for c in cands if c.language == short_lang]
-                return same_lang[0] if same_lang else cands[0]
+            if valid_prof_clips:
+                return valid_prof_clips[0]
 
-        # 2. If requested artist only had neutral clip for intense emotion, check exact same gender+emotion if needed?
-        # Keep the locked artist's primary clip so character timbre remains 100% consistent across scenes!
-        if prof.clips:
-            return prof.clips[0]
-
+        safe_clips = [c for c in clips if not (enforce and not c.commercial_safe)]
         if prefer_gender in ("male", "female"):
-            for c in clips:
+            for c in safe_clips:
                 if c.gender == prefer_gender:
                     return c
-        return clips[0] if clips else None
+        return safe_clips[0] if safe_clips else None
 
     def cast_speakers_for_job(
         self,
@@ -364,6 +457,7 @@ class ActorVoiceBank:
         segments: Sequence[SegmentRecord],
         target_language: str,
         casting_mode: str = "actor_clone",
+        commercial_safe_only: bool | None = None,
     ) -> list[SpeakerRecord]:
         """
         Compute canonical character gender + timbre_profile from dialogue segments and
@@ -406,7 +500,10 @@ class ActorVoiceBank:
                 spk.casting_artist_name = spk.casting_artist_name or "On-Screen Actor Clone"
                 continue
             if spk.casting_artist_id and spk.casting_artist_id != "actor_clone":
-                art = self.get_artist(spk.casting_artist_id)
+                art = self.get_artist(
+                    spk.casting_artist_id,
+                    commercial_safe_only=commercial_safe_only,
+                )
                 if art is not None and art.gender == canon_gender:
                     spk.casting_mode = "dubbing_artist_bank"
                     spk.casting_artist_name = art.display_name
@@ -422,6 +519,8 @@ class ActorVoiceBank:
                     target_language=target_language,
                     speaker_index=idx,
                     used_artist_ids=used_artists,
+                    timbre_profile=timbre,
+                    commercial_safe_only=commercial_safe_only,
                 )
                 if matched is not None:
                     spk.casting_mode = "dubbing_artist_bank"
