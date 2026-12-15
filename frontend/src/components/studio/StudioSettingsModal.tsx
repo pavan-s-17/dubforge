@@ -51,6 +51,7 @@ export function StudioSettingsModal({
   const [polishEnabled, setPolishEnabled] = useState(initialSettings.ai_studio_polish);
   const [geminiModel, setGeminiModel] = useState(initialSettings.gemini_model || "gemini-3.8-flash");
   const [workerInput, setWorkerInput] = useState(remoteWorkerUrl);
+  const [commercialSafeOnly, setCommercialSafeOnly] = useState(Boolean(initialSettings.commercial_safe_only));
 
   const [saving, setSaving] = useState(false);
   const [testingKey, setTestingKey] = useState(false);
@@ -91,6 +92,7 @@ export function StudioSettingsModal({
     setPolishEnabled(initialSettings.ai_studio_polish);
     setGeminiModel(initialSettings.gemini_model || "gemini-3.8-flash");
     setWorkerInput(remoteWorkerUrl || initialSettings.remote_worker_url || "");
+    setCommercialSafeOnly(Boolean(initialSettings.commercial_safe_only));
     setLiveModels(
       initialSettings.available_models?.length > 0
         ? initialSettings.available_models
@@ -148,11 +150,12 @@ export function StudioSettingsModal({
       setWorkerStatus({ ok: false, msg: "Start the Python sidecar before probing the T4 worker." });
       return;
     }
-    const target = workerInput.trim();
+    const target = workerInput.trim().replace(/[|/]+$/g, "");
     if (!target) {
       setWorkerStatus({ ok: false, msg: "Enter your Kaggle / Colab Cloudflare tunnel URL first." });
       return;
     }
+    setWorkerInput(target);
     setTestingWorker(true);
     setWorkerStatus(null);
     try {
@@ -175,7 +178,9 @@ export function StudioSettingsModal({
 
   const handleSave = async () => {
     setSaveError(null);
-    onRemoteWorkerUrlChange(workerInput.trim());
+    const cleanedWorker = workerInput.trim().replace(/[|/]+$/g, "");
+    setWorkerInput(cleanedWorker);
+    onRemoteWorkerUrlChange(cleanedWorker);
     if (!sidecarOnline) {
       onClose();
       return;
@@ -192,7 +197,8 @@ export function StudioSettingsModal({
         ...(testedVertexAi !== null ? { use_vertexai: testedVertexAi } : {}),
         ai_studio_polish: polishEnabled,
         gemini_model: geminiModel,
-        remote_worker_url: workerInput.trim(),
+        remote_worker_url: cleanedWorker,
+        commercial_safe_only: commercialSafeOnly,
       });
       onSaved(updated);
       onClose();
@@ -384,6 +390,39 @@ export function StudioSettingsModal({
                   <span className="break-words whitespace-normal">{keyStatus.msg}</span>
                 </div>
               )}
+            </div>
+          </section>
+
+          {/* Commercial-Safe License Governance Toggle */}
+          <section className="rounded-[4px] border border-[#242933] bg-[#0B0D10] p-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#4EDEA3]" />
+                  <h3 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[#E1E2EB]">
+                    Commercial-Safe Only (Strict License Filter)
+                  </h3>
+                </div>
+                <p className="mt-1 text-[11px] text-[#94A3B8] leading-relaxed">
+                  Excludes Non-Commercial datasets and models (<span className="font-mono text-[#E1E2EB]">RAVDESS</span>,{" "}
+                  <span className="font-mono text-[#E1E2EB]">Expresso</span>, <span className="font-mono text-[#E1E2EB]">NLLB-200</span>,{" "}
+                  <span className="font-mono text-[#E1E2EB]">Edge-TTS</span>) across Translation, Artist Bank, and Stage 6 TTS.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={commercialSafeOnly}
+                onClick={() => setCommercialSafeOnly((prev) => !prev)}
+                className={cn(
+                  "shrink-0 rounded-[4px] border px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.04em] transition-colors cursor-pointer",
+                  commercialSafeOnly
+                    ? "border-[#10B981]/60 bg-[#10B981]/20 text-[#4EDEA3]"
+                    : "border-[#242933] bg-[#181C24] text-[#94A3B8] hover:text-[#E1E2EB]"
+                )}
+              >
+                {commercialSafeOnly ? "Safe Only: ON" : "Safe Only: OFF"}
+              </button>
             </div>
           </section>
 

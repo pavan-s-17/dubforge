@@ -31,6 +31,8 @@ const EMOTION_OPTIONS: Array<{ value: string; label: string; pillClass: string }
   { value: "romantic", label: "Romantic", pillClass: "border-[#EC4899]/60 bg-[#EC4899]/20 text-[#F9A8D4]" },
   { value: "pleading", label: "Pleading", pillClass: "border-[#EC4899]/50 bg-[#EC4899]/15 text-[#FBCFE8]" },
   { value: "playful", label: "Playful", pillClass: "border-[#06B6D4]/60 bg-[#06B6D4]/20 text-[#4CD7F6]" },
+  { value: "happy", label: "Happy", pillClass: "border-[#10B981]/60 bg-[#10B981]/20 text-[#4EDEA3]" },
+  { value: "surprised", label: "Surprised", pillClass: "border-[#8B5CF6]/60 bg-[#8B5CF6]/20 text-[#C4B5FD]" },
   { value: "tense", label: "Tense", pillClass: "border-[#F59E0B]/60 bg-[#F59E0B]/20 text-[#FFB95F]" },
   { value: "sarcastic", label: "Sarcastic", pillClass: "border-[#F59E0B]/50 bg-[#F59E0B]/15 text-[#FCD34D]" },
   { value: "neutral", label: "Neutral", pillClass: "border-[#242933] bg-[#181C24] text-[#94A3B8]" },

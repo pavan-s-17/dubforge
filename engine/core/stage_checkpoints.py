@@ -17,7 +17,7 @@ import shutil
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -34,6 +34,9 @@ from engine.core.media_utils import (
 from engine.core.remote_worker import RemoteWorkerClient
 from engine.core.stage3_diarizer import Stage3NeuralDiarizer
 from engine.core.stem_separator import ThreeGateStemSeparator
+from engine.core.translator import IsochronousTranslator
+from engine.core.voice_casting import ActorVoiceBank
+from engine.core.voice_cloner import VoiceCloner
 from engine.db.database import ChunkRecord, DatabaseManager, JobRecord, SegmentRecord
 from engine.settings_store import load_runtime_settings
 
@@ -202,6 +205,7 @@ class StageCheckpointManager:
         self.separator = ThreeGateStemSeparator(settings)
         self.asr = ASREngine(settings)
         self.stage3 = Stage3NeuralDiarizer(settings)
+        self.translator = IsochronousTranslator(settings)
 
     def load_stage1_stems(self, ckpt_dir: Path) -> dict[str, Any] | None:
         data = _read_json_if_valid(ckpt_dir / "stage1_stems.json")
@@ -226,6 +230,35 @@ class StageCheckpointManager:
     def load_stage3_cast(self, ckpt_dir: Path) -> dict[str, Any] | None:
         return _read_json_if_valid(ckpt_dir / "stage3_cast.json")
 
+    def load_stage5_target(self, ckpt_dir: Path, target_lang: str) -> dict[str, Any] | None:
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        return _read_json_if_valid(ckpt_dir / f"stage5_target_{tgt}.json")
+
+    def load_stage6_synth(self, ckpt_dir: Path, target_lang: str) -> dict[str, Any] | None:
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        data = _read_json_if_valid(ckpt_dir / f"stage6_synth_{tgt}.json")
+        if data is None:
+            return None
+        clips = data.get("clips") or []
+        if not clips:
+            return None
+        for c in clips:
+            p = Path(str(c.get("wav_path") or ""))
+            if not p.exists() or p.stat().st_size <= 44:
+                return None
+        return data
+
+    def load_stage7_mix(self, ckpt_dir: Path, target_lang: str) -> dict[str, Any] | None:
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        data = _read_json_if_valid(ckpt_dir / f"stage7_mix_{tgt}.json")
+        if data is None:
+            return None
+        for key in ("master_mp4_path", "master_wav_path"):
+            p = Path(str(data.get(key) or ""))
+            if not p.exists() or p.stat().st_size <= 44:
+                return None
+        return data
+
     def save_stage1_stems(self, ckpt_dir: Path, payload: dict[str, Any]) -> Path:
         return _write_json_atomic(ckpt_dir / "stage1_stems.json", payload)
 
@@ -237,6 +270,18 @@ class StageCheckpointManager:
 
     def save_stage3_cast(self, ckpt_dir: Path, payload: dict[str, Any]) -> Path:
         return _write_json_atomic(ckpt_dir / "stage3_cast.json", payload)
+
+    def save_stage5_target(self, ckpt_dir: Path, target_lang: str, payload: dict[str, Any]) -> Path:
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        return _write_json_atomic(ckpt_dir / f"stage5_target_{tgt}.json", payload)
+
+    def save_stage6_synth(self, ckpt_dir: Path, target_lang: str, payload: dict[str, Any]) -> Path:
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        return _write_json_atomic(ckpt_dir / f"stage6_synth_{tgt}.json", payload)
+
+    def save_stage7_mix(self, ckpt_dir: Path, target_lang: str, payload: dict[str, Any]) -> Path:
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        return _write_json_atomic(ckpt_dir / f"stage7_mix_{tgt}.json", payload)
 
     def run_stage1(
         self,
@@ -373,6 +418,7 @@ class StageCheckpointManager:
         asr_mode: str = "whisper_large_v3",
         use_t4_worker: bool = False,
         verify_with_gemini: bool = False,
+        dub_only_source_lang: bool = True,
         force: bool = False,
         force_stage2: bool = False,
         force_stage1: bool = False,
@@ -386,9 +432,17 @@ class StageCheckpointManager:
         st1 = st2["stage1"]
 
         eff_asr_mode = "gemini_cinema" if verify_with_gemini else asr_mode
+        eff_dub_only = bool(dub_only_source_lang) and (source_language not in ("", "auto", None))
         if not force and not force_stage2 and not force_stage1:
             cached = self.load_stage4_source_asr(cdir)
-            if cached is not None and cached.get("source_language_requested", source_language) == source_language:
+            if (
+                cached is not None
+                and cached.get("source_language_requested", source_language) == source_language
+                and (
+                    "dub_only_source_lang" not in cached
+                    or bool(cached.get("dub_only_source_lang")) == eff_dub_only
+                )
+            ):
                 return {**cached, "cache_hit": True, "stage1": st1, "stage2": st2}
 
         audit_db_path = cdir / "stage4_audit.db"
@@ -496,20 +550,27 @@ class StageCheckpointManager:
             target_language=target_lang,
             db=db,
             job_workspace=cdir,
-            dub_only_source_lang=(source_language not in ("", "auto", None)),
+            dub_only_source_lang=eff_dub_only,
             asr_mode=eff_asr_mode,
             remote_worker_url=remote_url,
         )
+
+        updated_segs = db.get_segments(job_id, chunk_index=0)
+        locked_secondary = [
+            s.to_dict()
+            for s in updated_segs
+            if s.skip_dub and s.lock_reason == "secondary_language_locked"
+        ]
+        locked_ids = {s.id for s in updated_segs if s.skip_dub}
 
         raw_map = getattr(asr_res, "raw_segment_metrics", None) or asr_res.segment_metrics
         ordered_metrics: list[dict[str, Any]] = []
         if raw_map:
             ordered_metrics = sorted(
-                (dict(m) for m in raw_map.values()),
+                (dict(m) for m in raw_map.values() if str(m.get("id") or "") not in locked_ids),
                 key=lambda x: (float(x.get("start_s", 0.0)), float(x.get("end_s", 0.0))),
             )
         else:
-            updated_segs = db.get_segments(job_id, chunk_index=0)
             for s in updated_segs:
                 if s.skip_dub or s.segment_type != "dialogue":
                     continue
@@ -534,9 +595,11 @@ class StageCheckpointManager:
         payload = {
             "video_hash": vhash,
             "source_language_requested": source_language,
+            "dub_only_source_lang": eff_dub_only,
             "source_language": asr_res.detected_language,
             "asr_backend": asr_res.backend,
             "segments": ordered_metrics,
+            "locked_secondary_segments": locked_secondary,
             "cache_hit": False,
         }
         self.save_stage4_source_asr(cdir, payload)
@@ -551,6 +614,7 @@ class StageCheckpointManager:
         commercial_safe_only: bool | None = None,
         asr_mode: str = "whisper_large_v3",
         use_t4_worker: bool = False,
+        dub_only_source_lang: bool = True,
         force: bool = False,
         force_stage4: bool = False,
         force_stage2: bool = False,
@@ -570,6 +634,7 @@ class StageCheckpointManager:
             source_language=source_language,
             asr_mode=asr_mode,
             use_t4_worker=use_t4_worker,
+            dub_only_source_lang=dub_only_source_lang,
             force=force_stage4,
             force_stage2=force_stage2,
             force_stage1=force_stage1,
@@ -593,3 +658,275 @@ class StageCheckpointManager:
         )
         self.save_stage3_cast(cdir, payload)
         return {**payload, "stage1": st1, "stage2": st2, "stage4": st4}
+
+    @staticmethod
+    def _retarget_cast_view(
+        settings: DubForgeSettings,
+        st3: dict[str, Any],
+        target_lang: str,
+        commercial_safe_only: bool,
+    ) -> dict[str, Any]:
+        """Adapt cached Stage 3 character artist locks cleanly when target language or safe filter changes."""
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        if (
+            str(st3.get("target_language") or "")[:2].lower() == tgt
+            and bool(st3.get("commercial_safe_only", False)) == bool(commercial_safe_only)
+        ):
+            return st3
+        bank = ActorVoiceBank(settings, commercial_safe_only=commercial_safe_only)
+        used: set[str] = set()
+        new_chars: list[dict[str, Any]] = []
+        for idx, ch in enumerate(st3.get("characters") or []):
+            c_copy = dict(ch)
+            matched = bank.match_artist_for_character(
+                gender=str(c_copy.get("gender") or "male"),
+                median_f0_hz=float(c_copy.get("median_f0_hz") or 140.0),
+                formant_vtl_hz=float(c_copy.get("vtl_formant_hz") or 1950.0),
+                target_language=tgt,
+                speaker_index=idx,
+                used_artist_ids=used,
+                age_band=str(c_copy.get("age_band") or "young_adult"),
+                timbre_profile=str(c_copy.get("timbre_profile") or "young_lead"),
+                commercial_safe_only=commercial_safe_only,
+            )
+            if matched is not None:
+                used.add(matched.artist_id)
+                c_copy["locked_artist_id"] = matched.artist_id
+                c_copy["locked_artist_name"] = matched.display_name
+                c_copy["locked_artist_commercial_safe"] = bool(matched.commercial_safe)
+            else:
+                c_copy["locked_artist_id"] = None
+                c_copy["locked_artist_name"] = "On-Screen Actor Clone"
+                c_copy["locked_artist_commercial_safe"] = True
+            new_chars.append(c_copy)
+        return {**st3, "target_language": tgt, "commercial_safe_only": commercial_safe_only, "characters": new_chars}
+
+    def run_stage5(
+        self,
+        video_path: Path | str,
+        source_lang: str = "auto",
+        target_lang: str = "hi",
+        polish: bool = True,
+        commercial_safe_only: bool | None = None,
+        ckpt_dir: Path | None = None,
+        asr_mode: str = "whisper_large_v3",
+        use_t4_worker: bool = False,
+        dub_only_source_lang: bool = True,
+        gemini_api_key: str | None = None,
+        gemini_model: str | None = None,
+        force: bool = False,
+        force_stage3: bool = False,
+        force_stage4: bool = False,
+        force_stage2: bool = False,
+        force_stage1: bool = False,
+    ) -> dict[str, Any]:
+        """Run or resume Stage 5 (`stage5_target_<target_lang>.json`) reusing cached Stages 1-4."""
+        src = Path(video_path).resolve()
+        vhash = compute_video_hash(src)
+        cdir = ckpt_dir or get_checkpoint_dir(self.settings, src, vhash)
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        eff_comm_safe = (
+            bool(commercial_safe_only)
+            if commercial_safe_only is not None
+            else bool(load_runtime_settings(self.settings).commercial_safe_only)
+        )
+
+        st3 = self.run_stage3(
+            src,
+            ckpt_dir=cdir,
+            source_language=source_lang,
+            target_language=tgt,
+            commercial_safe_only=eff_comm_safe,
+            asr_mode=asr_mode,
+            use_t4_worker=use_t4_worker,
+            dub_only_source_lang=dub_only_source_lang,
+            force=force_stage3,
+            force_stage4=force_stage4,
+            force_stage2=force_stage2,
+            force_stage1=force_stage1,
+        )
+        st1 = st3["stage1"]
+        st2 = st3["stage2"]
+        st4 = st3["stage4"]
+
+        if not force and not force_stage3 and not force_stage4 and not force_stage2 and not force_stage1:
+            cached = self.load_stage5_target(cdir, tgt)
+            if cached is not None and bool(cached.get("commercial_safe_only", False)) == eff_comm_safe:
+                return {**cached, "cache_hit": True, "stage1": st1, "stage2": st2, "stage3": st3, "stage4": st4}
+
+        eff_src = source_lang if source_lang not in ("", "auto", None) else str(st4.get("source_language") or st3.get("source_language") or "auto")
+        dlg_wav = Path(str(st1["stage1_dialogue_wav"])) if st1.get("stage1_dialogue_wav") else None
+
+        res = self.translator.translate_stage5_turns(
+            st3.get("turns") or [],
+            source_language=eff_src,
+            target_language=tgt,
+            dialogue_wav_path=dlg_wav,
+            polish=polish,
+            commercial_safe_only=eff_comm_safe,
+            gemini_api_key=gemini_api_key,
+            gemini_model=gemini_model,
+        )
+        payload = {
+            "video_hash": vhash,
+            **res,
+            "cache_hit": False,
+        }
+        self.save_stage5_target(cdir, tgt, payload)
+        return {**payload, "stage1": st1, "stage2": st2, "stage3": st3, "stage4": st4}
+
+    def run_stage6(
+        self,
+        video_path: Path | str,
+        target_lang: str = "hi",
+        source_lang: str = "auto",
+        voice_engine: str = "auto",
+        polish: bool = True,
+        commercial_safe_only: bool | None = None,
+        use_t4_worker: bool = False,
+        dub_only_source_lang: bool = True,
+        remote_worker_url: str | None = None,
+        worker_health: dict[str, Any] | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+        ckpt_dir: Path | None = None,
+        asr_mode: str = "whisper_large_v3",
+        force: bool = False,
+        force_stage5: bool = False,
+        force_stage3: bool = False,
+        force_stage4: bool = False,
+        force_stage2: bool = False,
+        force_stage1: bool = False,
+    ) -> dict[str, Any]:
+        """Run or resume Stage 6 (`stage6_synth_<target_lang>.json` + `stage6_clips_<target_lang>/`)."""
+        src = Path(video_path).resolve()
+        vhash = compute_video_hash(src)
+        cdir = ckpt_dir or get_checkpoint_dir(self.settings, src, vhash)
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        rt_cfg = load_runtime_settings(self.settings)
+        eff_comm_safe = bool(commercial_safe_only) if commercial_safe_only is not None else bool(rt_cfg.commercial_safe_only)
+
+        st5 = self.run_stage5(
+            src,
+            source_lang=source_lang,
+            target_lang=tgt,
+            polish=polish,
+            commercial_safe_only=eff_comm_safe,
+            ckpt_dir=cdir,
+            asr_mode=asr_mode,
+            use_t4_worker=use_t4_worker,
+            dub_only_source_lang=dub_only_source_lang,
+            force=force_stage5,
+            force_stage3=force_stage3,
+            force_stage4=force_stage4,
+            force_stage2=force_stage2,
+            force_stage1=force_stage1,
+        )
+        st1 = st5["stage1"]
+        st2 = st5["stage2"]
+        st3 = self._retarget_cast_view(self.settings, st5["stage3"], tgt, eff_comm_safe)
+        st4 = st5["stage4"]
+
+        if not force and not force_stage5 and not force_stage3 and not force_stage4 and not force_stage2 and not force_stage1:
+            cached = self.load_stage6_synth(cdir, tgt)
+            if (
+                cached is not None
+                and cached.get("requested_engine") == (voice_engine or "auto").strip().lower()
+                and bool(cached.get("commercial_safe_only", False)) == eff_comm_safe
+            ):
+                return {**cached, "cache_hit": True, "stage1": st1, "stage2": st2, "stage3": st3, "stage4": st4, "stage5": st5}
+
+        eff_worker_url = remote_worker_url or (rt_cfg.remote_worker_url or self.settings.remote_worker_url if (use_t4_worker or rt_cfg.remote_worker_url or self.settings.remote_worker_url) else None)
+        cloner = VoiceCloner(
+            self.settings,
+            mode=voice_engine or "auto",
+            remote_worker_url=eff_worker_url,
+            commercial_safe_only=eff_comm_safe,
+        )
+        res = cloner.synthesize_stage6_turns(
+            stage1_stems=st1,
+            stage2_timeline=st2,
+            stage3_cast=st3,
+            stage5_payload=st5,
+            ckpt_dir=cdir,
+            target_language=tgt,
+            requested_engine=voice_engine or "auto",
+            commercial_safe_only=eff_comm_safe,
+            worker_health=worker_health,
+            progress_callback=progress_callback,
+        )
+        self.save_stage6_synth(cdir, tgt, res)
+        return {**res, "stage1": st1, "stage2": st2, "stage3": st3, "stage4": st4, "stage5": st5}
+
+    def run_stage7(
+        self,
+        video_path: Path | str,
+        target_lang: str = "hi",
+        source_lang: str = "auto",
+        voice_engine: str = "auto",
+        polish: bool = True,
+        commercial_safe_only: bool | None = None,
+        use_t4_worker: bool = False,
+        dub_only_source_lang: bool = True,
+        remote_worker_url: str | None = None,
+        worker_health: dict[str, Any] | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+        ckpt_dir: Path | None = None,
+        asr_mode: str = "whisper_large_v3",
+        force: bool = False,
+        force_stage6: bool = False,
+        force_stage5: bool = False,
+        force_stage3: bool = False,
+        force_stage4: bool = False,
+        force_stage2: bool = False,
+        force_stage1: bool = False,
+    ) -> dict[str, Any]:
+        """Run or resume Stage 7 (`stage7_mix_<target_lang>.json` + `stage7_audio_master_<target_lang>.mp4`)."""
+        src = Path(video_path).resolve()
+        vhash = compute_video_hash(src)
+        cdir = ckpt_dir or get_checkpoint_dir(self.settings, src, vhash)
+        tgt = (target_lang or "hi").strip().lower()[:2]
+
+        st6 = self.run_stage6(
+            src,
+            target_lang=tgt,
+            source_lang=source_lang,
+            voice_engine=voice_engine,
+            polish=polish,
+            commercial_safe_only=commercial_safe_only,
+            use_t4_worker=use_t4_worker,
+            dub_only_source_lang=dub_only_source_lang,
+            remote_worker_url=remote_worker_url,
+            worker_health=worker_health,
+            progress_callback=progress_callback,
+            ckpt_dir=cdir,
+            asr_mode=asr_mode,
+            force=force_stage6,
+            force_stage5=force_stage5,
+            force_stage3=force_stage3,
+            force_stage4=force_stage4,
+            force_stage2=force_stage2,
+            force_stage1=force_stage1,
+        )
+        st1 = st6["stage1"]
+        st2 = st6["stage2"]
+        st3 = st6["stage3"]
+        st4 = st6["stage4"]
+        st5 = st6["stage5"]
+
+        if not force and not force_stage6 and not force_stage5 and not force_stage3 and not force_stage4 and not force_stage2 and not force_stage1:
+            cached = self.load_stage7_mix(cdir, tgt)
+            if cached is not None:
+                return {**cached, "cache_hit": True, "stage1": st1, "stage2": st2, "stage3": st3, "stage4": st4, "stage5": st5, "stage6": st6}
+
+        cloner = VoiceCloner(self.settings, mode=voice_engine or "auto")
+        res = cloner.compose_stage7_broadcast_mix(
+            stage1_stems=st1,
+            stage2_timeline=st2,
+            stage5_payload=st5,
+            stage6_payload=st6,
+            ckpt_dir=cdir,
+            video_path=src,
+            target_language=tgt,
+        )
+        self.save_stage7_mix(cdir, tgt, res)
+        return {**res, "stage1": st1, "stage2": st2, "stage3": st3, "stage4": st4, "stage5": st5, "stage6": st6}

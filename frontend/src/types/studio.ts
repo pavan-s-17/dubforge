@@ -1,8 +1,12 @@
 export type SegmentType = "dialogue" | "singing" | "music" | "sfx" | "silence";
 export type LipSyncMode = "off" | "draft_musetalk" | "master_latentsync" | "remote_t4";
 export type VoiceMode =
+  | "auto"
+  | "indic_f5"
   | "indicf5_actor_clone"
   | "dubbing_artist_bank"
+  | "artist_bank"
+  | "chatterbox"
   | "chatterbox_hi"
   | "indic_parler"
   | "fast_cpu"
@@ -13,6 +17,8 @@ export type EmotionType =
   | "angry"
   | "shouting"
   | "playful"
+  | "happy"
+  | "surprised"
   | "romantic"
   | "pleading"
   | "tense"
@@ -83,6 +89,8 @@ export interface SpeakerInfo {
   pitch_median_hz: number;
   gender?: string;
   timbre_profile?: string;
+  age_band?: string;
+  commercial_safe?: boolean;
   casting_mode?: string;
   casting_artist_id?: string | null;
   casting_artist_name?: string | null;
@@ -170,7 +178,22 @@ export interface AIStudioSettings {
   gemini_model: string;
   available_models: string[];
   remote_worker_url: string;
+  worker_url?: string;
   use_vertexai?: boolean;
+  commercial_safe_only?: boolean;
+}
+
+export interface TTSRouteInfo {
+  requested_engine: string;
+  engine: string;
+  display_label?: string;
+  label: string;
+  uses_t4_worker?: boolean;
+  remote_required: boolean;
+  commercial_safe: boolean;
+  draft_cpu_fallback_warning: string | null;
+  worker_url?: string;
+  worker_reachable?: boolean;
 }
 
 export interface AIStudioTestResult {

@@ -283,15 +283,24 @@ export function ChunkProgressQueue({
                         </div>
                         <div className="font-mono text-[10px] text-[#94A3B8] tabular-nums">
                           {Math.round(spk.pitch_median_hz)}Hz · {spk.snr_db.toFixed(0)}dB SNR
+                          {spk.age_band ? ` · ${spk.age_band}` : ""}
                           {spk.timbre_profile ? ` · ${spk.timbre_profile}` : ""}
                         </div>
                       </div>
-                      <Badge
-                        variant={idx === 0 ? "default" : idx === 1 ? "emerald" : "secondary"}
-                        className="tabular-nums shrink-0"
-                      >
-                        {spk.total_speaking_sec.toFixed(1)}s
-                      </Badge>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <Badge
+                          variant={spk.commercial_safe !== false ? "emerald" : "amber"}
+                          title={spk.commercial_safe !== false ? "Commercial-Safe Voice/Model" : "Non-Commercial Research License"}
+                        >
+                          {spk.commercial_safe !== false ? "SAFE" : "NC"}
+                        </Badge>
+                        <Badge
+                          variant={idx === 0 ? "default" : idx === 1 ? "emerald" : "secondary"}
+                          className="tabular-nums"
+                        >
+                          {spk.total_speaking_sec.toFixed(1)}s
+                        </Badge>
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-1">

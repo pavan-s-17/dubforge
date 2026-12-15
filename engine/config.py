@@ -62,7 +62,7 @@ class DubForgeSettings(BaseSettings):
     whisper_compute_type: str = "int8"
     ct2_compute_type: str = "int8"
     default_asr_mode: str = "whisper_large_v3"  # "whisper_large_v3" | "gemini_cinema" | "fast_small"
-    default_voice_mode: str = "chatterbox_hi"  # "chatterbox_hi" | "indic_parler" | "fast_cpu" | "cloned"
+    default_voice_mode: str = "auto"  # "auto" | "indic_f5" | "indic_parler" | "chatterbox" | "fast_cpu" | "dubbing_artist_bank"
     default_lipsync_mode: str = "off"  # "off" | "draft_musetalk" | "master_latentsync" | "remote_t4"
     cpu_threads: int = Field(default_factory=lambda: max(2, min(8, os.cpu_count() or 4)))
 
@@ -109,6 +109,10 @@ class DubForgeSettings(BaseSettings):
     @property
     def indictrans_indic_en_dir(self) -> Path:
         return self.models_dir / "indictrans2" / "indic-en"
+
+    @property
+    def indictrans_indic_indic_dir(self) -> Path:
+        return self.models_dir / "indictrans2" / "indic-indic"
 
     @property
     def kokoro_onnx_path(self) -> Path:

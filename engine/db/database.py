@@ -102,9 +102,11 @@ class SpeakerRecord:
     pitch_median_hz: float
     gender: str = "unknown"
     timbre_profile: str = "young_lead"
+    age_band: str = "young_adult"
     casting_mode: str = "actor_clone"
     casting_artist_id: str | None = None
     casting_artist_name: str = ""
+    commercial_safe: bool = True
     embedding: list[float] = field(default_factory=list)
     voice_override_path: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
@@ -244,9 +246,11 @@ class DatabaseManager:
                     pitch_median_hz REAL NOT NULL DEFAULT 0.0,
                     gender TEXT NOT NULL DEFAULT 'unknown',
                     timbre_profile TEXT NOT NULL DEFAULT 'young_lead',
+                    age_band TEXT NOT NULL DEFAULT 'young_adult',
                     casting_mode TEXT NOT NULL DEFAULT 'actor_clone',
                     casting_artist_id TEXT,
                     casting_artist_name TEXT NOT NULL DEFAULT '',
+                    commercial_safe INTEGER NOT NULL DEFAULT 1,
                     embedding_json TEXT NOT NULL DEFAULT '[]',
                     voice_override_path TEXT,
                     created_at TEXT NOT NULL,
@@ -320,9 +324,11 @@ class DatabaseManager:
             for col_name, ddl_def in (
                 ("gender", "TEXT NOT NULL DEFAULT 'unknown'"),
                 ("timbre_profile", "TEXT NOT NULL DEFAULT 'young_lead'"),
+                ("age_band", "TEXT NOT NULL DEFAULT 'young_adult'"),
                 ("casting_mode", "TEXT NOT NULL DEFAULT 'actor_clone'"),
                 ("casting_artist_id", "TEXT"),
                 ("casting_artist_name", "TEXT NOT NULL DEFAULT ''"),
+                ("commercial_safe", "INTEGER NOT NULL DEFAULT 1"),
             ):
                 if col_name not in spk_cols:
                     conn.execute(
@@ -613,10 +619,10 @@ class DatabaseManager:
                         INSERT INTO speakers (
                             job_id, speaker_label, display_name, ref_wav_path,
                             ref_start_sec, ref_end_sec, snr_db, total_speaking_sec,
-                            pitch_median_hz, gender, timbre_profile, casting_mode,
-                            casting_artist_id, casting_artist_name, embedding_json,
+                            pitch_median_hz, gender, timbre_profile, age_band, casting_mode,
+                            casting_artist_id, casting_artist_name, commercial_safe, embedding_json,
                             voice_override_path, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             spk.job_id,
@@ -630,9 +636,11 @@ class DatabaseManager:
                             spk.pitch_median_hz,
                             spk.gender,
                             spk.timbre_profile,
+                            spk.age_band,
                             spk.casting_mode,
                             spk.casting_artist_id,
                             spk.casting_artist_name,
+                            int(bool(spk.commercial_safe)),
                             json.dumps(spk.embedding),
                             spk.voice_override_path,
                             spk.created_at,
@@ -652,16 +660,34 @@ class DatabaseManager:
         casting_mode: str,
         casting_artist_id: str | None,
         casting_artist_name: str,
+        commercial_safe: bool | None = None,
     ) -> SpeakerRecord | None:
         with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE speakers
-                SET casting_mode = ?, casting_artist_id = ?, casting_artist_name = ?
-                WHERE job_id = ? AND speaker_label = ?
-                """,
-                (casting_mode, casting_artist_id, casting_artist_name, job_id, speaker_label),
-            )
+            if commercial_safe is None:
+                conn.execute(
+                    """
+                    UPDATE speakers
+                    SET casting_mode = ?, casting_artist_id = ?, casting_artist_name = ?
+                    WHERE job_id = ? AND speaker_label = ?
+                    """,
+                    (casting_mode, casting_artist_id, casting_artist_name, job_id, speaker_label),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE speakers
+                    SET casting_mode = ?, casting_artist_id = ?, casting_artist_name = ?, commercial_safe = ?
+                    WHERE job_id = ? AND speaker_label = ?
+                    """,
+                    (
+                        casting_mode,
+                        casting_artist_id,
+                        casting_artist_name,
+                        int(bool(commercial_safe)),
+                        job_id,
+                        speaker_label,
+                    ),
+                )
             row = conn.execute(
                 "SELECT * FROM speakers WHERE job_id = ? AND speaker_label = ?",
                 (job_id, speaker_label),
@@ -919,6 +945,11 @@ class DatabaseManager:
                 if "timbre_profile" in row.keys() and row["timbre_profile"]
                 else "young_lead"
             ),
+            age_band=(
+                str(row["age_band"])
+                if "age_band" in row.keys() and row["age_band"]
+                else "young_adult"
+            ),
             casting_mode=(
                 str(row["casting_mode"])
                 if "casting_mode" in row.keys() and row["casting_mode"]
@@ -933,6 +964,11 @@ class DatabaseManager:
                 str(row["casting_artist_name"])
                 if "casting_artist_name" in row.keys() and row["casting_artist_name"]
                 else ""
+            ),
+            commercial_safe=(
+                bool(row["commercial_safe"])
+                if "commercial_safe" in row.keys() and row["commercial_safe"] is not None
+                else True
             ),
             embedding=json.loads(row["embedding_json"] or "[]"),
             voice_override_path=row["voice_override_path"],

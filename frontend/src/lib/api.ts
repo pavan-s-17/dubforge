@@ -12,6 +12,7 @@ import type {
   RemoteWorkerTestResult,
   SegmentInfo,
   SpeakerInfo,
+  TTSRouteInfo,
   VoiceBankArtist,
   VoiceMode,
   WaveformBundle,
@@ -211,6 +212,7 @@ export async function saveAIStudioSettings(
     gemini_model?: string;
     remote_worker_url?: string;
     use_vertexai?: boolean;
+    commercial_safe_only?: boolean;
   }
 ): Promise<AIStudioSettings> {
   const res = await fetch(`${baseUrl}/settings/ai-studio`, {
@@ -223,6 +225,25 @@ export async function saveAIStudioSettings(
     throw new Error(err || `Settings save failed (${res.status})`);
   }
   return (await res.json()) as AIStudioSettings;
+}
+
+export async function fetchTTSRoute(
+  baseUrl: string,
+  targetLang: string,
+  voiceMode: string,
+  commercialSafeOnly?: boolean
+): Promise<TTSRouteInfo> {
+  const q = new URLSearchParams({
+    target_lang: targetLang,
+    voice_mode: voiceMode,
+    probe_worker: "true",
+  });
+  if (typeof commercialSafeOnly === "boolean") {
+    q.set("commercial_safe_only", String(commercialSafeOnly));
+  }
+  const res = await fetch(`${baseUrl}/settings/tts-route?${q.toString()}`);
+  if (!res.ok) throw new Error(`TTS route probe failed (${res.status})`);
+  return (await res.json()) as TTSRouteInfo;
 }
 
 export async function testAIStudioKey(

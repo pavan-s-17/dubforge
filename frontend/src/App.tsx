@@ -36,6 +36,7 @@ import {
   fetchHealth,
   fetchJobs,
   fetchJobStatus,
+  fetchTTSRoute,
   fetchVoiceBankArtists,
   pickNativeVideoFile,
   reassignSpeakerCast,
@@ -55,6 +56,7 @@ import type {
   LanguageAnalysisResult,
   LipSyncMode,
   SegmentInfo,
+  TTSRouteInfo,
   VoiceBankArtist,
   VoiceMode,
 } from "@/types/studio";
@@ -85,7 +87,7 @@ export function App() {
   const [sourceLang, setSourceLang] = useState("auto");
   const [targetLang, setTargetLang] = useState("hi");
   const [dubOnlySourceLang, setDubOnlySourceLang] = useState(true);
-  const [voiceMode, setVoiceMode] = useState<VoiceMode>("chatterbox_hi");
+  const [voiceMode, setVoiceMode] = useState<VoiceMode>("auto");
   const [asrMode, setAsrMode] = useState<AsrMode>("whisper_large_v3");
   const [lipsyncMode, setLipsyncMode] = useState<LipSyncMode>("off");
   const [remoteWorkerUrl, setRemoteWorkerUrl] = useState("");
@@ -103,7 +105,9 @@ export function App() {
     gemini_model: "gemini-3.8-flash",
     available_models: ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
     remote_worker_url: "",
+    commercial_safe_only: false,
   });
+  const [ttsRoute, setTtsRoute] = useState<TTSRouteInfo | null>(null);
 
   const [selectedChunkIdx, setSelectedChunkIdx] = useState(0);
   const [viewMode, setViewMode] = useState<"master" | "chunk">("chunk");
@@ -204,6 +208,21 @@ export function App() {
       active = false;
     };
   }, [engineUrl, targetLang]);
+
+  useEffect(() => {
+    if (!health) return;
+    let active = true;
+    fetchTTSRoute(engineUrl, targetLang, voiceMode, aiSettings.commercial_safe_only)
+      .then((route) => {
+        if (active) setTtsRoute(route);
+      })
+      .catch(() => {
+        if (active) setTtsRoute(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [engineUrl, health, targetLang, voiceMode, aiSettings.remote_worker_url, aiSettings.commercial_safe_only]);
 
   // Poll / subscribe via WebSocket when running a live job
   useEffect(() => {
@@ -420,7 +439,7 @@ export function App() {
         casting_mode: voiceMode === "dubbing_artist_bank" ? "dubbing_artist_bank" : "actor_clone",
         asr_mode: asrMode,
         lipsync_mode: lipsyncMode,
-        remote_worker_url: lipsyncMode === "remote_t4" ? remoteWorkerUrl.trim() : null,
+        remote_worker_url: remoteWorkerUrl.trim() || aiSettings.remote_worker_url || null,
       });
       const initial = await fetchJobStatus(engineUrl, created.job.id);
       setBundle(initial);
@@ -590,6 +609,17 @@ export function App() {
                 >
                   {aiPolishActive ? `AI Studio: ${aiSettings.gemini_model}` : "Offline IndicTrans2"}
                 </button>
+                {aiSettings.commercial_safe_only && (
+                  <Badge variant="emerald">Commercial-Safe Only</Badge>
+                )}
+                {ttsRoute && (
+                  <Badge
+                    variant={ttsRoute.remote_required ? "amber" : ttsRoute.worker_reachable ? "default" : "secondary"}
+                    title={ttsRoute.draft_cpu_fallback_warning || "Resolved Stage 6 Voice Engine"}
+                  >
+                    {voiceMode === "auto" ? `Auto → ${ttsRoute.label}` : ttsRoute.label}
+                  </Badge>
+                )}
               </div>
             </div>
 
@@ -744,11 +774,12 @@ export function App() {
                 onValueChange={(v) => setVoiceMode(v as VoiceMode)}
               >
                 <TabsList>
-                  <TabsTrigger value="indicf5_actor_clone">IndicF5 Actor Clone + Emotion</TabsTrigger>
-                  <TabsTrigger value="dubbing_artist_bank">Dubbing Artist Bank</TabsTrigger>
-                  <TabsTrigger value="chatterbox_hi">Chatterbox Clone + Emotion</TabsTrigger>
-                  <TabsTrigger value="indic_parler">Indic-Parler Emotion</TabsTrigger>
-                  <TabsTrigger value="fast_cpu">Fast CPU (Neural)</TabsTrigger>
+                  <TabsTrigger value="auto">Auto (Recommended)</TabsTrigger>
+                  <TabsTrigger value="indic_f5">IndicF5 Clone</TabsTrigger>
+                  <TabsTrigger value="dubbing_artist_bank">Artist Bank</TabsTrigger>
+                  <TabsTrigger value="indic_parler">Indic-Parler</TabsTrigger>
+                  <TabsTrigger value="chatterbox">Chatterbox</TabsTrigger>
+                  <TabsTrigger value="fast_cpu">Fast CPU</TabsTrigger>
                 </TabsList>
               </Tabs>
 

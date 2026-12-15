@@ -503,12 +503,15 @@ class ActorVoiceBank:
                 canon_gender = "female" if spk.pitch_median_hz >= 175.0 else "male"
 
             spk.gender = canon_gender
-            timbre = classify_timbre_profile(canon_gender, spk.pitch_median_hz, 2340.0 if canon_gender == "female" else 1920.0)
+            vtl_est = 2340.0 if canon_gender == "female" else 1920.0
+            timbre = classify_timbre_profile(canon_gender, spk.pitch_median_hz, vtl_est)
             spk.timbre_profile = timbre
+            spk.age_band = estimate_age_band(timbre, spk.pitch_median_hz, vtl_est, canon_gender)
 
             # Respect explicit user reassignment if already locked to a studio artist or manual actor_clone lock
             if spk.casting_artist_id == "actor_clone" and spk.casting_mode == "actor_clone":
                 spk.casting_artist_name = spk.casting_artist_name or "On-Screen Actor Clone"
+                spk.commercial_safe = True
                 continue
             if spk.casting_artist_id and spk.casting_artist_id != "actor_clone":
                 art = self.get_artist(
@@ -518,6 +521,7 @@ class ActorVoiceBank:
                 if art is not None and art.gender == canon_gender:
                     spk.casting_mode = "dubbing_artist_bank"
                     spk.casting_artist_name = art.display_name
+                    spk.commercial_safe = bool(art.commercial_safe)
                     used_artists.add(art.artist_id)
                     continue
 
@@ -537,14 +541,17 @@ class ActorVoiceBank:
                     spk.casting_mode = "dubbing_artist_bank"
                     spk.casting_artist_id = matched.artist_id
                     spk.casting_artist_name = matched.display_name
+                    spk.commercial_safe = bool(matched.commercial_safe)
                     used_artists.add(matched.artist_id)
                 else:
                     spk.casting_mode = "actor_clone"
                     spk.casting_artist_id = None
                     spk.casting_artist_name = "On-Screen Actor Clone"
+                    spk.commercial_safe = True
             else:
                 spk.casting_mode = "actor_clone"
                 spk.casting_artist_id = None
                 spk.casting_artist_name = "On-Screen Actor Clone"
+                spk.commercial_safe = True
 
         return list(speakers)

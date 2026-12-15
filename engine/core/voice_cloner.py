@@ -22,6 +22,7 @@ from engine.core.emotion_analyzer import (
     map_emotion_to_edge_tts_prosody,
     map_emotion_to_synthesis_controls,
 )
+from engine.core.indic_asr import INDIC_22_LANGS, normalize_indic_language
 from engine.core.voice_casting import ActorVoiceBank
 from engine.core.media_utils import (
     read_wav_float32,
@@ -33,6 +34,7 @@ from engine.core.media_utils import (
 )
 from engine.core.remote_worker import RemoteWorkerClient
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord, SpeakerRecord
+from engine.settings_store import load_runtime_settings
 
 logger = logging.getLogger(__name__)
 
@@ -52,19 +54,24 @@ def compute_orig_mix_mask(
     segments: Sequence[SegmentRecord],
     total_samples: int,
     sample_rate: int,
+    *,
+    pre_mute_sec: float = 0.12,
+    post_mute_sec: float = 0.48,
+    lock_clamp_gap_sec: float = 0.05,
+    preserve_unmasked_gaps: bool = False,
 ) -> np.ndarray:
     """
     Build per-sample blend mask `orig_weight` [0.0 .. 1.0] for the untouched original audio mix:
-    - Keeps 1.0 across verified `singing`, `sfx`, `music`, and `secondary_language_locked` (`skip_dub=True`) windows.
-    - Forces strict 0.0 across every active dubbed dialogue cue expanded asymmetrically by
-      `[max(0, start - 0.12s), end + 0.48s]`, clamped at least `0.05s` before any immediately following
-      locked cue so trailing English/source syllables never bleed back in.
+    - Keeps 1.0 across verified `singing`, `sfx`, `music`, and `secondary_language_locked` (`skip_dub=True`) windows
+      (and across untouched BGM/SFX gaps when `preserve_unmasked_gaps=True`).
+    - Forces strict 0.0 across every active dubbed dialogue cue expanded asymmetrically, clamped safely
+      before any following locked cue so source syllables never bleed back in.
     - Applies smooth 25 ms crossfade ramps (`np.linspace`) on all masked/unmasked transitions.
     """
     if total_samples <= 0 or sample_rate <= 0:
         return np.zeros((0, 1), dtype=np.float32)
 
-    raw_mask = np.zeros(total_samples, dtype=np.float32)
+    raw_mask = np.ones(total_samples, dtype=np.float32) if preserve_unmasked_gaps else np.zeros(total_samples, dtype=np.float32)
     locked_segs = [s for s in segments if getattr(s, "skip_dub", False)]
     dialogue_segs = [
         s
@@ -80,9 +87,8 @@ def compute_orig_mix_mask(
             raw_mask[s_i:e_i] = 1.0
 
     for seg in dialogue_segs:
-        m_start = max(0.0, seg.chunk_start_sec - 0.12)
-        m_end = seg.chunk_end_sec + 0.48
-        # Clamp strictly 0.05s before any immediately following locked singing/SFX/secondary-lang cue
+        m_start = max(0.0, seg.chunk_start_sec - pre_mute_sec)
+        m_end = seg.chunk_end_sec + post_mute_sec
         following = [
             lk.chunk_start_sec
             for lk in locked_segs
@@ -90,7 +96,7 @@ def compute_orig_mix_mask(
         ]
         if following:
             earliest_next = min(following)
-            m_end = min(m_end, max(seg.chunk_start_sec, earliest_next - 0.05))
+            m_end = min(m_end, max(seg.chunk_start_sec, earliest_next - lock_clamp_gap_sec))
         s_m = max(0, int(round(m_start * sample_rate)))
         e_m = min(total_samples, int(round(m_end * sample_rate)))
         if e_m > s_m:
@@ -117,8 +123,510 @@ def compute_orig_mix_mask(
 
 
 INDIC_LANGUAGE_CODES: frozenset[str] = frozenset(
-    {"hi", "te", "kn", "ta", "ml", "bn", "mr", "gu", "pa", "or", "ur"}
+    {"hi", "te", "kn", "ta", "ml", "bn", "mr", "gu", "pa", "or", "as", "ur"}
 )
+INDICF5_SUPPORTED_LANGS: frozenset[str] = frozenset(
+    {"as", "bn", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"}
+)
+
+_PARLER_CHAR_PERSONAS: dict[str, list[str]] = {
+    "male": [
+        "Rohit (bright young hero voice, agile expressive pitch)",
+        "Aryan (deep mature baritone voice, heavy chest resonance)",
+        "Karan (authoritative senior character voice, measured gravelly delivery)",
+        "Vikram (warm dynamic mid-tone male voice)",
+    ],
+    "female": [
+        "Divya (clear youthful female lead voice, expressive articulation)",
+        "Meera (warm poised female voice, natural cinema inflection)",
+        "Lakshmi (mature confident female voice, crisp phrasing)",
+        "Ananya (lively bright female voice)",
+    ],
+}
+
+_EDGE_TTS_CHAR_OFFSETS: list[tuple[int, int]] = [
+    (0, 0),
+    (2, 4),
+    (-12, -4),
+    (-8, -7),
+    (4, 2),
+    (-6, 0),
+]
+
+_LOANWORD_TRANSLIT_LEXICON: dict[str, tuple[tuple[str, str], ...]] = {
+    "hi": (
+        ("love letter", "लव लेटर"),
+        ("leave letter", "लीव लेटर"),
+        ("pan-india", "पैन इंडिया"),
+        ("pan india", "पैन इंडिया"),
+        ("thank you", "थैंक यू"),
+        ("mister", "मिस्टर"),
+        ("madam", "मैडम"),
+        ("problem", "प्रॉब्लम"),
+        ("breakup", "ब्रेकअप"),
+        ("accept", "एक्सेप्ट"),
+        ("follow", "फॉलो"),
+        ("police", "पुलिस"),
+        ("number", "नंबर"),
+        ("justice", "जस्टिस"),
+        ("please", "प्लीज़"),
+        ("sorry", "सॉरी"),
+        ("hello", "हेलो"),
+        ("lover", "लवर"),
+        ("court", "कोर्ट"),
+        ("phone", "फोन"),
+        ("case", "केस"),
+        ("call", "कॉल"),
+        ("hero", "हीरो"),
+        ("boss", "बॉस"),
+        ("okay", "ओके"),
+        ("sir", "सर"),
+        ("ok", "ओके"),
+        ("mr", "मिस्टर"),
+    ),
+    "kn": (
+        ("love letter", "ಲವ್ ಲೆಟರ್"),
+        ("leave letter", "ಲೀವ್ ಲೆಟರ್"),
+        ("pan-india", "ಪ್ಯಾನ್ ಇಂಡಿಯಾ"),
+        ("pan india", "ಪ್ಯಾನ್ ಇಂಡಿಯಾ"),
+        ("thank you", "ಥ್ಯಾಂಕ್ ಯು"),
+        ("mister", "ಮಿಸ್ಟರ್"),
+        ("madam", "ಮೇಡಮ್"),
+        ("problem", "ಪ್ರಾಬ್ಲಮ್"),
+        ("breakup", "ಬ್ರೇಕಪ್"),
+        ("accept", "ಎಕ್ಸೆಪ್ಟ್"),
+        ("follow", "ಫಾಲೋ"),
+        ("police", "ಪೊಲೀಸ್"),
+        ("number", "ನಂಬರ್"),
+        ("justice", "ಜಸ್ಟಿಸ್"),
+        ("please", "ಪ್ಲೀಸ್"),
+        ("sorry", "ಸಾರಿ"),
+        ("hello", "ಹಲೋ"),
+        ("lover", "ಲವರ್"),
+        ("court", "ಕೋರ್ಟ್"),
+        ("phone", "ಫೋನ್"),
+        ("case", "ಕೇಸ್"),
+        ("call", "ಕಾಲ್"),
+        ("hero", "ಹೀರೋ"),
+        ("boss", "ಬಾಸ್"),
+        ("okay", "ಓಕೆ"),
+        ("sir", "ಸರ್"),
+        ("ok", "ಓಕೆ"),
+        ("mr", "ಮಿಸ್ಟರ್"),
+    ),
+}
+
+_DEVA_CONSONANTS: dict[str, str] = {
+    "ch": "च", "sh": "श", "th": "थ", "ph": "फ", "bh": "भ", "kh": "ख", "gh": "घ", "jh": "झ",
+    "b": "ब", "c": "क", "d": "ड", "f": "फ", "g": "ग", "h": "ह", "j": "ज", "k": "क", "l": "ल",
+    "m": "म", "n": "न", "p": "प", "q": "क", "r": "र", "s": "स", "t": "ट", "v": "व", "w": "व",
+    "x": "क्स", "y": "य", "z": "ज़",
+}
+_DEVA_MATRAS: dict[str, str] = {"aa": "ा", "ee": "ी", "oo": "ू", "a": "ै", "e": "े", "i": "ि", "o": "ो", "u": "ु", "y": "ी"}
+_DEVA_INDEP: dict[str, str] = {"aa": "आ", "ee": "ई", "oo": "ऊ", "a": "ए", "e": "ए", "i": "इ", "o": "ओ", "u": "उ"}
+_KNDA_CONSONANTS: dict[str, str] = {
+    "ch": "ಚ", "sh": "ಶ", "th": "ಥ", "ph": "ಫ", "bh": "ಭ", "kh": "ಖ", "gh": "ಘ", "jh": "ಝ",
+    "b": "ಬ", "c": "ಕ", "d": "ಡ", "f": "ಫ", "g": "ಗ", "h": "ಹ", "j": "ಜ", "k": "ಕ", "l": "ಲ",
+    "m": "ಮ", "n": "ನ", "p": "ಪ", "q": "ಕ", "r": "ರ", "s": "ಸ", "t": "ಟ", "v": "ವ", "w": "ವ",
+    "x": "ಕ್ಸ್", "y": "ಯ", "z": "ಜ",
+}
+_KNDA_MATRAS: dict[str, str] = {"aa": "ಾ", "ee": "ೀ", "oo": "ೂ", "a": "್ಯಾ", "e": "ೆ", "i": "ಿ", "o": "ೋ", "u": "ು", "y": "ಿ"}
+_KNDA_INDEP: dict[str, str] = {"aa": "ಆ", "ee": "ಈ", "oo": "ಊ", "a": "ಎ", "e": "ಎ", "i": "ಇ", "o": "ಒ", "u": "ಉ"}
+
+
+def _phonetic_english_word_to_indic(word: str, short_lang: str) -> str:
+    """Deterministic fallback transliterator for unseen embedded English words in Hindi/Kannada."""
+    w = word.lower().strip()
+    if not w:
+        return word
+    if short_lang == "kn":
+        cons, mats, indep = _KNDA_CONSONANTS, _KNDA_MATRAS, _KNDA_INDEP
+        virama = "್"
+    elif short_lang in ("hi", "mr", "ne", "sa"):
+        cons, mats, indep = _DEVA_CONSONANTS, _DEVA_MATRAS, _DEVA_INDEP
+        virama = "्"
+    else:
+        return word
+
+    out: list[str] = []
+    i = 0
+    prev_was_c = False
+    while i < len(w):
+        dig = w[i : i + 2]
+        if dig in mats:
+            if prev_was_c:
+                out.append(mats[dig])
+            else:
+                out.append(indep[dig])
+            prev_was_c = False
+            i += 2
+            continue
+        if dig in cons:
+            if prev_was_c:
+                out.append(virama)
+            out.append(cons[dig])
+            prev_was_c = True
+            i += 2
+            continue
+        ch = w[i]
+        if ch in mats:
+            if prev_was_c:
+                if ch == "a" and i + 1 < len(w):
+                    pass
+                else:
+                    out.append(mats[ch])
+            else:
+                out.append(indep.get(ch, ""))
+            prev_was_c = False
+        elif ch in cons:
+            if prev_was_c:
+                out.append(virama)
+            out.append(cons[ch])
+            prev_was_c = True
+        else:
+            prev_was_c = False
+        i += 1
+    if prev_was_c:
+        out.append(virama)
+    res = "".join(out)
+    return res or word
+
+
+def prepare_tts_text(text: str, target_lang: str, backend: str = "indic_f5") -> str:
+    """
+    Prepare TTS synthesis text per backend:
+    - Strips leaked [SPEAKER_XX], stage directions, and synthetic 'In ' prefixes.
+    - Keep clean cinema English loanwords intact for subtitles / Chatterbox / Edge-TTS.
+    - Transliterate embedded Latin/English loanwords cleanly into target Indic script
+      immediately before `indic_f5` / `indic_parler` inference.
+    """
+    clean = sanitize_dubbing_tts_text(text, target_lang)
+    clean = re.sub(r"[\(\[]\s*(?:angry|shouting|sad|happy|surprised|pleading|sarcastic|tense|pause|sighs?)\s*[\)\]]", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\s+", " ", clean).strip()
+
+    b_low = (backend or "").strip().lower()
+    if b_low not in ("indic_f5", "indicf5", "indicf5_actor_clone", "dubbing_artist_bank", "artist_bank", "indic_parler"):
+        return clean
+
+    short_lang = (target_lang or "hi").strip().lower()[:2]
+    lex = _LOANWORD_TRANSLIT_LEXICON.get(short_lang)
+    if lex:
+        for eng_phrase, nat_phrase in lex:
+            clean = re.sub(rf"(?<![A-Za-z]){re.escape(eng_phrase)}(?![A-Za-z])", nat_phrase, clean, flags=re.IGNORECASE)
+
+    if short_lang in ("hi", "kn", "mr"):
+        clean = re.sub(
+            r"\b[A-Za-z]{2,}\b",
+            lambda m: _phonetic_english_word_to_indic(m.group(0), short_lang),
+            clean,
+        )
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def resolve_tts_engine(
+    target_lang: str,
+    requested_engine: str = "auto",
+    worker_health: dict[str, Any] | None = None,
+    commercial_safe_only: bool = False,
+) -> dict[str, Any]:
+    """
+    Deterministic Auto Smart TTS Router for DubForge v2.6 Stage 6:
+    - Indic target: T4 indic_f5 -> T4 indic_parler -> (hi ONLY: T4 chatterbox) -> CPU fallback.
+      NEVER routes non-Hindi Indic (kn, te, ta, ml, etc.) to base Chatterbox.
+    - Global target: T4 chatterbox -> CPU fallback.
+    - Respects `commercial_safe_only=True`: strictly blocks `edge_tts` everywhere and
+      reports actionable commercial-safe fallback guidance if no safe engine is available.
+    """
+    tgt_norm = normalize_indic_language(target_lang)
+    short_tgt = (tgt_norm or target_lang or "en").strip().lower()[:2]
+    is_indic = tgt_norm in INDIC_22_LANGS or short_tgt in INDIC_LANGUAGE_CODES
+
+    req_raw = (requested_engine or "auto").strip().lower()
+    req_alias = {
+        "indicf5": "indic_f5",
+        "indicf5_actor_clone": "indic_f5",
+        "dubbing_artist_bank": "artist_bank",
+        "chatterbox_hi": "chatterbox",
+        "cloned": "chatterbox",
+        "draft_cpu": "fast_cpu",
+    }.get(req_raw, req_raw)
+
+    wh = worker_health or {}
+    t4_ok = bool(wh) and str(wh.get("status", "ok")).lower() == "ok"
+    f5_loaded = t4_ok and bool(wh.get("indic_f5_loaded"))
+    parler_loaded = t4_ok and bool(wh.get("indic_parler_loaded"))
+    chatterbox_loaded = t4_ok and bool(wh.get("chatterbox_loaded"))
+
+    blocked: list[str] = []
+
+    def _local_cpu_fallback() -> dict[str, Any]:
+        if commercial_safe_only:
+            blocked.append("edge_tts:commercial_safe_only")
+            if short_tgt in ("en", "es", "fr", "it", "ja", "pt", "zh", "hi") and not (is_indic and short_tgt != "hi"):
+                # Hindi / English / global Kokoro ONNX is Apache-2.0 (commercial_safe=True)
+                warn = (
+                    "Commercial-Safe Mode blocked Edge-TTS; using Apache-2.0 Kokoro CPU voice "
+                    "(connect T4 Worker IndicF5 / Indic-Parler for studio voice)."
+                )
+                return {
+                    "requested_engine": req_raw,
+                    "engine": "kokoro",
+                    "worker_voice_engine": "",
+                    "display_label": "Auto → Kokoro CPU (Safe)",
+                    "uses_t4_worker": False,
+                    "commercial_safe": True,
+                    "draft_cpu_fallback_warning": warn,
+                    "blocked_engines": blocked,
+                }
+            warn = (
+                f"Commercial-Safe Only blocked Edge-TTS for '{short_tgt}'. "
+                "Connect Kaggle T4 Worker (IndicF5 / Indic-Parler) or install local Indic-Parler / Piper."
+            )
+            return {
+                "requested_engine": req_raw,
+                "engine": "commercial_safe_action_required",
+                "worker_voice_engine": "",
+                "display_label": "Safe Mode: Connect T4 GPU",
+                "uses_t4_worker": False,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": warn,
+                "blocked_engines": blocked,
+            }
+
+        if not is_indic and short_tgt in ("en", "es", "fr", "it", "ja", "pt", "zh"):
+            return {
+                "requested_engine": req_raw,
+                "engine": "kokoro",
+                "worker_voice_engine": "",
+                "display_label": "Auto → Kokoro CPU" if req_alias == "auto" else "Fast CPU (Kokoro)",
+                "uses_t4_worker": False,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": "T4 GPU offline — using CPU draft voices",
+                "blocked_engines": blocked,
+            }
+        return {
+            "requested_engine": req_raw,
+            "engine": "edge_tts",
+            "worker_voice_engine": "",
+            "display_label": "Auto → CPU Draft" if req_alias == "auto" else "Fast CPU Draft",
+            "uses_t4_worker": False,
+            "commercial_safe": False,
+            "draft_cpu_fallback_warning": "T4 GPU offline — using CPU draft voices",
+            "blocked_engines": blocked,
+        }
+
+    # Explicit overrides (while strictly enforcing non-Hindi Indic safety + commercial_safe_only)
+    if req_alias == "fast_cpu":
+        return _local_cpu_fallback()
+
+    if req_alias == "artist_bank":
+        if is_indic and f5_loaded and tgt_norm in INDICF5_SUPPORTED_LANGS:
+            return {
+                "requested_engine": req_raw,
+                "engine": "indic_f5",
+                "worker_voice_engine": "indicf5",
+                "display_label": "Artist Bank → IndicF5 (T4)",
+                "uses_t4_worker": True,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": None,
+                "blocked_engines": blocked,
+            }
+        return {
+            "requested_engine": req_raw,
+            "engine": "artist_bank",
+            "worker_voice_engine": "indicf5" if is_indic else "chatterbox_hi",
+            "display_label": "Dubbing Artist Bank",
+            "uses_t4_worker": bool(t4_ok),
+            "commercial_safe": not commercial_safe_only or t4_ok,
+            "draft_cpu_fallback_warning": None if t4_ok else "T4 GPU offline — using CPU draft voices",
+            "blocked_engines": blocked + (["edge_tts:commercial_safe_only"] if commercial_safe_only else []),
+        }
+
+    if req_alias == "indic_f5":
+        if is_indic and f5_loaded and tgt_norm in INDICF5_SUPPORTED_LANGS:
+            return {
+                "requested_engine": req_raw,
+                "engine": "indic_f5",
+                "worker_voice_engine": "indicf5",
+                "display_label": "IndicF5 (T4)",
+                "uses_t4_worker": True,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": None,
+                "blocked_engines": blocked,
+            }
+        if parler_loaded and is_indic:
+            return {
+                "requested_engine": req_raw,
+                "engine": "indic_parler",
+                "worker_voice_engine": "indic_parler",
+                "display_label": "Indic-Parler (T4 Fallback)",
+                "uses_t4_worker": True,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": None,
+                "blocked_engines": blocked,
+            }
+        return _local_cpu_fallback()
+
+    if req_alias == "indic_parler":
+        if parler_loaded:
+            return {
+                "requested_engine": req_raw,
+                "engine": "indic_parler",
+                "worker_voice_engine": "indic_parler",
+                "display_label": "Indic-Parler (T4)",
+                "uses_t4_worker": True,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": None,
+                "blocked_engines": blocked,
+            }
+        return _local_cpu_fallback()
+
+    if req_alias == "chatterbox":
+        if is_indic and short_tgt != "hi":
+            # NEVER route Kannada/Telugu/Tamil/Malayalam to base Chatterbox
+            blocked.append(f"chatterbox:unsupported_indic_{short_tgt}")
+        elif chatterbox_loaded:
+            return {
+                "requested_engine": req_raw,
+                "engine": "chatterbox",
+                "worker_voice_engine": "chatterbox",
+                "display_label": "Chatterbox-HI (T4)" if short_tgt == "hi" else "Chatterbox (T4)",
+                "uses_t4_worker": True,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": None,
+                "blocked_engines": blocked,
+            }
+
+    # Auto Smart Router (or redirected Indic override):
+    if is_indic:
+        if f5_loaded and tgt_norm in INDICF5_SUPPORTED_LANGS:
+            return {
+                "requested_engine": req_raw,
+                "engine": "indic_f5",
+                "worker_voice_engine": "indicf5",
+                "display_label": "Auto → IndicF5 (T4)",
+                "uses_t4_worker": True,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": None,
+                "blocked_engines": blocked,
+            }
+        if parler_loaded:
+            return {
+                "requested_engine": req_raw,
+                "engine": "indic_parler",
+                "worker_voice_engine": "indic_parler",
+                "display_label": "Auto → Indic-Parler (T4)",
+                "uses_t4_worker": True,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": None,
+                "blocked_engines": blocked,
+            }
+        if short_tgt == "hi" and chatterbox_loaded:
+            return {
+                "requested_engine": req_raw,
+                "engine": "chatterbox",
+                "worker_voice_engine": "chatterbox",
+                "display_label": "Auto → Chatterbox-HI (T4)",
+                "uses_t4_worker": True,
+                "commercial_safe": True,
+                "draft_cpu_fallback_warning": None,
+                "blocked_engines": blocked,
+            }
+        if short_tgt != "hi" and chatterbox_loaded and f"chatterbox:unsupported_indic_{short_tgt}" not in blocked:
+            blocked.append(f"chatterbox:unsupported_indic_{short_tgt}")
+        return _local_cpu_fallback()
+
+    # Global non-Indic target
+    if chatterbox_loaded:
+        return {
+            "requested_engine": req_raw,
+            "engine": "chatterbox",
+            "worker_voice_engine": "chatterbox",
+            "display_label": "Auto → Chatterbox (T4)",
+            "uses_t4_worker": True,
+            "commercial_safe": True,
+            "draft_cpu_fallback_warning": None,
+            "blocked_engines": blocked,
+        }
+    return _local_cpu_fallback()
+
+
+def measure_leading_silence_ms(
+    samples: np.ndarray,
+    sample_rate: int,
+    threshold_db: float = -40.0,
+) -> float:
+    """Return leading sub-threshold silence duration in milliseconds."""
+    arr = to_mono(np.asarray(samples, dtype=np.float32))
+    if arr.size == 0 or sample_rate <= 0:
+        return 0.0
+    thr = float(10.0 ** (threshold_db / 20.0))
+    active = np.flatnonzero(np.abs(arr) >= thr)
+    if active.size == 0:
+        return round((arr.size / float(sample_rate)) * 1000.0, 2)
+    return round((int(active[0]) / float(sample_rate)) * 1000.0, 2)
+
+
+def strip_leading_trailing_silence(
+    ffmpeg_bin: str,
+    in_wav: Path,
+    out_wav: Path,
+    *,
+    threshold_db: float = -40.0,
+) -> tuple[Path, float]:
+    """
+    Strip leading & trailing silence via FFmpeg `silenceremove` + reverse trim and verify
+    post-trim leading silence sits strictly `< 20 ms`. Returns `(out_wav, leading_silence_ms)`.
+    """
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    thr_int = int(round(threshold_db))
+    af_trim = (
+        f"silenceremove=start_periods=1:start_duration=0:start_threshold={thr_int}dB,"
+        f"areverse,"
+        f"silenceremove=start_periods=1:start_duration=0:start_threshold={thr_int}dB,"
+        f"areverse"
+    )
+    run_media_cmd(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(in_wav),
+            "-af",
+            af_trim,
+            "-acodec",
+            "pcm_s16le",
+            str(out_wav),
+        ]
+    )
+    pcm, sr = read_wav_float32(out_wav)
+    mono = to_mono(pcm)
+    if mono.size == 0:
+        # Never erase entire whisper-soft clip accidentally: keep trimmed original
+        pcm_orig, sr_orig = read_wav_float32(in_wav)
+        mono = to_mono(pcm_orig)
+        sr = sr_orig
+        write_wav_pcm16(out_wav, mono, sr)
+
+    lead_ms = measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
+    if lead_ms >= 20.0 and mono.size > int(0.05 * sr):
+        thr = float(10.0 ** (threshold_db / 20.0))
+        act = np.flatnonzero(np.abs(mono) >= thr)
+        if act.size > 0:
+            start_samp = max(0, int(act[0]) - int(0.002 * sr))
+            end_samp = min(mono.size, int(act[-1]) + int(0.015 * sr))
+            trimmed = mono[start_samp:end_samp].copy()
+            fade_n = min(int(0.003 * sr), trimmed.size // 4)
+            if fade_n > 0:
+                trimmed[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+            mono = trimmed
+            write_wav_pcm16(out_wav, mono, sr)
+            lead_ms = measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
+
+    return out_wav, lead_ms
 
 _EDGE_TTS_VOICE_POOLS: dict[str, dict[str, str]] = {
     "hi": {"male": "hi-IN-MadhurNeural", "female": "hi-IN-SwaraNeural"},
@@ -173,6 +681,9 @@ class VoiceSynthesisResult:
     atempo_factor: float
     voice_name: str
     engine: str
+    leading_silence_ms: float = 0.0
+    voice_lock: str = ""
+    draft_cpu_fallback_warning: str | None = None
 
 
 # Pitch-ordered Kokoro voice pools per target language
@@ -562,14 +1073,78 @@ class VoiceCloner:
         mode: str | None = None,
         remote_worker_url: str | None = None,
         casting_mode: str | None = None,
+        commercial_safe_only: bool | None = None,
     ) -> None:
         self.settings = settings
         self.mode = mode or settings.default_voice_mode
         self.casting_mode = casting_mode or (
-            "dubbing_artist_bank" if self.mode == "dubbing_artist_bank" else "actor_clone"
+            "dubbing_artist_bank" if self.mode in ("dubbing_artist_bank", "artist_bank") else "actor_clone"
         )
         self.remote_worker_url = (remote_worker_url or settings.remote_worker_url or "").strip() or None
-        self.actor_bank = ActorVoiceBank(settings)
+        self._explicit_commercial_safe_only = commercial_safe_only
+        self.actor_bank = ActorVoiceBank(settings, commercial_safe_only=commercial_safe_only)
+        self._worker_health_cache: dict[str, dict[str, Any]] = {}
+
+    def _effective_commercial_safe_only(self) -> bool:
+        if self._explicit_commercial_safe_only is not None:
+            return bool(self._explicit_commercial_safe_only)
+        try:
+            return bool(load_runtime_settings(self.settings).commercial_safe_only)
+        except Exception:
+            return False
+
+    def probe_worker_health(self, worker_health: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Probe remote T4 worker `/health` with per-URL caching so Studio & Stage 6 route deterministically."""
+        if worker_health is not None:
+            return worker_health
+        if not self.remote_worker_url:
+            return None
+        if self.remote_worker_url in self._worker_health_cache:
+            return self._worker_health_cache[self.remote_worker_url]
+        try:
+            wh = RemoteWorkerClient(self.remote_worker_url, timeout_sec=10.0).health_check()
+        except Exception as exc:
+            logger.debug("T4 worker health probe failed for %s (%s)", self.remote_worker_url, exc)
+            wh = {}
+        self._worker_health_cache[self.remote_worker_url] = wh
+        return wh
+
+    @staticmethod
+    def _character_voice_identity(
+        *,
+        speaker_label: str,
+        gender: str,
+        age_band: str = "young_adult",
+    ) -> tuple[str, int, int]:
+        """Return deterministic `(parler_persona_prefix, edge_pitch_offset_hz, edge_rate_offset_pct)` per character."""
+        m = re.search(r"(\d+)$", speaker_label or "")
+        spk_idx = int(m.group(1)) if m else 0
+        g = "female" if gender == "female" else "male"
+        ab = (age_band or "young_adult").lower()
+        pool = _PARLER_CHAR_PERSONAS[g]
+        if g == "male":
+            if ab == "senior":
+                persona = pool[2]
+            elif ab == "mature_adult":
+                persona = pool[1]
+            else:
+                persona = pool[0] if spk_idx <= 1 else pool[spk_idx % len(pool)]
+        else:
+            if ab == "senior":
+                persona = pool[2]
+            elif ab == "mature_adult":
+                persona = pool[1]
+            else:
+                persona = pool[0] if spk_idx == 0 else pool[spk_idx % len(pool)]
+
+        p_off, r_off = _EDGE_TTS_CHAR_OFFSETS[spk_idx % len(_EDGE_TTS_CHAR_OFFSETS)]
+        if g == "male" and ab == "senior":
+            p_off, r_off = -8, -7
+        elif g == "male" and ab == "mature_adult":
+            p_off, r_off = -12, -4
+        elif g == "female" and ab == "senior":
+            p_off, r_off = -10, -5
+        return persona, p_off, r_off
 
     def _get_kokoro(self) -> Kokoro:
         onnx_path = self.settings.kokoro_onnx_path
@@ -738,29 +1313,45 @@ class VoiceCloner:
         output_dir: Path,
         dialogue_wav_path: Path | None = None,
         cinema_reverb: bool = False,
+        *,
+        worker_health: dict[str, Any] | None = None,
+        commercial_safe_only: bool | None = None,
+        allowed_overflow_end_sec: float | None = None,
+        age_band: str = "young_adult",
+        ref_wav_override: Path | None = None,
+        ref_text_override: str | None = None,
     ) -> VoiceSynthesisResult:
-        """Synthesize one dialogue segment with emotion, dynamic loudness matching & FFmpeg atempo."""
+        """Synthesize one dialogue segment with auto/explicit routing, loanword translit, zero-lag silence strip & FFmpeg atempo."""
         if segment.skip_dub:
             raise ValueError(
                 f"Segment {segment.id} is locked (skip_dub=True, reason={segment.lock_reason})."
             )
-        text = sanitize_dubbing_tts_text(
-            (segment.translated_text or segment.source_text or "").strip(),
-            target_language,
-        )
+        raw_text = (segment.translated_text or segment.source_text or "").strip()
+        text = sanitize_dubbing_tts_text(raw_text, target_language)
         if not text:
             raise ValueError(f"Segment {segment.id} has empty text for synthesis.")
         is_indic = _is_indic_target(target_language, text)
         short_tgt = (target_language or "en").strip().lower()[:2]
+        eff_comm_safe = (
+            bool(commercial_safe_only)
+            if commercial_safe_only is not None
+            else self._effective_commercial_safe_only()
+        )
 
         output_dir.mkdir(parents=True, exist_ok=True)
         raw_wav = output_dir / f"{segment.id}_raw.wav"
+        trimmed_wav = output_dir / f"{segment.id}_trimmed.wav"
         fitted_wav = output_dir / f"{segment.id}.wav"
 
         eff_gender = (
             segment.gender
             if segment.gender in ("male", "female")
             else (speaker.gender if speaker and speaker.gender in ("male", "female") else "male")
+        )
+        persona_prefix, edge_pitch_off, edge_rate_off = self._character_voice_identity(
+            speaker_label=segment.speaker_label,
+            gender=eff_gender,
+            age_band=age_band,
         )
         controls = map_emotion_to_synthesis_controls(
             emotion=segment.emotion,
@@ -782,13 +1373,15 @@ class VoiceCloner:
                     target_rms_db = float(np.clip(orig_dlg_rms + 0.5, -24.0, -5.0))
             except Exception:
                 pass
-        parler_desc = segment.delivery_style.strip() or build_indic_parler_description(
+
+        emotion_caption = build_indic_parler_description(
             gender=eff_gender,
             emotion=segment.emotion,
             intensity=segment.intensity,
             speaker_label=segment.speaker_label,
             speaking_rate=segment.speaking_rate,
         )
+        parler_desc = segment.delivery_style.strip() or f"{persona_prefix} — {emotion_caption}"
 
         # Resolve per-character locked casting reference WAV + ref_text
         bank_clip = None
@@ -796,24 +1389,32 @@ class VoiceCloner:
             speaker is not None
             and speaker.casting_artist_id
             and speaker.casting_artist_id != "actor_clone"
-            and (speaker.casting_mode == "dubbing_artist_bank" or self.mode == "dubbing_artist_bank" or self.casting_mode == "dubbing_artist_bank")
+            and (speaker.casting_mode == "dubbing_artist_bank" or self.mode in ("dubbing_artist_bank", "artist_bank") or self.casting_mode == "dubbing_artist_bank")
         ):
             bank_clip = self.actor_bank.select_emotional_clip(
                 artist_id=speaker.casting_artist_id,
                 emotion=segment.emotion,
                 target_language=target_language,
                 prefer_gender=eff_gender,
+                commercial_safe_only=eff_comm_safe,
             )
 
         if bank_clip is not None:
             clip_wav = self.actor_bank.resolve_clip_path(bank_clip)
-            prompt_wav = clip_wav if clip_wav.exists() else self._prepare_segment_reference_prompt(
-                segment=segment,
-                speaker=speaker,
-                dialogue_wav_path=dialogue_wav_path,
-                output_dir=output_dir,
+            prompt_wav = clip_wav if clip_wav.exists() else (
+                ref_wav_override
+                if (ref_wav_override is not None and ref_wav_override.exists())
+                else self._prepare_segment_reference_prompt(
+                    segment=segment,
+                    speaker=speaker,
+                    dialogue_wav_path=dialogue_wav_path,
+                    output_dir=output_dir,
+                )
             )
-            ref_text = (bank_clip.ref_transcript or segment.source_text or "").strip()
+            ref_text = (bank_clip.ref_transcript or ref_text_override or segment.source_text or "").strip()
+        elif ref_wav_override is not None and ref_wav_override.exists():
+            prompt_wav = ref_wav_override
+            ref_text = (ref_text_override or (speaker and getattr(speaker, "ref_text", "")) or segment.source_text or "").strip()
         else:
             prompt_wav = self._prepare_segment_reference_prompt(
                 segment=segment,
@@ -821,7 +1422,7 @@ class VoiceCloner:
                 dialogue_wav_path=dialogue_wav_path,
                 output_dir=output_dir,
             )
-            ref_text = (segment.source_text or "").strip()
+            ref_text = (ref_text_override or segment.source_text or "").strip()
 
         scene_acoustics = "indoor"
         if cinema_reverb and dialogue_wav_path is not None and dialogue_wav_path.exists():
@@ -837,14 +1438,35 @@ class VoiceCloner:
         sr = 24000
         engine_used = VoiceClonerEngine.KOKORO_82M_ONNX.value
         voice_name = f"{eff_gender}_dynamic"
+        voice_lock = f"{segment.speaker_label}:{eff_gender}:{age_band}"
+        draft_warning: str | None = None
+
+        eff_mode = (self.mode or "auto").strip().lower()
+        if eff_mode == "auto":
+            wh = self.probe_worker_health(worker_health)
+            decision = resolve_tts_engine(
+                target_lang=target_language,
+                requested_engine="auto",
+                worker_health=wh,
+                commercial_safe_only=eff_comm_safe,
+            )
+            eff_mode = decision["engine"]
+            draft_warning = decision.get("draft_cpu_fallback_warning")
+            if eff_mode == "commercial_safe_action_required":
+                raise RuntimeError(str(draft_warning or "Commercial-Safe Only blocked non-commercial TTS."))
+
+        # Strict guard: never route non-Hindi Indic (kn/te/ta/ml) to Chatterbox
+        if eff_mode in ("chatterbox", "chatterbox_hi", "cloned") and is_indic and short_tgt != "hi":
+            eff_mode = "indic_f5" if self.remote_worker_url else "edge_tts"
 
         # Route 0: ai4bharat/IndicF5 / Dubbing Artist Bank zero-shot emotional cloning
-        if self.mode in ("indicf5_actor_clone", "dubbing_artist_bank"):
-            if self.remote_worker_url:
+        if eff_mode in ("indic_f5", "indicf5_actor_clone", "dubbing_artist_bank", "artist_bank"):
+            indic_text = prepare_tts_text(raw_text, target_language, "indic_f5")
+            if self.remote_worker_url and is_indic:
                 try:
                     t4_wav = output_dir / f"{segment.id}_t4_indicf5.wav"
                     _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
-                        text=text,
+                        text=indic_text,
                         target_language=target_language,
                         output_wav=t4_wav,
                         voice_engine="indicf5",
@@ -860,17 +1482,18 @@ class VoiceCloner:
                     samples = to_mono(pcm)
                     sr = t4_sr
                     engine_used = remote_backend or VoiceClonerEngine.INDIC_F5.value
-                    voice_name = f"indicf5:{bank_clip.artist_id if bank_clip else segment.speaker_label}"
+                    voice_lock = f"indicf5:{bank_clip.artist_id if bank_clip else segment.speaker_label}"
+                    voice_name = voice_lock
                 except Exception as exc:
-                    logger.debug("Remote T4 IndicF5 unavailable (%s); trying Chatterbox/Indic fallbacks.", exc)
+                    logger.debug("Remote T4 IndicF5 unavailable (%s); trying fallbacks.", exc)
 
-            if samples is None:
+            if samples is None and (short_tgt == "hi" or not is_indic):
                 cb_model = self._get_chatterbox_local()
                 if cb_model is not None:
                     try:
                         kwargs: dict[str, Any] = {
                             "text": text,
-                            "language_id": (target_language or "hi")[:2].lower(),
+                            "language_id": short_tgt,
                             "exaggeration": exag,
                             "cfg_weight": cfg_w,
                         }
@@ -880,10 +1503,11 @@ class VoiceCloner:
                         samples = to_mono(wav_tensor.detach().cpu().numpy().squeeze())
                         sr = int(getattr(cb_model, "sr", 24000))
                         engine_used = VoiceClonerEngine.CHATTERBOX_HI.value
+                        voice_lock = f"chatterbox:{segment.speaker_label}"
                     except Exception as exc:
                         logger.warning("Local Chatterbox fallback failed (%s).", exc)
 
-            if samples is None and self.remote_worker_url:
+            if samples is None and self.remote_worker_url and (short_tgt == "hi" or not is_indic):
                 try:
                     t4_wav = output_dir / f"{segment.id}_t4.wav"
                     _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
@@ -903,17 +1527,18 @@ class VoiceCloner:
                     samples = to_mono(pcm)
                     sr = t4_sr
                     engine_used = remote_backend
+                    voice_lock = f"chatterbox:{segment.speaker_label}"
                 except Exception as exc:
                     logger.debug("Remote T4 Chatterbox unavailable (%s); trying Indic fallbacks.", exc)
 
-        # Route 1: Chatterbox-Multilingual-hi (default cinema voice cloning)
-        elif self.mode in ("chatterbox_hi", "cloned"):
+        # Route 1: Chatterbox-Multilingual (hi & global languages ONLY)
+        elif eff_mode in ("chatterbox", "chatterbox_hi", "cloned"):
             cb_model = self._get_chatterbox_local()
             if cb_model is not None:
                 try:
                     kwargs: dict[str, Any] = {
                         "text": text,
-                        "language_id": (target_language or "hi")[:2].lower(),
+                        "language_id": short_tgt,
                         "exaggeration": exag,
                         "cfg_weight": cfg_w,
                     }
@@ -923,6 +1548,7 @@ class VoiceCloner:
                     samples = to_mono(wav_tensor.detach().cpu().numpy().squeeze())
                     sr = int(getattr(cb_model, "sr", 24000))
                     engine_used = VoiceClonerEngine.CHATTERBOX_HI.value
+                    voice_lock = f"chatterbox:{segment.speaker_label}"
                 except Exception as exc:
                     logger.warning("Local Chatterbox generation failed (%s); trying fallback.", exc)
 
@@ -946,23 +1572,26 @@ class VoiceCloner:
                     samples = to_mono(pcm)
                     sr = t4_sr
                     engine_used = remote_backend
+                    voice_lock = f"chatterbox:{segment.speaker_label}"
                 except Exception as exc:
-                    logger.debug("Remote T4 Chatterbox unavailable (%s); falling back to CPU Kokoro.", exc)
+                    logger.debug("Remote T4 Chatterbox unavailable (%s); falling back.", exc)
 
-        # Route 2: ai4bharat/indic-parler-tts (23 Indian Languages + Caption Emotion)
-        elif self.mode == "indic_parler":
+        # Route 2: ai4bharat/indic-parler-tts (21 Indian Languages + Locked Character Persona)
+        elif eff_mode == "indic_parler":
+            parler_text = prepare_tts_text(raw_text, target_language, "indic_parler")
             parler_bundle = self._get_indic_parler_local()
             if parler_bundle is not None:
                 try:
                     p_model, tok, desc_tok, torch_mod, dev = parler_bundle
-                    inp_ids = tok(text, return_tensors="pt").input_ids.to(dev)
+                    inp_ids = tok(parler_text, return_tensors="pt").input_ids.to(dev)
                     desc_ids = desc_tok(parler_desc, return_tensors="pt").input_ids.to(dev)
                     with torch_mod.no_grad():
                         gen = p_model.generate(input_ids=desc_ids, prompt_input_ids=inp_ids)
                     samples = to_mono(gen.cpu().numpy().squeeze())
                     sr = int(p_model.config.sampling_rate)
                     engine_used = VoiceClonerEngine.INDIC_PARLER.value
-                    voice_name = f"indic_parler:{eff_gender}:{segment.emotion}"
+                    voice_lock = f"parler:{segment.speaker_label}:{persona_prefix.split(' ', 1)[0]}"
+                    voice_name = voice_lock
                 except Exception as exc:
                     logger.warning("Local Indic-Parler generation failed (%s); trying fallback.", exc)
 
@@ -970,7 +1599,7 @@ class VoiceCloner:
                 try:
                     t4_wav = output_dir / f"{segment.id}_t4.wav"
                     _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
-                        text=text,
+                        text=parler_text,
                         target_language=target_language,
                         output_wav=t4_wav,
                         voice_engine="indic_parler",
@@ -985,31 +1614,46 @@ class VoiceCloner:
                     samples = to_mono(pcm)
                     sr = t4_sr
                     engine_used = remote_backend
+                    voice_lock = f"parler:{segment.speaker_label}:{persona_prefix.split(' ', 1)[0]}"
+                    voice_name = voice_lock
                 except Exception as exc:
-                    logger.debug("Remote T4 Indic-Parler unavailable (%s); falling back to CPU Kokoro.", exc)
+                    logger.debug("Remote T4 Indic-Parler unavailable (%s); falling back.", exc)
 
-        # Tier 3: Native Neural Indic Fallback via edge-tts (3 retries) -> offline MMS-TTS Indic
+        # Tier 3: Native Neural Indic Fallback via edge-tts (strictly blocked under commercial_safe_only=True!)
         if (samples is None or len(samples) == 0) and is_indic:
-            edge_res = self._synthesize_edge_tts_indic(
-                text=text,
-                target_language=short_tgt,
-                gender=eff_gender,
-                emotion=segment.emotion,
-                intensity=segment.intensity,
-                out_dir=output_dir,
-                seg_id=segment.id,
-            )
-            if edge_res is not None:
-                samples, sr, voice_name = edge_res
-                engine_used = f"{VoiceClonerEngine.EDGE_TTS_NEURAL.value}:{voice_name}"
-            else:
+            if not eff_comm_safe:
+                edge_text = prepare_tts_text(raw_text, target_language, "edge_tts")
+                edge_res = self._synthesize_edge_tts_indic(
+                    text=edge_text,
+                    target_language=short_tgt,
+                    gender=eff_gender,
+                    emotion=segment.emotion,
+                    intensity=segment.intensity,
+                    out_dir=output_dir,
+                    seg_id=segment.id,
+                    pitch_offset_hz=edge_pitch_off,
+                    rate_offset_pct=edge_rate_off,
+                )
+                if edge_res is not None:
+                    samples, sr, voice_name = edge_res
+                    engine_used = f"{VoiceClonerEngine.EDGE_TTS_NEURAL.value}:{voice_name}"
+                    voice_lock = f"edge:{voice_name}:{segment.speaker_label}:{edge_pitch_off:+d}Hz"
+                    if not draft_warning:
+                        draft_warning = "T4 GPU offline — using CPU draft voices"
+
+            if (samples is None or len(samples) == 0) and not eff_comm_safe:
                 mms_res = self._synthesize_mms_tts_indic(text=text, target_language=short_tgt)
                 if mms_res is not None:
                     samples, sr, voice_name = mms_res
                     engine_used = f"mms-tts-indic:{voice_name}"
+                    voice_lock = f"mms:{segment.speaker_label}"
 
-        # Non-Indic / air-gapped offline last-resort fallback ONLY (banned from routing Indic text to English voices)
+        # Last-resort commercial-safe Kokoro fallback (Hindi & global languages only; never raw Dravidian)
         if samples is None or len(samples) == 0:
+            if eff_comm_safe and is_indic and short_tgt != "hi":
+                raise RuntimeError(
+                    f"Edge-TTS blocked under Commercial-Safe Only for '{short_tgt}' and no commercial-safe neural TTS is active."
+                )
             kokoro = self._get_kokoro()
             available = kokoro.get_voices()
             voice_name, kokoro_lang = self.select_kokoro_voice(
@@ -1020,30 +1664,42 @@ class VoiceCloner:
                 segment_gender=eff_gender,
             )
             samples, sr = self._run_kokoro_safe(kokoro, text, voice_name, kokoro_lang, target_language)
-            if self.mode in ("indicf5_actor_clone", "dubbing_artist_bank", "chatterbox_hi", "cloned", "indic_parler"):
+            voice_lock = f"kokoro:{voice_name}:{segment.speaker_label}"
+            if self.mode in ("indic_f5", "indicf5_actor_clone", "dubbing_artist_bank", "artist_bank", "chatterbox_hi", "chatterbox", "cloned", "indic_parler"):
                 engine_used = f"{self.mode}:kokoro-emotion-fallback"
             else:
                 engine_used = VoiceClonerEngine.KOKORO_82M_ONNX.value
 
-        # Dynamic per-line RMS loudness matching + cinema acoustic stage blending
+        # Strip leading & trailing silence BEFORE duration measurement (< 20 ms leading lag!)
         samples = self._apply_dynamic_rms_match(samples, target_rms_db=target_rms_db)
         write_wav_pcm16(raw_wav, samples, sr)
+        _, lead_ms = strip_leading_trailing_silence(
+            self.settings.ffmpeg_bin, raw_wav, trimmed_wav, threshold_db=-40.0
+        )
+        t_pcm, t_sr = read_wav_float32(trimmed_wav)
+        samples = to_mono(t_pcm)
+        sr = t_sr
+        raw_dur = len(samples) / float(max(1, sr))
 
-        raw_dur = len(samples) / float(sr)
         target_dur = max(0.25, segment.chunk_end_sec - segment.chunk_start_sec)
-        # Allow up to +0.25s tail breathing room & smooth 0.85x-1.28x atempo so words never clip mid-syllable
-        rate_bias = 1.04 if segment.emotion in ("shouting", "playful") else (0.96 if segment.emotion in ("romantic", "pleading") else 1.0)
-        fit_budget_sec = max(target_dur, target_dur + min(0.25, max(0.0, raw_dur - target_dur)))
+        # Allow safe tail overflow up to min(next_turn - 0.08, locked_song - 0.08) + gentle [0.88, 1.18] atempo
+        if allowed_overflow_end_sec is not None and allowed_overflow_end_sec > segment.chunk_end_sec:
+            max_slot_dur = allowed_overflow_end_sec - segment.chunk_start_sec
+            fit_budget_sec = max(target_dur, min(max_slot_dur, max(target_dur, raw_dur)))
+        else:
+            fit_budget_sec = max(target_dur, target_dur + min(0.25, max(0.0, raw_dur - target_dur)))
+
+        rate_bias = 1.03 if segment.emotion in ("shouting", "angry") else (0.97 if segment.emotion in ("romantic", "pleading") else 1.0)
         atempo_factor = compute_atempo_factor(
             raw_dur,
             fit_budget_sec / rate_bias,
-            min_rate=0.85,
-            max_rate=1.28,
+            min_rate=0.88,
+            max_rate=1.18,
         )
 
-        # Apply gender-safe pitch shift only within coherent gender octave (preventing male->female drift)
+        # Apply gender-safe pitch shift only within coherent gender octave when Kokoro fallback runs
         pitch_filter = ""
-        if self.mode in ("indicf5_actor_clone", "dubbing_artist_bank", "chatterbox_hi", "cloned") and "kokoro" in engine_used and speaker and speaker.pitch_median_hz > 60.0:
+        if self.mode in ("indic_f5", "indicf5_actor_clone", "dubbing_artist_bank", "artist_bank", "chatterbox_hi", "chatterbox", "cloned") and "kokoro" in engine_used and speaker and speaker.pitch_median_hz > 60.0:
             base_voice_pitch = 122.0 if eff_gender == "male" else 208.0
             clamped_spk_pitch = min(168.0, speaker.pitch_median_hz) if eff_gender == "male" else max(172.0, speaker.pitch_median_hz)
             ratio = max(0.90, min(1.10, clamped_spk_pitch / base_voice_pitch))
@@ -1067,6 +1723,7 @@ class VoiceCloner:
             af_parts = af_parts.rstrip(",")
 
         if af_parts:
+            fitted_pre_wav = output_dir / f"{segment.id}_prefit.wav"
             run_media_cmd(
                 [
                     self.settings.ffmpeg_bin,
@@ -1075,7 +1732,7 @@ class VoiceCloner:
                     "-v",
                     "error",
                     "-i",
-                    str(raw_wav),
+                    str(trimmed_wav),
                     "-af",
                     af_parts,
                     "-acodec",
@@ -1084,16 +1741,21 @@ class VoiceCloner:
                     str(self.settings.stem_sample_rate),
                     "-ac",
                     "2",
-                    str(fitted_wav),
+                    str(fitted_pre_wav),
                 ]
             )
-            # Re-verify target RMS contrast cleanly after FFmpeg filtering
+            _, lead_ms = strip_leading_trailing_silence(
+                self.settings.ffmpeg_bin, fitted_pre_wav, fitted_wav, threshold_db=-40.0
+            )
+            fitted_pre_wav.unlink(missing_ok=True)
             filt_pcm, filt_sr = read_wav_float32(fitted_wav)
             adj = self._apply_dynamic_rms_match(to_mono(filt_pcm), target_rms_db=target_rms_db)
             write_wav_pcm16(fitted_wav, np.stack([adj, adj], axis=1), filt_sr)
+            lead_ms = measure_leading_silence_ms(adj, filt_sr, threshold_db=-40.0)
         else:
             stereo_44k = resample_mono(to_mono(samples), sr, self.settings.stem_sample_rate)
             write_wav_pcm16(fitted_wav, np.stack([stereo_44k, stereo_44k], axis=1), self.settings.stem_sample_rate)
+            lead_ms = measure_leading_silence_ms(stereo_44k, self.settings.stem_sample_rate, threshold_db=-40.0)
 
         return VoiceSynthesisResult(
             segment_id=segment.id,
@@ -1104,6 +1766,9 @@ class VoiceCloner:
             atempo_factor=atempo_factor,
             voice_name=voice_name,
             engine=engine_used,
+            leading_silence_ms=lead_ms,
+            voice_lock=voice_lock,
+            draft_cpu_fallback_warning=draft_warning,
         )
 
     def _synthesize_edge_tts_indic(
@@ -1116,10 +1781,12 @@ class VoiceCloner:
         intensity: float,
         out_dir: Path,
         seg_id: str,
+        pitch_offset_hz: int = 0,
+        rate_offset_pct: int = 0,
     ) -> tuple[np.ndarray, int, str] | None:
         """
         Tier 3 Native Neural Indic Voice Synthesis via Microsoft Edge Neural TTS
-        using genuine Indian scripts + dynamic emotion rate/pitch/volume.
+        using genuine Indian scripts + dynamic emotion + character pitch/rate lock.
         Returns None cleanly on air-gapped offline machines so callers handle fallback.
         """
         try:
@@ -1131,6 +1798,10 @@ class VoiceCloner:
         pool = _EDGE_TTS_VOICE_POOLS.get(short_lang, _EDGE_TTS_VOICE_POOLS["hi"])
         voice_name = pool["female"] if gender == "female" else pool["male"]
         prosody = map_emotion_to_edge_tts_prosody(emotion=emotion, intensity=intensity)
+        base_rate = int(prosody["rate"].replace("%", "").replace("+", ""))
+        base_pitch = int(prosody["pitch"].replace("Hz", "").replace("+", ""))
+        eff_rate = f"{max(-25, min(30, base_rate + rate_offset_pct)):+d}%"
+        eff_pitch = f"{max(-20, min(16, base_pitch + pitch_offset_hz)):+d}Hz"
 
         mp3_path = out_dir / f"{seg_id}_edge.mp3"
         wav_path = out_dir / f"{seg_id}_edge.wav"
@@ -1139,8 +1810,8 @@ class VoiceCloner:
             comm = edge_tts.Communicate(
                 text,
                 voice_name,
-                rate=prosody["rate"],
-                pitch=prosody["pitch"],
+                rate=eff_rate,
+                pitch=eff_pitch,
                 volume=prosody["volume"],
                 connect_timeout=4,
                 receive_timeout=10,
@@ -1732,3 +2403,613 @@ class VoiceCloner:
             )
         )
         return output_wav
+
+    def _calibrate_ebur128_bus(
+        self,
+        *,
+        orig_audio_path: Path,
+        final_bus: np.ndarray,
+        orig_weight: np.ndarray,
+        sample_rate: int,
+        work_dir: Path,
+        master_wav: Path,
+        orig_pcm: np.ndarray | None = None,
+    ) -> tuple[float, float, float, float]:
+        """
+        Calibrate `final_bus` to match `orig_audio_path` integrated LUFS within +-0.8 LUFS and
+        LRA drift <= +0.8 LU while keeping `orig_weight == 1.0` windows 100% untouched.
+        Returns `(orig_i, orig_lra, dub_i, dub_lra)`.
+        """
+        pre_wav = work_dir / f"{master_wav.stem}_precal.wav"
+        comp_wav = work_dir / f"{master_wav.stem}_comp.wav"
+        orig_i, orig_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, orig_audio_path)
+
+        if orig_pcm is None and orig_audio_path.exists():
+            raw_o, sr_o = read_wav_float32(orig_audio_path)
+            if sr_o != sample_rate and raw_o.size > 0:
+                o0 = resample_mono(raw_o[:, 0], sr_o, sample_rate)
+                o1 = resample_mono(raw_o[:, 1], sr_o, sample_rate) if raw_o.shape[1] > 1 else o0
+                orig_pcm = np.stack([o0, o1], axis=1)
+            elif raw_o.ndim == 1 or raw_o.shape[1] == 1:
+                m_o = to_mono(raw_o)
+                orig_pcm = np.stack([m_o, m_o], axis=1)
+            else:
+                orig_pcm = raw_o[:, :2]
+
+        n_g = min(final_bus.shape[0], orig_weight.shape[0])
+        if orig_pcm is not None:
+            n_g = min(n_g, orig_pcm.shape[0])
+
+        def _restore_locked(bus: np.ndarray) -> np.ndarray:
+            if orig_pcm is None or n_g <= 0:
+                return bus
+            out = bus.copy()
+            w = orig_weight[:n_g]
+            out[:n_g] = w * orig_pcm[:n_g] + (1.0 - w) * out[:n_g]
+            return out
+
+        def _scale_dubbed_only(bus: np.ndarray, gain_lin: float) -> np.ndarray:
+            out = bus.copy()
+            if n_g > 0:
+                w = orig_weight[:n_g]
+                scale = w + (1.0 - w) * gain_lin
+                out[:n_g] = out[:n_g] * scale
+            return _restore_locked(out)
+
+        work_bus = _restore_locked(final_bus)
+        write_wav_pcm16(pre_wav, np.clip(work_bus, -0.98, 0.98), sample_rate)
+        cur_i, cur_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, pre_wav)
+
+        try:
+            # First gain-match dubbed windows cleanly toward orig_i BEFORE deciding whether LRA needs tightening
+            delta_db = float(np.clip(orig_i - cur_i, -9.0, 9.0))
+            if abs(delta_db) > 0.15:
+                work_bus = _scale_dubbed_only(work_bus, float(10.0 ** (delta_db / 20.0)))
+                write_wav_pcm16(pre_wav, np.clip(work_bus, -0.98, 0.98), sample_rate)
+                cur_i, cur_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, pre_wav)
+
+            if orig_lra >= 0.3 and cur_lra > (orig_lra + 0.55):
+                run_media_cmd(
+                    [
+                        self.settings.ffmpeg_bin,
+                        "-y",
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(pre_wav),
+                        "-af",
+                        "acompressor=threshold=-26dB:ratio=1.5:attack=20:release=220:makeup=1,alimiter=limit=0.95",
+                        "-acodec",
+                        "pcm_s16le",
+                        "-ar",
+                        str(sample_rate),
+                        "-ac",
+                        "2",
+                        str(comp_wav),
+                    ]
+                )
+                work_pcm, _ = read_wav_float32(comp_wav)
+                comp_bus = work_pcm[:, :2] if work_pcm.shape[1] >= 2 else np.repeat(work_pcm, 2, axis=1)
+                comp_bus = _restore_locked(comp_bus)
+                write_wav_pcm16(comp_wav, np.clip(comp_bus, -0.98, 0.98), sample_rate)
+                comp_i, comp_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, comp_wav)
+                if comp_lra <= cur_lra:
+                    work_bus = comp_bus
+                    cur_i, cur_lra = comp_i, comp_lra
+
+            # Final gain refinement strictly on non-locked dubbed windows
+            rem_db = float(np.clip(orig_i - cur_i, -6.0, 6.0))
+            if abs(rem_db) > 0.20:
+                work_bus = _scale_dubbed_only(work_bus, float(10.0 ** (rem_db / 20.0)))
+
+            # Soft-limit only dubbed regions while keeping locked windows untouched
+            if n_g > 0:
+                w = orig_weight[:n_g]
+                dub_mask = w < 0.999
+                dub_part = work_bus[:n_g]
+                max_dub = float(np.max(np.abs(dub_part[dub_mask[:, 0]]))) if np.any(dub_mask) else 0.0
+                if max_dub > 0.95:
+                    limited = np.tanh(dub_part * (0.95 / max_dub) * 1.12) * 0.95
+                    work_bus[:n_g] = w * (orig_pcm[:n_g] if orig_pcm is not None else dub_part) + (1.0 - w) * limited
+
+            work_bus = _restore_locked(work_bus)
+            write_wav_pcm16(master_wav, np.clip(work_bus, -0.98, 0.98), sample_rate)
+            fin_i, fin_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, master_wav)
+            rem2 = float(np.clip(orig_i - fin_i, -3.5, 3.5))
+            if abs(rem2) > 0.35:
+                work_bus = _scale_dubbed_only(work_bus, float(10.0 ** (rem2 / 20.0)))
+                write_wav_pcm16(master_wav, np.clip(work_bus, -0.98, 0.98), sample_rate)
+                fin_i, fin_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, master_wav)
+            return orig_i, orig_lra, fin_i, fin_lra
+        finally:
+            pre_wav.unlink(missing_ok=True)
+            comp_wav.unlink(missing_ok=True)
+
+    def synthesize_stage6_turns(
+        self,
+        *,
+        stage1_stems: dict[str, Any],
+        stage2_timeline: dict[str, Any],
+        stage3_cast: dict[str, Any],
+        stage5_payload: dict[str, Any],
+        ckpt_dir: Path,
+        target_language: str,
+        requested_engine: str = "auto",
+        commercial_safe_only: bool | None = None,
+        worker_health: dict[str, Any] | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """
+        DubForge v2.6 Stage 6:
+        - Auto Smart TTS Router (or explicit backend) respecting `commercial_safe_only`.
+        - Strict 1-character = 1-voice lock via `stage3_refs/<SPEAKER_XX>.wav` + `age_band`.
+        - Loanword transliteration for IndicF5 / Indic-Parler.
+        - Zero-lag leading silence removal (< 20 ms) + [0.88, 1.18] atempo + tail overflow allowance.
+        """
+        tgt = (target_language or "hi").strip().lower()[:2]
+        clips_dir = ckpt_dir / f"stage6_clips_{tgt}"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        eff_comm_safe = (
+            bool(commercial_safe_only)
+            if commercial_safe_only is not None
+            else self._effective_commercial_safe_only()
+        )
+        wh = self.probe_worker_health(worker_health) if worker_health is None and requested_engine == "auto" else worker_health
+        if worker_health is None and requested_engine != "auto" and self.remote_worker_url:
+            wh = self.probe_worker_health(None)
+        route = resolve_tts_engine(
+            target_lang=tgt,
+            requested_engine=requested_engine,
+            worker_health=wh,
+            commercial_safe_only=eff_comm_safe,
+        )
+        if route["engine"] == "commercial_safe_action_required":
+            raise RuntimeError(str(route["draft_cpu_fallback_warning"]))
+
+        dlg_wav = Path(str(stage1_stems["stage1_dialogue_wav"]))
+        total_dur = float(stage1_stems.get("duration_sec") or 0.0)
+        sing_zones = sorted(stage2_timeline.get("locked_singing_zones") or [], key=lambda z: float(z["start_s"]))
+        turns = sorted(stage5_payload.get("turns") or [], key=lambda t: (float(t["start_s"]), float(t["end_s"])))
+
+        char_by_id: dict[str, dict[str, Any]] = {
+            str(c["speaker_id"]): c for c in (stage3_cast.get("characters") or [])
+        }
+        spk_records: dict[str, SpeakerRecord] = {}
+        for sid, ch in char_by_id.items():
+            spk_records[sid] = SpeakerRecord(
+                job_id=f"ckpt_{stage1_stems.get('video_hash', 'v26')}",
+                speaker_label=sid,
+                display_name=sid,
+                ref_wav_path=str(ch.get("ref_wav_path") or ""),
+                ref_start_sec=0.0,
+                ref_end_sec=float(ch.get("ref_duration_s") or 4.0),
+                snr_db=float(ch.get("ref_snr_db") or 20.0),
+                total_speaking_sec=float(ch.get("total_speech_s") or 2.0),
+                pitch_median_hz=float(ch.get("median_f0_hz") or 140.0),
+                gender=str(ch.get("gender") or "male"),
+                timbre_profile=str(ch.get("timbre_profile") or "young_lead"),
+                casting_mode="dubbing_artist_bank" if (route["requested_engine"] in ("dubbing_artist_bank", "artist_bank") and ch.get("locked_artist_id")) else "actor_clone",
+                casting_artist_id=ch.get("locked_artist_id"),
+                casting_artist_name=str(ch.get("locked_artist_name") or "On-Screen Actor Clone"),
+                age_band=str(ch.get("age_band") or "young_adult"),
+                commercial_safe=bool(ch.get("locked_artist_commercial_safe", True)),
+            )
+
+        self.mode = route["engine"]
+        synth_clips: list[dict[str, Any]] = []
+        voice_locks_by_speaker: dict[str, set[str]] = {}
+        draft_warnings: set[str] = set()
+        if route.get("draft_cpu_fallback_warning"):
+            draft_warnings.add(str(route["draft_cpu_fallback_warning"]))
+
+        n_turns = len(turns)
+        for idx, t in enumerate(turns):
+            tid = str(t.get("turn_id") or f"turn_{idx + 1:03d}")
+            sid = str(t.get("speaker_id") or "SPEAKER_00")
+            if progress_callback is not None:
+                progress_callback(idx + 1, max(n_turns, 1), sid)
+
+            ts = float(t.get("start_s", 0.0))
+            te = float(t.get("end_s", ts + 0.5))
+            txt = str(t.get("target_text") or t.get("source_text") or "").strip()
+            if not txt:
+                continue
+
+            next_turn_s = float(turns[idx + 1]["start_s"]) if idx + 1 < n_turns else (total_dur or te + 2.0)
+            song_limits = [float(z["start_s"]) for z in sing_zones if float(z["start_s"]) >= ts - 0.02]
+            next_song_s = min(song_limits) if song_limits else (total_dur or te + 2.0)
+            max_overflow = min(next_turn_s - 0.08, next_song_s - 0.08)
+            allowed_end = max(te, max_overflow) if max_overflow > te else te
+
+            ch = char_by_id.get(sid) or {}
+            ref_wav_p = Path(str(ch["ref_wav_path"])) if ch.get("ref_wav_path") else None
+            ref_txt = str(ch.get("ref_text") or t.get("source_text") or "").strip()
+            gender = str(t.get("gender") or ch.get("gender") or "male")
+            age_band = str(t.get("age_band") or ch.get("age_band") or "young_adult")
+
+            seg_rec = SegmentRecord(
+                id=tid,
+                job_id=f"ckpt_{stage1_stems.get('video_hash', 'v26')}",
+                chunk_index=0,
+                segment_index=idx,
+                speaker_label=sid,
+                start_sec=ts,
+                end_sec=te,
+                chunk_start_sec=ts,
+                chunk_end_sec=te,
+                segment_type="dialogue",
+                skip_dub=False,
+                detected_lang=str(t.get("language") or tgt),
+                source_text=str(t.get("source_text") or ""),
+                translated_text=txt,
+                emotion=str(t.get("emotion") or "neutral"),
+                intensity=float(t.get("intensity") or 0.55),
+                source_rms_db=float(t.get("rms_db") or -18.0),
+                gender=gender,
+            )
+
+            res = self.synthesize_segment(
+                segment=seg_rec,
+                speaker=spk_records.get(sid),
+                target_language=tgt,
+                output_dir=clips_dir,
+                dialogue_wav_path=dlg_wav if dlg_wav.exists() else None,
+                cinema_reverb=not bool(stage1_stems.get("bypassed_separation", False)),
+                worker_health=wh,
+                commercial_safe_only=eff_comm_safe,
+                allowed_overflow_end_sec=allowed_end,
+                age_band=age_band,
+                ref_wav_override=ref_wav_p,
+                ref_text_override=ref_txt,
+            )
+            clip_pcm, clip_sr = read_wav_float32(res.tts_wav_path)
+            clip_dur = round(len(to_mono(clip_pcm)) / float(max(1, clip_sr)), 3)
+            vlock = res.voice_lock or f"{res.engine}:{sid}"
+            voice_locks_by_speaker.setdefault(sid, set()).add(vlock)
+            if res.draft_cpu_fallback_warning:
+                draft_warnings.add(res.draft_cpu_fallback_warning)
+
+            synth_clips.append(
+                {
+                    "turn_id": tid,
+                    "speaker_id": sid,
+                    "gender": gender,
+                    "age_band": age_band,
+                    "start_s": ts,
+                    "end_s": te,
+                    "target_text": txt,
+                    "tts_text_used": prepare_tts_text(txt, tgt, route["engine"]),
+                    "wav_path": str(res.tts_wav_path),
+                    "clip_duration_s": clip_dur,
+                    "atempo_factor": res.atempo_factor,
+                    "leading_silence_ms": res.leading_silence_ms,
+                    "voice_lock": vlock,
+                    "voice_name": res.voice_name,
+                    "engine": res.engine,
+                }
+            )
+
+        return {
+            "video_hash": stage1_stems.get("video_hash"),
+            "target_language": tgt,
+            "requested_engine": route["requested_engine"],
+            "resolved_route": route,
+            "commercial_safe_only": eff_comm_safe,
+            "draft_cpu_fallback_warning": sorted(draft_warnings)[0] if draft_warnings else None,
+            "voice_locks_by_speaker": {k: sorted(v) for k, v in voice_locks_by_speaker.items()},
+            "clips": synth_clips,
+            "cache_hit": False,
+        }
+
+    def compose_stage7_broadcast_mix(
+        self,
+        *,
+        stage1_stems: dict[str, Any],
+        stage2_timeline: dict[str, Any],
+        stage5_payload: dict[str, Any],
+        stage6_payload: dict[str, Any],
+        ckpt_dir: Path,
+        video_path: Path,
+        target_language: str,
+    ) -> dict[str, Any]:
+        """
+        DubForge v2.6 Stage 7:
+        - Places zero-lag Stage 6 clips with -40 ms psychoacoustic lead compensation.
+        - Enforces 0 dubbed overlap against LOCKED_SONG zones and preserves orig_48k.wav
+          across locked songs and untouched BGM/SFX montages.
+        - Applies -35 ms pre-onset / +75 ms post-tail asymmetric vocal mutes + -3.25 dB BGM ducking.
+        - Calibrates EBU R128 broadcast loudness (|dLUFS| <= 0.8, dLRA <= +0.8) & muxes
+          bit-exact -c:v copy video + clean UTF-8 mov_text/srt subtitles (0 [SPEAKER_*] leaks).
+        """
+        import subprocess
+
+        tgt = (target_language or "hi").strip().lower()[:2]
+        mix_dir = ckpt_dir / f"stage7_mix_{tgt}"
+        mix_dir.mkdir(parents=True, exist_ok=True)
+        sr = self.settings.stem_sample_rate
+
+        orig_wav = Path(str(stage1_stems["orig_48k_wav"]))
+        mus_wav = Path(str(stage1_stems["stage1_music_wav"]))
+        sfx_wav = Path(str(stage1_stems.get("stage1_effects_wav") or stage1_stems["stage1_music_wav"]))
+        orig_raw, orig_sr = read_wav_float32(orig_wav)
+        if orig_sr != sr:
+            o0 = resample_mono(orig_raw[:, 0], orig_sr, sr)
+            o1 = resample_mono(orig_raw[:, 1], orig_sr, sr) if orig_raw.shape[1] > 1 else o0
+            orig_pcm = np.stack([o0, o1], axis=1)
+        elif orig_raw.shape[1] == 1:
+            orig_pcm = np.repeat(orig_raw, 2, axis=1)
+        else:
+            orig_pcm = orig_raw[:, :2]
+
+        n_total = orig_pcm.shape[0]
+        total_dur = max(float(stage1_stems.get("duration_sec") or 0.0), n_total / float(sr))
+
+        sing_zones = sorted(stage2_timeline.get("locked_singing_zones") or [], key=lambda z: float(z["start_s"]))
+        clips = sorted(stage6_payload.get("clips") or [], key=lambda c: (float(c["start_s"]), float(c["end_s"])))
+
+        # Verify zero overlap against LOCKED_SONG windows & apply -40ms psychoacoustic lead
+        dialogue_bus = np.zeros((n_total, 2), dtype=np.float32)
+        seg_records: list[SegmentRecord] = []
+        placed_turns: list[dict[str, Any]] = []
+        prev_placed_end = 0.0
+        song_overlaps = 0
+
+        for idx, clip_info in enumerate(clips):
+            ts = float(clip_info["start_s"])
+            te = float(clip_info["end_s"])
+            wav_p = Path(str(clip_info["wav_path"]))
+            if not wav_p.exists():
+                continue
+
+            # Hard guard against overlapping any LOCKED_SONG zone
+            overlapping_song = False
+            for z in sing_zones:
+                zs, ze = float(z["start_s"]), float(z["end_s"])
+                ov = min(te, ze) - max(ts, zs)
+                dur_t = max(0.2, te - ts)
+                if ov > 0.0 and (ov / dur_t) >= 0.45:
+                    overlapping_song = True
+                    song_overlaps += 1
+                    break
+            if overlapping_song:
+                continue
+
+            c_pcm, c_sr = read_wav_float32(wav_p)
+            c_mono = resample_mono(to_mono(c_pcm), c_sr, sr) if c_sr != sr else to_mono(c_pcm)
+            c_stereo = np.stack([c_mono, c_mono], axis=1)
+
+            # -40 ms psychoacoustic lead compensation, clamped strictly after previous turn
+            place_start = max(0.0, ts - 0.040)
+            if idx > 0 and place_start < prev_placed_end + 0.015:
+                place_start = max(ts, prev_placed_end + 0.015)
+
+            # Strictly clamp placement end before next turn - 0.06s and before any LOCKED_SONG - 0.02s
+            next_turn_lim = float(clips[idx + 1]["start_s"]) - 0.06 if idx + 1 < len(clips) else total_dur
+            song_limits = [float(z["start_s"]) - 0.02 for z in sing_zones if float(z["start_s"]) >= place_start - 0.02]
+            next_song_lim = min(song_limits) if song_limits else total_dur
+            max_end_s = min(total_dur, max(te, min(next_turn_lim, next_song_lim)))
+            if next_song_lim < max_end_s:
+                max_end_s = next_song_lim
+
+            s_idx = min(n_total, max(0, int(round(place_start * sr))))
+            e_lim_idx = min(n_total, max(s_idx, int(round(max_end_s * sr))))
+            avail = max(0, e_lim_idx - s_idx)
+            if avail <= 0 or c_stereo.shape[0] == 0:
+                continue
+
+            take = min(c_stereo.shape[0], avail)
+            placed = c_stereo[:take].copy()
+            fade_in = min(int(0.010 * sr), take // 6)
+            fade_out = min(int(0.025 * sr), take // 4)
+            if fade_in > 0:
+                placed[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)[:, np.newaxis]
+            if fade_out > 0:
+                placed[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)[:, np.newaxis]
+            dialogue_bus[s_idx : s_idx + take] += placed
+
+            placed_end = (s_idx + take) / float(sr)
+            prev_placed_end = max(prev_placed_end, placed_end)
+
+            seg_records.append(
+                SegmentRecord(
+                    id=str(clip_info["turn_id"]),
+                    job_id="stage7",
+                    chunk_index=0,
+                    segment_index=idx,
+                    speaker_label=str(clip_info["speaker_id"]),
+                    start_sec=ts,
+                    end_sec=te,
+                    chunk_start_sec=ts,
+                    chunk_end_sec=te,
+                    segment_type="dialogue",
+                    skip_dub=False,
+                    translated_text=str(clip_info.get("target_text") or ""),
+                    tts_audio_path=str(wav_p),
+                    gender=str(clip_info.get("gender") or "male"),
+                )
+            )
+            placed_turns.append(
+                {
+                    "turn_id": str(clip_info["turn_id"]),
+                    "speaker_id": str(clip_info["speaker_id"]),
+                    "orig_start_s": ts,
+                    "placed_start_s": round(s_idx / float(sr), 3),
+                    "placed_end_s": round(placed_end, 3),
+                    "lead_comp_ms": round((s_idx / float(sr) - ts) * 1000.0, 1),
+                    "voice_lock": str(clip_info.get("voice_lock") or ""),
+                }
+            )
+
+        # Register locked singing zones explicitly so mix mask protects 100% of original songs
+        for s_idx_z, z in enumerate(sing_zones):
+            seg_records.append(
+                SegmentRecord(
+                    id=f"song_lock_{s_idx_z}",
+                    job_id="stage7",
+                    chunk_index=0,
+                    segment_index=1000 + s_idx_z,
+                    speaker_label="LOCKED",
+                    start_sec=float(z["start_s"]),
+                    end_sec=float(z["end_s"]),
+                    chunk_start_sec=float(z["start_s"]),
+                    chunk_end_sec=float(z["end_s"]),
+                    segment_type="singing",
+                    skip_dub=True,
+                    lock_reason=str(z.get("reason") or "LOCKED_SONG"),
+                    translated_text="",
+                )
+            )
+
+        dialogue_bus = np.clip(dialogue_bus, -0.98, 0.98)
+        dubbed_dlg_wav = mix_dir / f"stage7_dubbed_dialogue_{tgt}.wav"
+        write_wav_pcm16(dubbed_dlg_wav, dialogue_bus, sr)
+
+        # Mix stems (music ducked -3.25 dB during dialogue + untouched effects)
+        mus_raw, mus_sr = read_wav_float32(mus_wav)
+        if mus_sr != sr:
+            m0 = resample_mono(mus_raw[:, 0], mus_sr, sr)
+            m1 = resample_mono(mus_raw[:, 1], mus_sr, sr) if mus_raw.shape[1] > 1 else m0
+            mus_pcm = np.stack([m0, m1], axis=1)
+        elif mus_raw.shape[1] == 1:
+            mus_pcm = np.repeat(mus_raw, 2, axis=1)
+        else:
+            mus_pcm = mus_raw[:, :2]
+
+        sfx_raw, sfx_sr = read_wav_float32(sfx_wav)
+        if sfx_sr != sr:
+            s0 = resample_mono(sfx_raw[:, 0], sfx_sr, sr)
+            s1 = resample_mono(sfx_raw[:, 1], sfx_sr, sr) if sfx_raw.shape[1] > 1 else s0
+            sfx_pcm = np.stack([s0, s1], axis=1)
+        elif sfx_raw.shape[1] == 1:
+            sfx_pcm = np.repeat(sfx_raw, 2, axis=1)
+        else:
+            sfx_pcm = sfx_raw[:, :2]
+
+        def _fit_len(arr: np.ndarray) -> np.ndarray:
+            if arr.shape[0] >= n_total:
+                return arr[:n_total]
+            return np.pad(arr, ((0, n_total - arr.shape[0]), (0, 0)))
+
+        m_pad = _fit_len(mus_pcm)
+        s_pad = _fit_len(sfx_pcm)
+        bgm_duck_env = _compute_bgm_duck_envelope(seg_records, n_total, sr, duck_db=3.25)
+        stems_mix = np.clip(dialogue_bus + (bgm_duck_env * m_pad) + s_pad, -0.98, 0.98).astype(np.float32)
+
+        # Asymmetric [-35ms .. +75ms] mute windows on orig_48k; preserve 100% orig across LOCKED_SONG + montages
+        orig_weight = compute_orig_mix_mask(
+            seg_records,
+            n_total,
+            sr,
+            pre_mute_sec=0.035,
+            post_mute_sec=0.075,
+            lock_clamp_gap_sec=0.02,
+            preserve_unmasked_gaps=True,
+        )
+        blended_bus = (orig_weight * orig_pcm + (1.0 - orig_weight) * stems_mix).astype(np.float32)
+        master_wav = ckpt_dir / f"stage7_audio_master_{tgt}.wav"
+        orig_i, orig_lra, dub_i, dub_lra = self._calibrate_ebur128_bus(
+            orig_audio_path=orig_wav,
+            final_bus=blended_bus,
+            orig_weight=orig_weight,
+            sample_rate=sr,
+            work_dir=mix_dir,
+            master_wav=master_wav,
+            orig_pcm=orig_pcm,
+        )
+
+        # Verify song lock preservation numerically inside locked singing zones
+        master_pcm, _ = read_wav_float32(master_wav)
+        song_deltas: list[float] = []
+        song_dub_rms: list[float] = []
+        for z in sing_zones:
+            zs, ze = float(z["start_s"]), float(z["end_s"])
+            o_sl = slice_audio(to_mono(orig_pcm), sr, zs + 0.05, max(zs + 0.06, ze - 0.05))
+            m_sl = slice_audio(to_mono(master_pcm), sr, zs + 0.05, max(zs + 0.06, ze - 0.05))
+            d_sl = slice_audio(to_mono(dialogue_bus), sr, zs + 0.05, max(zs + 0.06, ze - 0.05))
+            if o_sl.size > 64 and m_sl.size > 64:
+                song_deltas.append(round(abs(_measure_active_rms_db(m_sl) - _measure_active_rms_db(o_sl)), 3))
+            if d_sl.size > 64:
+                song_dub_rms.append(float(np.max(np.abs(d_sl))))
+        song_lock_preserved = bool(
+            all(d < 0.5 for d in song_deltas)
+            and all(pk < 1e-4 for pk in song_dub_rms)
+        )
+
+        # Clean UTF-8 SRT subtitles (zero [SPEAKER_*] or stage bracket leaks)
+        srt_path = mix_dir / f"stage7_subtitles_{tgt}.srt"
+        _write_chunk_srt([s for s in seg_records if not s.skip_dub], srt_path)
+
+        ext = video_path.suffix.lower() if video_path.suffix.lower() in {".mp4", ".mkv"} else ".mp4"
+        sub_codec = "srt" if ext == ".mkv" else "mov_text"
+        master_mp4 = ckpt_dir / f"stage7_audio_master_{tgt}{ext}"
+
+        mux_cmd = [
+            self.settings.ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(video_path),
+            "-i",
+            str(master_wav),
+            "-i",
+            str(srt_path),
+            "-map",
+            "0:v:0?",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "192k",
+            "-c:s",
+            sub_codec,
+        ]
+        if ext == ".mp4":
+            mux_cmd.extend(["-movflags", "+faststart"])
+        mux_cmd.append(str(master_mp4))
+        run_media_cmd(mux_cmd)
+
+        # Extract muxed subtitles cleanly to verify 0 [SPEAKER_*] leaks
+        leaks = 0
+        try:
+            sub_probe = subprocess.run(
+                [self.settings.ffmpeg_bin, "-v", "error", "-i", str(master_mp4), "-map", "0:s:0", "-f", "srt", "-"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            leaks = len(re.findall(r"\[SPEAKER_|\[LOCKED\]", sub_probe.stdout or "", flags=re.IGNORECASE))
+        except Exception:
+            leaks = len(re.findall(r"\[SPEAKER_|\[LOCKED\]", srt_path.read_text(encoding="utf-8"), flags=re.IGNORECASE))
+
+        return {
+            "video_hash": stage1_stems.get("video_hash"),
+            "target_language": tgt,
+            "master_mp4_path": str(master_mp4),
+            "master_wav_path": str(master_wav),
+            "dubbed_dialogue_wav_path": str(dubbed_dlg_wav),
+            "srt_path": str(srt_path),
+            "orig_lufs": round(orig_i, 2),
+            "dub_lufs": round(dub_i, 2),
+            "lufs_delta": round(abs(dub_i - orig_i), 2),
+            "orig_lra": round(orig_lra, 2),
+            "dub_lra": round(dub_lra, 2),
+            "lra_delta": round(dub_lra - orig_lra, 2),
+            "song_lock_windows": len(sing_zones),
+            "song_lock_overlaps": song_overlaps,
+            "song_lock_rms_deltas_db": song_deltas,
+            "song_lock_preserved": song_lock_preserved,
+            "subtitle_tag_leaks": leaks,
+            "turns_mixed": placed_turns,
+            "cache_hit": False,
+        }

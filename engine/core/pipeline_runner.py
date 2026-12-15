@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -21,11 +22,24 @@ from engine.core.lipsync_compositor import (
     RemoteWorkerConfig,
 )
 from engine.core.speaker_bank import SpeakerBankBuilder, partition_speakers_by_gender
+from engine.core.stage_checkpoints import (
+    StageCheckpointManager,
+    compute_video_hash,
+    get_checkpoint_dir,
+)
 from engine.core.stem_separator import ThreeGateStemSeparator
 from engine.core.translator import IsochronousTranslator
 from engine.core.voice_casting import ActorVoiceBank
 from engine.core.voice_cloner import VoiceCloner
-from engine.db.database import CHUNK_STAGE_ORDER, ChunkRecord, DatabaseManager
+from engine.db.database import (
+    CHUNK_STAGE_ORDER,
+    ChunkRecord,
+    DatabaseManager,
+    JobRecord,
+    SegmentRecord,
+    SpeakerRecord,
+)
+from engine.settings_store import load_runtime_settings
 
 logger = logging.getLogger(__name__)
 
@@ -58,17 +72,23 @@ class RollingPipelineRunner:
         mode = str(job_config.get("voice_mode") or self.settings.default_voice_mode)
         return str(
             job_config.get("casting_mode")
-            or ("dubbing_artist_bank" if mode == "dubbing_artist_bank" else "actor_clone")
+            or ("dubbing_artist_bank" if mode in ("dubbing_artist_bank", "artist_bank") else "actor_clone")
         )
 
     def _cloner_for_job(self, job_config: dict[str, Any]) -> VoiceCloner:
         mode = str(job_config.get("voice_mode") or self.settings.default_voice_mode)
         worker_url = job_config.get("remote_worker_url") or self.settings.remote_worker_url
+        comm_safe = bool(
+            job_config["commercial_safe_only"]
+            if "commercial_safe_only" in job_config and job_config["commercial_safe_only"] is not None
+            else load_runtime_settings(self.settings).commercial_safe_only
+        )
         return VoiceCloner(
             self.settings,
             mode=mode,
             remote_worker_url=worker_url,
             casting_mode=self._casting_mode_for_job(job_config),
+            commercial_safe_only=comm_safe,
         )
 
     def _compositor_for_job(self, job_config: dict[str, Any]) -> LipSyncCompositor:
@@ -150,6 +170,19 @@ class RollingPipelineRunner:
                     "message": f"Split into {len(chunks)} lossless chunk(s)",
                 },
             )
+
+            if len(chunks) == 1:
+                if self._stage_lt(chunks[0], "completed"):
+                    await self._run_staged_single_chunk_job(
+                        job=job,
+                        chunk=chunks[0],
+                        job_ws=job_ws,
+                        compositor=compositor,
+                        emit=emit,
+                        report_from_thread=report_from_thread,
+                    )
+                await self._finalize_master_output(job, job_ws, emit)
+                return
 
             # 2. Global Speaker Bank Scan across sampled speech intervals BEFORE Chunk 0 renders (25%)
             msg_spk = "Scanning global speaker bank (speakers.json)..."
@@ -564,53 +597,7 @@ class RollingPipelineRunner:
                         },
                     )
 
-            # 4. Auto-concatenate all rendered chunks into final_master_dubbed.mp4 (95% -> 100%)
-            msg_cat = "Concatenating rendered chunks into final_master_dubbed.mp4..."
-            self.db.update_job_status(
-                job_id, "concatenating", progress=95.0, status_message=msg_cat
-            )
-            await emit(
-                job_id,
-                "job_progress",
-                {"status": "concatenating", "progress": 95.0, "message": msg_cat},
-            )
-
-            final_chunks = self.db.get_chunks(job_id)
-            rendered_paths = [
-                Path(c.rendered_video_path)
-                for c in final_chunks
-                if c.rendered_video_path and Path(c.rendered_video_path).exists()
-            ]
-            if not rendered_paths:
-                raise RuntimeError("No rendered chunk videos produced for final concatenation.")
-
-            final_output = Path(job.output_path or (job_ws / "final_master_dubbed.mp4"))
-            await asyncio.to_thread(
-                self.chunker.concatenate_chunks,
-                rendered_paths,
-                final_output,
-                True,
-            )
-
-            msg_done = "Completed — final_master_dubbed.mp4 ready"
-            self.db.update_job_status(
-                job_id,
-                "completed",
-                progress=100.0,
-                output_path=str(final_output),
-                status_message=msg_done,
-            )
-            await emit(
-                job_id,
-                "job_completed",
-                {
-                    "status": "completed",
-                    "progress": 100.0,
-                    "message": msg_done,
-                    "output_path": str(final_output),
-                    "download_url": f"/jobs/{job_id}/output",
-                },
-            )
+            await self._finalize_master_output(job, job_ws, emit)
         except asyncio.CancelledError:
             self.db.update_job_status(
                 job_id, "paused", status_message="Paused — click Resume Job to continue."
@@ -622,6 +609,514 @@ class RollingPipelineRunner:
                 job_id, "failed", error_message=str(exc), status_message=str(exc)
             )
             await emit(job_id, "job_failed", {"error": str(exc)})
+
+    async def _finalize_master_output(
+        self,
+        job: JobRecord,
+        job_ws: Path,
+        emit: EmitFn,
+    ) -> None:
+        """Auto-concatenate all rendered chunks into final_master_dubbed.mp4 (95% -> 100%)."""
+        job_id = job.id
+        msg_cat = "Concatenating rendered chunks into final_master_dubbed.mp4..."
+        self.db.update_job_status(
+            job_id, "concatenating", progress=95.0, status_message=msg_cat
+        )
+        await emit(
+            job_id,
+            "job_progress",
+            {"status": "concatenating", "progress": 95.0, "message": msg_cat},
+        )
+
+        final_chunks = self.db.get_chunks(job_id)
+        rendered_paths = [
+            Path(c.rendered_video_path)
+            for c in final_chunks
+            if c.rendered_video_path and Path(c.rendered_video_path).exists()
+        ]
+        if not rendered_paths:
+            raise RuntimeError("No rendered chunk videos produced for final concatenation.")
+
+        final_output = Path(job.output_path or (job_ws / "final_master_dubbed.mp4"))
+        await asyncio.to_thread(
+            self.chunker.concatenate_chunks,
+            rendered_paths,
+            final_output,
+            True,
+        )
+
+        msg_done = "Completed — final_master_dubbed.mp4 ready"
+        self.db.update_job_status(
+            job_id,
+            "completed",
+            progress=100.0,
+            output_path=str(final_output),
+            status_message=msg_done,
+        )
+        await emit(
+            job_id,
+            "job_completed",
+            {
+                "status": "completed",
+                "progress": 100.0,
+                "message": msg_done,
+                "output_path": str(final_output),
+                "download_url": f"/jobs/{job_id}/output",
+            },
+        )
+
+    async def _run_staged_single_chunk_job(
+        self,
+        *,
+        job: JobRecord,
+        chunk: ChunkRecord,
+        job_ws: Path,
+        compositor: LipSyncCompositor,
+        emit: EmitFn,
+        report_from_thread: Callable[[str, float, str], None],
+    ) -> None:
+        """Drive unified Stage 1-7 checkpoint pipeline for single-chunk Studio & benchmark jobs."""
+        job_id = job.id
+        source_path = Path(job.source_path)
+        rt_cfg = load_runtime_settings(self.settings)
+        eff_comm_safe = bool(
+            job.config["commercial_safe_only"]
+            if "commercial_safe_only" in job.config and job.config["commercial_safe_only"] is not None
+            else rt_cfg.commercial_safe_only
+        )
+        eff_polish = bool(rt_cfg.ai_studio_polish and rt_cfg.gemini_api_key)
+        eff_worker_url = (
+            job.config.get("remote_worker_url")
+            or rt_cfg.remote_worker_url
+            or self.settings.remote_worker_url
+        )
+        voice_mode = str(job.config.get("voice_mode") or self.settings.default_voice_mode)
+        asr_mode = str(job.config.get("asr_mode") or self.settings.default_asr_mode)
+        dub_only = bool(job.config.get("dub_only_source_lang", True))
+        eff_casting_mode = self._casting_mode_for_job(job.config)
+
+        mgr = StageCheckpointManager(self.settings)
+        vhash = compute_video_hash(source_path)
+        cdir = get_checkpoint_dir(self.settings, source_path, vhash)
+
+        # Stage 1: Neural vocal separation -> 25%
+        msg_s1 = "Separating vocals & music stems (Stage 1)..."
+        self.db.update_job_status(job_id, "separating_chunk_0", progress=25.0, status_message=msg_s1)
+        await emit(
+            job_id,
+            "job_progress",
+            {"status": "separating_chunk_0", "progress": 25.0, "message": msg_s1},
+        )
+        st1 = await asyncio.to_thread(mgr.run_stage1, source_path, ckpt_dir=cdir)
+
+        # Stage 2: Speech/song timeline + singing lock -> 45%
+        st2 = await asyncio.to_thread(mgr.run_stage2, source_path, ckpt_dir=cdir)
+        stems_dir = job_ws / "stems"
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        dlg_dst = stems_dir / f"chunk_{chunk.chunk_index:04d}_dialogue.wav"
+        mus_dst = stems_dir / f"chunk_{chunk.chunk_index:04d}_music.wav"
+        sfx_dst = stems_dir / f"chunk_{chunk.chunk_index:04d}_effects.wav"
+        if st1.get("stage1_dialogue_wav") and Path(str(st1["stage1_dialogue_wav"])).exists():
+            shutil.copy2(str(st1["stage1_dialogue_wav"]), dlg_dst)
+            chunk.dialogue_stem_path = str(dlg_dst)
+        if st1.get("stage1_music_wav") and Path(str(st1["stage1_music_wav"])).exists():
+            shutil.copy2(str(st1["stage1_music_wav"]), mus_dst)
+            chunk.music_stem_path = str(mus_dst)
+        sfx_src = st1.get("stage1_effects_wav") or st1.get("stage1_music_wav")
+        if sfx_src and Path(str(sfx_src)).exists():
+            shutil.copy2(str(sfx_src), sfx_dst)
+            chunk.effects_stem_path = str(sfx_dst)
+
+        sing_zones = st2.get("locked_singing_zones") or []
+        sing_sec = sum(max(0.0, float(z["end_s"]) - float(z["start_s"])) for z in sing_zones)
+        chunk.bypass_stem_sep = bool(st1.get("bypassed_separation", False))
+        chunk.singing_locked_sec = round(sing_sec, 3)
+        chunk.checkpoint_stage = "separated"
+        chunk.status = "separated"
+        chunk.metadata = {
+            **(chunk.metadata or {}),
+            "singing_windows": [
+                {
+                    "start": float(z["start_s"]),
+                    "end": float(z["end_s"]),
+                    "reason": str(z.get("reason") or "LOCKED_SONG"),
+                }
+                for z in sing_zones
+            ],
+        }
+        self.db.upsert_chunk(chunk)
+
+        msg_s2 = f"Stage 2 timeline & singing lock complete ({len(sing_zones)} song zone(s))"
+        self.db.update_job_status(job_id, "separated", progress=45.0, status_message=msg_s2)
+        await emit(
+            job_id,
+            "chunk_separated",
+            {
+                "chunk_index": chunk.chunk_index,
+                "bypassed": chunk.bypass_stem_sep,
+                "speech_ratio": chunk.speech_ratio,
+                "music_ratio": chunk.music_ratio,
+                "singing_locked_sec": chunk.singing_locked_sec,
+                "segment_count": len(st2.get("speech_segments") or []),
+                "progress": 45.0,
+                "message": msg_s2,
+            },
+        )
+
+        # Stage 4: Decoupled verbatim source ASR -> 52% .. 60%
+        msg_s4_0 = "Transcribing dialogue verbatim (Stage 4)..."
+        self.db.update_job_status(job_id, "transcribing_chunk_0", progress=52.0, status_message=msg_s4_0)
+        await emit(
+            job_id,
+            "job_progress",
+            {"status": "transcribing_chunk_0", "progress": 52.0, "message": msg_s4_0},
+        )
+        st4 = await asyncio.to_thread(
+            mgr.run_stage4,
+            source_path,
+            ckpt_dir=cdir,
+            source_language=job.source_language,
+            asr_mode=asr_mode,
+            use_t4_worker=bool(eff_worker_url),
+            dub_only_source_lang=dub_only,
+        )
+        det_lang = str(st4.get("source_language") or job.source_language or "en")
+        if job.source_language in ("", "auto") and det_lang and det_lang != "auto":
+            self.db.update_job_source_language(job_id, det_lang)
+        chunk.metadata = {
+            **(chunk.metadata or {}),
+            "detected_language": det_lang,
+            "asr_backend": st4.get("asr_backend"),
+        }
+        chunk.checkpoint_stage = "transcribed"
+        chunk.status = "transcribed"
+        self.db.upsert_chunk(chunk)
+        st4_segs = st4.get("segments") or []
+        await emit(
+            job_id,
+            "chunk_transcribed",
+            {
+                "chunk_index": chunk.chunk_index,
+                "detected_language": det_lang,
+                "transcribed_count": len(st4_segs),
+                "progress": 60.0,
+                "message": f"Transcribed dialogue {len(st4_segs)}/{len(st4_segs)} [{det_lang}]",
+            },
+        )
+
+        # Stage 3: Neural speaker diarization & audio-visual cast lock -> 65%
+        st3_raw = await asyncio.to_thread(
+            mgr.run_stage3,
+            source_path,
+            ckpt_dir=cdir,
+            source_language=job.source_language,
+            target_language=job.target_language,
+            commercial_safe_only=eff_comm_safe,
+            asr_mode=asr_mode,
+            use_t4_worker=bool(eff_worker_url),
+            dub_only_source_lang=dub_only,
+        )
+        st3 = StageCheckpointManager._retarget_cast_view(
+            self.settings, st3_raw, job.target_language, eff_comm_safe
+        )
+        db_speakers: list[SpeakerRecord] = []
+        for idx_c, ch in enumerate(st3.get("characters") or []):
+            if eff_casting_mode == "dubbing_artist_bank" and ch.get("locked_artist_id"):
+                c_mode = "dubbing_artist_bank"
+                c_aid = str(ch["locked_artist_id"])
+                c_aname = str(ch.get("locked_artist_name") or c_aid)
+                c_safe = bool(ch.get("locked_artist_commercial_safe", True))
+            else:
+                c_mode = "actor_clone"
+                c_aid = "actor_clone"
+                c_aname = "On-Screen Actor Clone"
+                c_safe = True
+            ref_wav = str(ch.get("ref_wav_path") or "")
+            db_speakers.append(
+                SpeakerRecord(
+                    job_id=job_id,
+                    speaker_label=str(ch.get("speaker_id") or f"SPEAKER_{idx_c:02d}"),
+                    display_name=str(ch.get("speaker_id") or f"SPEAKER_{idx_c:02d}"),
+                    ref_wav_path=ref_wav if ref_wav and Path(ref_wav).exists() else "",
+                    ref_start_sec=0.0,
+                    ref_end_sec=float(ch.get("ref_duration_s") or ch.get("total_speech_s") or 4.0),
+                    snr_db=float(ch.get("ref_snr_db") or 20.0),
+                    total_speaking_sec=float(ch.get("total_speech_s") or 0.0),
+                    pitch_median_hz=float(ch.get("median_f0_hz") or 140.0),
+                    gender=str(ch.get("gender") or "male"),
+                    timbre_profile=str(ch.get("timbre_profile") or "young_lead"),
+                    age_band=str(ch.get("age_band") or "young_adult"),
+                    casting_mode=c_mode,
+                    casting_artist_id=c_aid,
+                    casting_artist_name=c_aname,
+                    commercial_safe=c_safe,
+                )
+            )
+        self.db.replace_speakers(job_id, db_speakers)
+        msg_s3 = f"Character cast locked ({len(db_speakers)} character(s))"
+        self.db.update_job_status(job_id, "scanning_speakers", progress=65.0, status_message=msg_s3)
+        await emit(
+            job_id,
+            "speaker_bank_ready",
+            {
+                "speakers": [s.to_dict() for s in db_speakers],
+                "speaker_count": len(db_speakers),
+                "progress": 65.0,
+                "message": msg_s3,
+            },
+        )
+
+        # Stage 5: Direct cinema script translation & colloquial adaptation -> 68% .. 78%
+        msg_s5_0 = f"Translating cinema script ({det_lang} -> {job.target_language})..."
+        self.db.update_job_status(job_id, "translating_chunk_0", progress=68.0, status_message=msg_s5_0)
+        await emit(
+            job_id,
+            "job_progress",
+            {"status": "translating_chunk_0", "progress": 68.0, "message": msg_s5_0},
+        )
+        st5 = await asyncio.to_thread(
+            mgr.run_stage5,
+            source_path,
+            source_lang=job.source_language,
+            target_lang=job.target_language,
+            polish=eff_polish,
+            commercial_safe_only=eff_comm_safe,
+            ckpt_dir=cdir,
+            asr_mode=asr_mode,
+            use_t4_worker=bool(eff_worker_url),
+            dub_only_source_lang=dub_only,
+            gemini_api_key=rt_cfg.gemini_api_key,
+            gemini_model=rt_cfg.gemini_model,
+        )
+        chunk.checkpoint_stage = "translated"
+        chunk.status = "translated"
+        self.db.upsert_chunk(chunk)
+        st5_turns = st5.get("turns") or []
+        await emit(
+            job_id,
+            "chunk_translated",
+            {
+                "chunk_index": chunk.chunk_index,
+                "translated_count": len(st5_turns),
+                "progress": 78.0,
+                "message": f"Translated {len(st5_turns)} dialogue turn(s)",
+            },
+        )
+
+        # Stage 6: Smart emotional TTS synthesis & zero-lag trim -> 80% .. 92%
+        msg_s6_0 = f"Synthesizing voices (mode={voice_mode})..."
+        self.db.update_job_status(job_id, "dubbing_chunk_0", progress=80.0, status_message=msg_s6_0)
+        await emit(
+            job_id,
+            "job_progress",
+            {"status": "dubbing_chunk_0", "progress": 80.0, "message": msg_s6_0},
+        )
+
+        def on_tts_step(done_i: int, tot_i: int, spk_lbl: str) -> None:
+            frac = done_i / max(tot_i, 1)
+            report_from_thread(
+                "dubbing_chunk_0",
+                80.0 + frac * 12.0,
+                f"Synthesizing line {done_i}/{tot_i} ({spk_lbl})...",
+            )
+
+        st6 = await asyncio.to_thread(
+            mgr.run_stage6,
+            source_path,
+            target_lang=job.target_language,
+            source_lang=job.source_language,
+            voice_engine=voice_mode,
+            polish=eff_polish,
+            commercial_safe_only=eff_comm_safe,
+            use_t4_worker=bool(eff_worker_url),
+            dub_only_source_lang=dub_only,
+            remote_worker_url=eff_worker_url,
+            progress_callback=on_tts_step,
+            ckpt_dir=cdir,
+            asr_mode=asr_mode,
+        )
+
+        # Stage 7: Broadcast EBU R128 mastering & clean subtitle mux -> 93% .. 95%
+        st7 = await asyncio.to_thread(
+            mgr.run_stage7,
+            source_path,
+            target_lang=job.target_language,
+            source_lang=job.source_language,
+            voice_engine=voice_mode,
+            polish=eff_polish,
+            commercial_safe_only=eff_comm_safe,
+            use_t4_worker=bool(eff_worker_url),
+            dub_only_source_lang=dub_only,
+            remote_worker_url=eff_worker_url,
+            ckpt_dir=cdir,
+            asr_mode=asr_mode,
+        )
+
+        mix_dir = job_ws / "mix"
+        mix_dir.mkdir(parents=True, exist_ok=True)
+        dub_dlg_dst = mix_dir / f"chunk_{chunk.chunk_index:04d}_dubbed_dialogue.wav"
+        if st7.get("dubbed_dialogue_wav_path") and Path(str(st7["dubbed_dialogue_wav_path"])).exists():
+            shutil.copy2(str(st7["dubbed_dialogue_wav_path"]), dub_dlg_dst)
+            chunk.dubbed_audio_path = str(dub_dlg_dst)
+
+        ext = source_path.suffix.lower() if source_path.suffix.lower() in {".mp4", ".mkv"} else ".mp4"
+        rendered_dir = job_ws / "rendered"
+        rendered_dir.mkdir(parents=True, exist_ok=True)
+        rendered_mp4 = rendered_dir / f"chunk_{chunk.chunk_index:04d}_dubbed{ext}"
+        if st7.get("master_mp4_path") and Path(str(st7["master_mp4_path"])).exists():
+            shutil.copy2(str(st7["master_mp4_path"]), rendered_mp4)
+        chunk.rendered_video_path = str(rendered_mp4)
+
+        clip_by_tid = {str(c.get("turn_id") or ""): c for c in (st6.get("clips") or [])}
+        seg_records: list[SegmentRecord] = []
+        for idx_t, t in enumerate(st5_turns):
+            tid = str(t.get("turn_id") or f"turn_{idx_t + 1:03d}")
+            db_seg_id = tid if tid.startswith(job_id) else f"{job_id}_c{chunk.chunk_index:04d}_{tid}"
+            cinfo = clip_by_tid.get(tid) or {}
+            ts = float(t.get("start_s", 0.0))
+            te = float(t.get("end_s", ts + 0.5))
+            seg_records.append(
+                SegmentRecord(
+                    id=db_seg_id,
+                    job_id=job_id,
+                    chunk_index=chunk.chunk_index,
+                    segment_index=idx_t,
+                    speaker_label=str(t.get("speaker_id") or "SPEAKER_00"),
+                    start_sec=ts,
+                    end_sec=te,
+                    chunk_start_sec=ts,
+                    chunk_end_sec=te,
+                    segment_type="dialogue",
+                    skip_dub=False,
+                    confidence=0.95,
+                    detected_lang=str(det_lang if det_lang not in ("", "auto") else ""),
+                    source_text=str(t.get("source_text") or ""),
+                    translated_text=str(t.get("target_text") or ""),
+                    tts_audio_path=str(cinfo.get("wav_path") or "") or None,
+                    atempo_factor=float(cinfo.get("atempo_factor") or 1.0),
+                    emotion=str(t.get("emotion") or "neutral"),
+                    intensity=float(t.get("intensity") or 0.5),
+                    source_rms_db=float(t.get("rms_db") or -18.0),
+                    speaking_rate=float(t.get("words_per_sec") or 0.0),
+                    gender=str(t.get("gender") or "male"),
+                    delivery_style=str(t.get("register") or "cinema_colloquial"),
+                    status="synthesized",
+                )
+            )
+        for z_idx, z in enumerate(sing_zones):
+            zs, ze = float(z["start_s"]), float(z["end_s"])
+            seg_records.append(
+                SegmentRecord(
+                    id=f"{job_id}_c{chunk.chunk_index:04d}_song_{z_idx:03d}",
+                    job_id=job_id,
+                    chunk_index=chunk.chunk_index,
+                    segment_index=1000 + z_idx,
+                    speaker_label="LOCKED",
+                    start_sec=zs,
+                    end_sec=ze,
+                    chunk_start_sec=zs,
+                    chunk_end_sec=ze,
+                    segment_type="singing",
+                    skip_dub=True,
+                    lock_reason="singing_detected",
+                    confidence=float(z.get("max_singing_prob") or 0.8),
+                    status="locked",
+                )
+            )
+        for sec_idx, sec_seg in enumerate(st4.get("locked_secondary_segments") or []):
+            ss = float(sec_seg.get("start_sec", 0.0))
+            se = float(sec_seg.get("end_sec", ss + 0.5))
+            seg_records.append(
+                SegmentRecord(
+                    id=f"{job_id}_c{chunk.chunk_index:04d}_seclang_{sec_idx:03d}",
+                    job_id=job_id,
+                    chunk_index=chunk.chunk_index,
+                    segment_index=2000 + sec_idx,
+                    speaker_label=str(sec_seg.get("speaker_label") or "LOCKED"),
+                    start_sec=ss,
+                    end_sec=se,
+                    chunk_start_sec=ss,
+                    chunk_end_sec=se,
+                    segment_type=str(sec_seg.get("segment_type") or "dialogue"),
+                    skip_dub=True,
+                    lock_reason=str(sec_seg.get("lock_reason") or "secondary_language_locked"),
+                    detected_lang=str(sec_seg.get("detected_lang") or ""),
+                    source_text=str(sec_seg.get("source_text") or ""),
+                    status="locked",
+                )
+            )
+        seg_records.sort(key=lambda s: (s.start_sec, s.end_sec))
+        for new_i, seg_r in enumerate(seg_records):
+            seg_r.segment_index = new_i
+        self.db.replace_chunk_segments(job_id, chunk.chunk_index, seg_records)
+
+        if compositor.mode != LipSyncMode.OFF and chunk.dubbed_audio_path:
+            msg_ls = "Lip-sync compositing & final master muxing..."
+            self.db.update_job_status(
+                job_id, f"lipsync_chunk_{chunk.chunk_index}", progress=95.0, status_message=msg_ls
+            )
+            await emit(
+                job_id,
+                "job_progress",
+                {"status": f"lipsync_chunk_{chunk.chunk_index}", "progress": 95.0, "message": msg_ls},
+            )
+            comp_res = await asyncio.to_thread(
+                compositor.composite_chunk,
+                chunk,
+                seg_records,
+                rendered_mp4,
+                Path(chunk.dubbed_audio_path),
+                job_ws,
+            )
+            rendered_mp4 = comp_res.output_video_path
+            chunk.rendered_video_path = str(rendered_mp4)
+            chunk.metadata = {
+                **(chunk.metadata or {}),
+                "lipsync_mode": comp_res.mode,
+                "pass_through_ratio": comp_res.pass_through_ratio,
+                "compositor_backend": comp_res.compositor_backend,
+            }
+        else:
+            chunk.metadata = {
+                **(chunk.metadata or {}),
+                "lipsync_mode": "off",
+                "pass_through_ratio": 1.0,
+            }
+
+        chunk.metadata = {
+            **(chunk.metadata or {}),
+            "resolved_tts_route": st6.get("resolved_route"),
+            "draft_cpu_fallback_warning": st6.get("draft_cpu_fallback_warning"),
+            "stage7": {
+                "lufs_delta": st7.get("lufs_delta"),
+                "lra_delta": st7.get("lra_delta"),
+                "song_lock_preserved": st7.get("song_lock_preserved"),
+                "subtitle_tag_leaks": st7.get("subtitle_tag_leaks"),
+            },
+        }
+        chunk.checkpoint_stage = "completed"
+        chunk.status = "completed"
+        self.db.upsert_chunk(chunk)
+
+        warn_txt = str(st6.get("draft_cpu_fallback_warning") or "").strip()
+        msg_ready = (
+            f"Audio mastered ({warn_txt})"
+            if warn_txt
+            else "Audio mastered & chunk ready for preview"
+        )
+        self.db.update_job_status(job_id, "dubbing", progress=95.0, status_message=msg_ready)
+        await emit(
+            job_id,
+            "chunk_ready",
+            {
+                "chunk_index": chunk.chunk_index,
+                "rendered_video_path": str(rendered_mp4),
+                "preview_url": f"/jobs/{job_id}/chunks/{chunk.chunk_index}/preview",
+                "pass_through_ratio": chunk.metadata.get("pass_through_ratio", 1.0),
+                "progress": 95.0,
+                "message": msg_ready,
+            },
+        )
 
     async def regenerate_segment(
         self,

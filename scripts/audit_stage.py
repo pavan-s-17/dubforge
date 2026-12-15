@@ -219,21 +219,82 @@ def _print_stage3_summary(
     print("-" * 116)
 
 
+def _print_stage5_summary(st5: dict[str, Any]) -> None:
+    turns = st5.get("turns") or []
+    tgt = str(st5.get("target_language") or "hi").upper()
+    print(
+        f"[STAGE 5 - {tgt}] direct_indic_to_indic={st5.get('direct_indic_to_indic')} | "
+        f"register={st5.get('register')} | gemini_rejected={st5.get('gemini_rejected', False)} | "
+        f"backend={st5.get('translation_backend')} | cache_hit={st5.get('cache_hit', False)}"
+    )
+    print("-" * 116)
+    for t in turns:
+        ts = float(t.get("start_s", 0.0))
+        te = float(t.get("end_s", 0.0))
+        em = f"{t.get('emotion', 'neutral')}({float(t.get('intensity', 0.5)):.2f})"
+        rate = f"{float(t.get('aksharas_per_sec', 0.0)):.2f}ak/s {float(t.get('words_per_sec', 0.0)):.2f}w/s"
+        print(
+            f"S5 {t.get('turn_id', '-'):<9} | {_fmt_time(ts)} -> {_fmt_time(te)} | "
+            f"{t.get('speaker_id', '-'):<10} | {em:<15} | {rate:<17} | "
+            f"{t.get('source_text', '')} => {t.get('target_text', '')}"
+        )
+    print("-" * 116)
+
+
+def _print_stage6_summary(st6: dict[str, Any]) -> None:
+    clips = st6.get("clips") or []
+    route = st6.get("resolved_route") or {}
+    warn = st6.get("draft_cpu_fallback_warning")
+    print(
+        f"[STAGE 6] engine={route.get('engine')} ({route.get('label') or route.get('display_label')}) | "
+        f"commercial_safe={route.get('commercial_safe')} | clips={len(clips)} | "
+        f"locks_per_speaker={st6.get('voice_locks_by_speaker')}"
+    )
+    if warn:
+        print(f"  WARNING: {warn}")
+    print("-" * 116)
+    for c in clips:
+        print(
+            f"S6 {c.get('turn_id', '-'):<9} | {c.get('speaker_id', '-'):<10} | "
+            f"dur={float(c.get('clip_duration_s', 0.0)):4.2f}s | atempo={float(c.get('atempo_factor', 1.0)):4.2f}x | "
+            f"lead_sil={float(c.get('leading_silence_ms', 0.0)):4.1f}ms | {c.get('voice_lock', '')}"
+        )
+    print("-" * 116)
+
+
+def _print_stage7_summary(st7: dict[str, Any]) -> None:
+    print(
+        f"[STAGE 7] master={st7.get('master_mp4_path')} | "
+        f"orig_lufs={st7.get('orig_lufs')} dub_lufs={st7.get('dub_lufs')} |dLUFS|={st7.get('lufs_delta')} | "
+        f"orig_lra={st7.get('orig_lra')} dub_lra={st7.get('dub_lra')} dLRA={st7.get('lra_delta'):+.2f} | "
+        f"song_lock_preserved={st7.get('song_lock_preserved')} (overlaps={st7.get('song_lock_overlaps')}) | "
+        f"subtitle_tag_leaks={st7.get('subtitle_tag_leaks')}"
+    )
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="DubForge v2.5 Stage-by-Stage Checkpoint Audit CLI")
+    parser = argparse.ArgumentParser(description="DubForge v2.6 Stage-by-Stage Checkpoint Audit CLI")
     parser.add_argument("--video", required=True, help="Path to source video/audio file")
     parser.add_argument("--source-lang", default="auto", help="ISO source language code (te, hi, kn, ta, en, ja, auto)")
     parser.add_argument("--target-lang", default="hi", help="Target dubbing language code (default: hi)")
-    parser.add_argument("--stop-after-stage", type=int, default=4, choices=[1, 2, 3, 4], help="Stop cleanly after Stage 1, 2, 3, or 4")
+    parser.add_argument(
+        "--stop-after-stage",
+        type=int,
+        default=4,
+        choices=[1, 2, 3, 4, 5, 6, 7],
+        help="Stop cleanly after Stage 1, 2, 3, 4, 5, 6, or 7",
+    )
     parser.add_argument(
         "--resume-from-stage",
         type=int,
         default=None,
-        choices=[1, 2, 3, 4],
-        help="Optional stage to force re-run from (e.g., 3 reuses cached Stage 1, 2 & 4)",
+        choices=[1, 2, 3, 4, 5, 6, 7],
+        help="Optional stage to force re-run from (pipeline order: 1 -> 2 -> 4 -> 3 -> 5 -> 6 -> 7)",
     )
     parser.add_argument("--asr-mode", default="whisper_large_v3", help="whisper_large_v3 | gemini_cinema | fast_small")
-    parser.add_argument("--use-t4-worker", action="store_true", help="Route Whisper ASR to saved T4 Worker URL if healthy")
+    parser.add_argument("--voice-engine", default="auto", help="auto | indic_f5 | dubbing_artist_bank | indic_parler | chatterbox | fast_cpu")
+    parser.add_argument("--polish", action=argparse.BooleanOptionalAction, default=True, help="Enable/disable AI Studio Stage 5 polish")
+    parser.add_argument("--use-t4-worker", action="store_true", help="Route Whisper/TTS to saved T4 Worker URL if healthy")
     parser.add_argument("--verify-with-gemini", action="store_true", help="Run grounded Gemini transcription-only cross-check")
     parser.add_argument("--commercial-safe-only", action="store_true", default=None, help="Enforce commercial_safe_only voice/model filter")
     args = parser.parse_args()
@@ -245,10 +306,24 @@ def main() -> int:
     ckpt_dir = get_checkpoint_dir(settings, video_path, vhash)
     mgr = StageCheckpointManager(settings)
 
-    force_s1 = args.resume_from_stage == 1
-    force_s2 = args.resume_from_stage in (1, 2) or (args.resume_from_stage is None and args.stop_after_stage in (2, 4))
-    force_s4 = args.resume_from_stage in (1, 2, 4) or (args.resume_from_stage is None and args.stop_after_stage in (3, 4))
-    force_s3 = args.resume_from_stage in (1, 2, 3, 4, None) and args.stop_after_stage == 3
+    stage_order = {1: 1, 2: 2, 4: 3, 3: 4, 5: 5, 6: 6, 7: 7}
+    if args.resume_from_stage is not None:
+        r_ord = stage_order[args.resume_from_stage]
+        force_s1 = r_ord <= 1
+        force_s2 = r_ord <= 2
+        force_s4 = r_ord <= 3
+        force_s3 = r_ord <= 4
+        force_s5 = r_ord <= 5
+        force_s6 = r_ord <= 6
+        force_s7 = r_ord <= 7
+    else:
+        force_s1 = args.stop_after_stage == 1
+        force_s2 = args.stop_after_stage == 2
+        force_s4 = args.stop_after_stage == 4
+        force_s3 = args.stop_after_stage == 3
+        force_s5 = False
+        force_s6 = False
+        force_s7 = False
 
     if args.stop_after_stage == 1:
         st1 = mgr.run_stage1(video_path, ckpt_dir=ckpt_dir, force=force_s1)
@@ -280,19 +355,87 @@ def main() -> int:
         _print_stage3_summary(st3["stage1"], st3["stage2"], st3, st3["stage4"])
         return 0
 
-    st4 = mgr.run_stage4(
+    if args.stop_after_stage == 4:
+        st4 = mgr.run_stage4(
+            video_path=video_path,
+            ckpt_dir=ckpt_dir,
+            source_language=args.source_lang,
+            asr_mode=args.asr_mode,
+            use_t4_worker=args.use_t4_worker,
+            verify_with_gemini=args.verify_with_gemini,
+            force=force_s4,
+            force_stage2=force_s2,
+            force_stage1=force_s1,
+        )
+        _print_stage1_summary(st4["stage1"], ckpt_dir)
+        _print_audit_table(st4["stage1"], st4["stage2"], st4)
+        return 0
+
+    if args.stop_after_stage == 5:
+        st5 = mgr.run_stage5(
+            video_path=video_path,
+            source_lang=args.source_lang,
+            target_lang=args.target_lang,
+            polish=bool(args.polish),
+            commercial_safe_only=args.commercial_safe_only,
+            ckpt_dir=ckpt_dir,
+            asr_mode=args.asr_mode,
+            use_t4_worker=args.use_t4_worker,
+            force=force_s5,
+            force_stage3=force_s3,
+            force_stage4=force_s4,
+            force_stage2=force_s2,
+            force_stage1=force_s1,
+        )
+        _print_stage1_summary(st5["stage1"], ckpt_dir)
+        _print_stage5_summary(st5)
+        return 0
+
+    if args.stop_after_stage == 6:
+        st6 = mgr.run_stage6(
+            video_path=video_path,
+            target_lang=args.target_lang,
+            source_lang=args.source_lang,
+            voice_engine=args.voice_engine,
+            polish=bool(args.polish),
+            commercial_safe_only=args.commercial_safe_only,
+            use_t4_worker=args.use_t4_worker,
+            ckpt_dir=ckpt_dir,
+            asr_mode=args.asr_mode,
+            force=force_s6,
+            force_stage5=force_s5,
+            force_stage3=force_s3,
+            force_stage4=force_s4,
+            force_stage2=force_s2,
+            force_stage1=force_s1,
+        )
+        _print_stage1_summary(st6["stage1"], ckpt_dir)
+        _print_stage5_summary(st6["stage5"])
+        _print_stage6_summary(st6)
+        return 0
+
+    st7 = mgr.run_stage7(
         video_path=video_path,
-        ckpt_dir=ckpt_dir,
-        source_language=args.source_lang,
-        asr_mode=args.asr_mode,
+        target_lang=args.target_lang,
+        source_lang=args.source_lang,
+        voice_engine=args.voice_engine,
+        polish=bool(args.polish),
+        commercial_safe_only=args.commercial_safe_only,
         use_t4_worker=args.use_t4_worker,
-        verify_with_gemini=args.verify_with_gemini,
-        force=force_s4,
+        ckpt_dir=ckpt_dir,
+        asr_mode=args.asr_mode,
+        force=force_s7,
+        force_stage6=force_s6,
+        force_stage5=force_s5,
+        force_stage3=force_s3,
+        force_stage4=force_s4,
         force_stage2=force_s2,
         force_stage1=force_s1,
     )
-    _print_stage1_summary(st4["stage1"], ckpt_dir)
-    _print_audit_table(st4["stage1"], st4["stage2"], st4)
+    _print_stage1_summary(st7["stage1"], ckpt_dir)
+    _print_stage5_summary(st7["stage5"])
+    _print_stage6_summary(st7["stage6"])
+    _print_stage7_summary(st7)
     return 0
 
 

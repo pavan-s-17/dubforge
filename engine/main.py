@@ -23,6 +23,7 @@ from engine.config import DubForgeSettings, get_settings
 from engine.core.media_utils import read_wav_float32, to_mono
 from engine.core.pipeline_runner import RollingPipelineRunner
 from engine.core.voice_casting import ActorVoiceBank
+from engine.core.voice_cloner import resolve_tts_engine
 from engine.db.database import DatabaseManager, JobRecord
 from engine.settings_store import (
     clean_gemini_api_key,
@@ -42,6 +43,18 @@ def sanitize_local_path(raw_path: str | None) -> str:
     return raw_path.strip().strip('"').strip("'").strip()
 
 
+def sanitize_worker_url(raw_url: str | None) -> str:
+    """Strip whitespace, quotes, trailing slashes '/', and accidental pipes '|' from worker URLs."""
+    if not raw_url:
+        return ""
+    cleaned = raw_url.strip().strip('"').strip("'").strip()
+    while cleaned and cleaned[-1] in "|/ \t\r\n":
+        cleaned = cleaned[:-1]
+    while cleaned and cleaned[0] in "| \t\r\n":
+        cleaned = cleaned[1:]
+    return cleaned.strip()
+
+
 # ----------------------------------------------------------------------
 # Pydantic API Schemas
 # ----------------------------------------------------------------------
@@ -57,12 +70,12 @@ class CreateJobRequest(BaseModel):
         description="When source_language is concrete (not 'auto'), lock secondary languages untouched",
     )
     voice_mode: str = Field(
-        default="chatterbox_hi",
-        pattern="^(indicf5_actor_clone|dubbing_artist_bank|chatterbox_hi|indic_parler|fast_cpu|cloned)$",
+        default="auto",
+        pattern="^(auto|indic_f5|indicf5_actor_clone|dubbing_artist_bank|artist_bank|chatterbox|chatterbox_hi|indic_parler|fast_cpu|cloned)$",
     )
     casting_mode: str | None = Field(
         default=None,
-        pattern="^(actor_clone|dubbing_artist_bank)$",
+        pattern="^(actor_clone|dubbing_artist_bank|artist_bank)$",
     )
     asr_mode: str = Field(
         default="whisper_large_v3",
@@ -94,7 +107,7 @@ class RegenerateSegmentRequest(BaseModel):
     atempo_factor: float | None = Field(default=None, ge=0.85, le=1.28)
     emotion: str | None = Field(
         default=None,
-        pattern="^(angry|shouting|playful|romantic|pleading|tense|sarcastic|neutral)$",
+        pattern="^(angry|shouting|playful|happy|surprised|romantic|pleading|tense|sarcastic|neutral)$",
     )
     intensity: float | None = Field(default=None, ge=0.2, le=2.0)
     gender: str | None = Field(default=None, pattern="^(male|female)$")
@@ -108,6 +121,7 @@ class AIStudioSettingsRequest(BaseModel):
     ai_studio_polish: bool | None = Field(default=None)
     gemini_model: str | None = Field(default=None, max_length=64)
     remote_worker_url: str | None = Field(default=None, max_length=512)
+    worker_url: str | None = Field(default=None, max_length=512)
     use_vertexai: bool | None = Field(default=None)
     commercial_safe_only: bool | None = Field(default=None)
 
@@ -123,7 +137,8 @@ class TestAIStudioKeyRequest(BaseModel):
 class TestRemoteWorkerRequest(BaseModel):
     """Probe a Kaggle / Colab T4 FastAPI worker URL via the local sidecar."""
 
-    remote_worker_url: str = Field(..., min_length=4, max_length=512)
+    remote_worker_url: str | None = Field(default=None, max_length=512)
+    worker_url: str | None = Field(default=None, max_length=512)
 
 
 # ----------------------------------------------------------------------
@@ -305,31 +320,76 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
         }
 
     @app.get("/settings/ai-studio")
+    @app.get("/api/settings")
     def get_ai_studio_settings() -> dict[str, Any]:
         """Return masked AI Studio and T4 remote worker settings stored locally."""
-        return load_runtime_settings(settings).to_public_dict()
+        pub = load_runtime_settings(settings).to_public_dict()
+        pub["worker_url"] = pub.get("remote_worker_url", "")
+        return pub
 
     @app.post("/settings/ai-studio")
+    @app.post("/api/settings")
     def update_ai_studio_settings(payload: AIStudioSettingsRequest) -> dict[str, Any]:
         """Persist optional Gemini API key, AI Studio toggle, and T4 worker URL to workspace/settings.json."""
+        raw_worker = payload.remote_worker_url if payload.remote_worker_url is not None else payload.worker_url
+        cleaned_worker = sanitize_worker_url(raw_worker) if raw_worker is not None else None
         updated = save_runtime_settings(
             settings,
             gemini_api_key=payload.gemini_api_key,
             ai_studio_polish=payload.ai_studio_polish,
             gemini_model=payload.gemini_model,
-            remote_worker_url=(
-                sanitize_local_path(payload.remote_worker_url)
-                if payload.remote_worker_url is not None
-                else None
-            ),
+            remote_worker_url=cleaned_worker,
             use_vertexai=payload.use_vertexai,
             commercial_safe_only=payload.commercial_safe_only,
         )
         if updated.remote_worker_url:
             settings.remote_worker_url = updated.remote_worker_url
-        elif payload.remote_worker_url is not None:
+        elif raw_worker is not None:
             settings.remote_worker_url = None
-        return updated.to_public_dict()
+        pub = updated.to_public_dict()
+        pub["worker_url"] = pub.get("remote_worker_url", "")
+        return pub
+
+    @app.get("/settings/tts-route")
+    async def get_tts_route(
+        target_lang: str = Query(default="hi"),
+        voice_mode: str = Query(default="auto"),
+        commercial_safe_only: bool | None = Query(default=None),
+        probe_worker: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        """Resolve which neural TTS backend Stage 6 will select for `(target_lang, voice_mode)`."""
+        current = load_runtime_settings(settings)
+        eff_comm_safe = (
+            bool(commercial_safe_only)
+            if commercial_safe_only is not None
+            else bool(current.commercial_safe_only)
+        )
+        worker_url = sanitize_worker_url(current.remote_worker_url or settings.remote_worker_url)
+        worker_health: dict[str, Any] | None = None
+        if probe_worker and worker_url and (worker_url.startswith("http://") or worker_url.startswith("https://")):
+            try:
+                async with httpx.AsyncClient(timeout=3.0, follow_redirects=True) as client:
+                    r = await client.get(f"{worker_url}/health")
+                    if r.status_code < 400:
+                        body = r.json()
+                        if isinstance(body, dict):
+                            worker_health = body
+            except Exception:
+                worker_health = None
+        route = resolve_tts_engine(
+            target_lang=target_lang,
+            requested_engine=voice_mode,
+            worker_health=worker_health,
+            commercial_safe_only=eff_comm_safe,
+        )
+        return {
+            **route,
+            "label": route.get("display_label", route.get("engine", "")),
+            "remote_required": bool(route.get("engine") == "commercial_safe_action_required"),
+            "worker_url": worker_url,
+            "worker_reachable": bool(worker_health),
+            "worker_health": worker_health,
+        }
 
     @app.get("/settings/ai-studio/models")
     async def list_ai_studio_models() -> dict[str, Any]:
@@ -382,7 +442,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
     @app.post("/settings/remote-worker/test")
     async def test_remote_worker(payload: TestRemoteWorkerRequest) -> dict[str, Any]:
         """Server-side health probe against a Kaggle / Colab T4 Cloudflare tunnel URL."""
-        clean_url = sanitize_local_path(payload.remote_worker_url).rstrip("/")
+        clean_url = sanitize_worker_url(payload.remote_worker_url or payload.worker_url)
         if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
             return {
                 "ok": False,
@@ -391,26 +451,43 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
                 "detail": "Worker URL must start with http:// or https://",
             }
         health_url = f"{clean_url}/health"
-        try:
-            async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
-                resp = await client.get(health_url)
+        last_exc: Exception | None = None
+        for attempt in range(2):
             try:
-                body: Any = resp.json()
-            except Exception:
-                body = resp.text[:300]
-            return {
-                "ok": resp.status_code < 400,
-                "url": health_url,
-                "status_code": resp.status_code,
-                "detail": body,
-            }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "url": health_url,
-                "status_code": None,
-                "detail": str(exc),
-            }
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                    resp = await client.get(health_url)
+                try:
+                    body: Any = resp.json()
+                except Exception:
+                    body = resp.text[:300]
+                return {
+                    "ok": resp.status_code < 400,
+                    "url": health_url,
+                    "sanitized_url": clean_url,
+                    "status_code": resp.status_code,
+                    "detail": body,
+                }
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(3.0)
+
+        err_str = str(last_exc or "Connection failed")
+        if "getaddrinfo failed" in err_str.lower() or "11001" in err_str or "name or service not known" in err_str.lower():
+            hint = (
+                f"DNS lookup failed ({err_str}). If using Kaggle/Colab trycloudflare.com, wait 5s after "
+                "starting the tunnel, verify there is no trailing '|' or typo in the URL, or run 'ipconfig /flushdns' "
+                "on Windows if switching tunnels."
+            )
+        else:
+            hint = err_str
+        return {
+            "ok": False,
+            "url": health_url,
+            "sanitized_url": clean_url,
+            "status_code": None,
+            "detail": hint,
+        }
 
     @app.post("/jobs/upload", status_code=status.HTTP_201_CREATED)
     async def upload_media_file(file: UploadFile = File(...)) -> dict[str, Any]:
@@ -525,15 +602,16 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             config={
                 "voice_mode": payload.voice_mode,
                 "casting_mode": (
-                    payload.casting_mode
-                    or ("dubbing_artist_bank" if payload.voice_mode == "dubbing_artist_bank" else "actor_clone")
+                    ("dubbing_artist_bank" if payload.casting_mode == "artist_bank" else payload.casting_mode)
+                    or ("dubbing_artist_bank" if payload.voice_mode in ("dubbing_artist_bank", "artist_bank") else "actor_clone")
                 ),
                 "asr_mode": payload.asr_mode,
                 "lipsync_mode": payload.lipsync_mode,
                 "dub_only_source_lang": payload.dub_only_source_lang,
+                "commercial_safe_only": bool(load_runtime_settings(settings).commercial_safe_only),
                 "remote_worker_url": (
-                    sanitize_local_path(payload.remote_worker_url)
-                    or load_runtime_settings(settings).remote_worker_url
+                    sanitize_worker_url(payload.remote_worker_url)
+                    or sanitize_worker_url(load_runtime_settings(settings).remote_worker_url)
                     or None
                 ),
                 "min_chunk_sec": payload.min_chunk_sec or settings.target_chunk_min_sec,
@@ -825,6 +903,7 @@ def create_app(custom_settings: DubForgeSettings | None = None) -> FastAPI:
             casting_mode=mode,
             casting_artist_id=artist_id,
             casting_artist_name=artist_name,
+            commercial_safe=(bool(art.commercial_safe) if artist_id != "actor_clone" else True),
         )
         if updated_spk is None:
             raise HTTPException(status_code=404, detail=f"Speaker not found: {speaker_label}")

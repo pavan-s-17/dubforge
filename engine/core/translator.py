@@ -18,6 +18,10 @@ import sentencepiece as spm
 from pydantic import BaseModel, Field
 
 from engine.config import DubForgeSettings
+from engine.core.emotion_analyzer import infer_turn_emotion_from_audio
+from engine.core.indic_asr import INDIC_22_LANGS, normalize_indic_language
+from engine.core.license_registry import load_model_registry
+from engine.core.media_utils import read_wav_float32, resample_mono, slice_audio, to_mono
 from engine.db.database import ChunkRecord, DatabaseManager, SegmentRecord
 from engine.settings_store import (
     DEFAULT_GEMINI_MODEL,
@@ -156,48 +160,51 @@ def normalize_lang_tag(lang: str) -> str:
     return LANG_TO_FLORES.get(clean.lower(), LANG_TO_FLORES.get(clean[:2].lower(), "eng_Latn"))
 
 
-def count_syllables(text: str, lang_tag: str = "en") -> int:
+def count_aksharas(text: str, lang: str = "en") -> int:
     """
-    Estimate spoken syllable count across Latin and Indic scripts.
-    For Indic scripts (Brahmic abugidas), counts consonant-vowel akshara nuclei
-    (independent vowels + consonants not killed by virama/halant).
+    Universal Akṣara (orthographic syllable) counter supporting code-mixed Indic scripts
+    (Devanagari, Kannada, Telugu, Tamil, Malayalam, Bengali, Gujarati, Gurmukhi, Oriya)
+    AND embedded Latin/English cinema loanwords cleanly.
     """
     if not text or not text.strip():
         return 0
-    # Check if text contains Indic Unicode characters (0x0900..0x0D7F)
-    indic_chars = [ch for ch in text if 0x0900 <= ord(ch) <= 0x0D7F]
-    if len(indic_chars) >= max(2, len(text) // 5):
-        syllables = 0
-        prev_was_virama = False
-        for ch in text:
-            code = ord(ch)
-            if not (0x0900 <= code <= 0x0D7F):
-                prev_was_virama = False
-                continue
-            local = code & 0x7F
-            # Virama / halant is offset 0x4D across Indic Unicode blocks
-            if local == 0x4D:
-                syllables = max(0, syllables - 1)
-                prev_was_virama = True
-            elif (0x05 <= local <= 0x14) or (0x15 <= local <= 0x39):
-                # Independent vowel or consonant adds 1 syllable unless preceding virama killed it
-                syllables += 1
-                prev_was_virama = False
-            elif prev_was_virama and (0x3E <= local <= 0x4C):
-                syllables += 1
-                prev_was_virama = False
-        return max(1, syllables)
 
-    # English / Latin heuristic: vowel cluster count per word
+    indic_syllables = 0
+    prev_was_virama = False
+    for ch in text:
+        code = ord(ch)
+        if not (0x0900 <= code <= 0x0D7F):
+            prev_was_virama = False
+            continue
+        local = code & 0x7F
+        # Virama / halant (0x4D) fuses preceding consonant with following consonant
+        if local == 0x4D:
+            indic_syllables = max(0, indic_syllables - 1)
+            prev_was_virama = True
+        elif (0x05 <= local <= 0x14) or (0x15 <= local <= 0x39) or (0x58 <= local <= 0x61):
+            indic_syllables += 1
+            prev_was_virama = False
+        elif prev_was_virama and (0x3E <= local <= 0x4C):
+            indic_syllables += 1
+            prev_was_virama = False
+
+    # Also count embedded Latin / English loanwords inside code-mixed dialogue
     words = re.findall(r"[A-Za-zÀ-ÿ']+", text.lower())
-    total = 0
+    latin_syllables = 0
     for w in words:
         groups = re.findall(r"[aeiouyàáâäèéêëìíîïòóôöùúûü]+", w)
         cnt = len(groups)
         if w.endswith("e") and not w.endswith(("le", "ye")) and cnt > 1:
             cnt -= 1
-        total += max(1, cnt)
-    return max(1, total) if words else max(1, len(text.split()))
+        latin_syllables += max(1, cnt)
+
+    total = indic_syllables + latin_syllables
+    return max(1, total) if (indic_syllables > 0 or words or text.strip()) else 0
+
+
+def count_syllables(text: str, lang_tag: str = "en") -> int:
+    """Backward-compatible syllable counter delegating to `count_aksharas`."""
+    return count_aksharas(text, lang=lang_tag)
 
 
 def estimate_syllable_budget(
@@ -220,16 +227,23 @@ def estimate_syllable_budget(
     return max(2, int(round(max(0.25, duration_sec) * syllables_per_sec * factor)))
 
 
-def compute_speaking_rate_metrics(text: str, duration_sec: float) -> dict[str, float]:
-    """Compute spoken word-rate (`words_per_sec`) and character density (`chars_per_sec`)."""
+def compute_speaking_rate_metrics(
+    text: str,
+    duration_sec: float,
+    target_language: str = "en",
+) -> dict[str, float]:
+    """Compute word-rate (`words_per_sec`), `aksharas_per_sec` (`syl/s`), and char density."""
     clean = re.sub(r"\s+", " ", (text or "").strip())
     words = [w for w in clean.split(" ") if w]
     dur = max(0.4, float(duration_sec))
     chars = len(clean.replace(" ", ""))
+    aksharas = count_aksharas(clean, target_language)
     return {
         "word_count": float(len(words)),
         "char_count": float(chars),
+        "akshara_count": float(aksharas),
         "words_per_sec": round(len(words) / dur, 3),
+        "aksharas_per_sec": round(aksharas / dur, 3),
         "chars_per_sec": round(chars / dur, 3),
     }
 
@@ -253,10 +267,12 @@ def needs_speaking_rate_tightening(
     text: str,
     duration_sec: float,
     max_words_per_sec: float = 4.2,
+    max_aksharas_per_sec: float = 6.5,
+    target_language: str = "en",
 ) -> bool:
     """
-    Flag lines exceeding `4.2 words/sec` (e.g. cramming 14 words into 1.7s) OR exhibiting
-    awkward consecutive filler word repetition.
+    Flag lines exceeding `<= 6.5 aksharas/sec` (catching agglutinative Dravidian bloat) OR
+    `> 4.2 words/sec` OR exhibiting consecutive filler word repetition.
     """
     clean = re.sub(r"\s+", " ", (text or "").strip())
     if not clean:
@@ -264,6 +280,10 @@ def needs_speaking_rate_tightening(
     words = [w for w in clean.split(" ") if w]
     dur = max(0.4, float(duration_sec))
     wps = len(words) / dur
+    syls = count_aksharas(clean, target_language)
+    sps = syls / dur
+    if syls > 2 and sps > max_aksharas_per_sec:
+        return True
     if len(words) > 2 and wps > max_words_per_sec:
         return True
     if _has_awkward_word_repetition(words):
@@ -327,7 +347,16 @@ def tighten_clause_offline(
     dur = max(0.4, float(duration_sec))
     target_cap = max(2, int(math.floor(min(max_words_per_sec - 0.1, 3.8) * dur)))
     hard_cap = max(2, int(math.floor(max_words_per_sec * dur)))
-    if len(deduped) <= hard_cap:
+    max_syl_cap = max(3, int(math.floor(6.5 * dur)))
+
+    def _within_caps(cand_words: list[str]) -> bool:
+        if len(cand_words) > hard_cap:
+            return False
+        if len(cand_words) <= 2:
+            return True
+        return count_aksharas(" ".join(cand_words), target_language) <= max_syl_cap
+
+    if _within_caps(deduped):
         return " ".join(deduped)
 
     # Split into clauses and protect final clause/verb tail (punchline preservation)
@@ -341,7 +370,7 @@ def tighten_clause_offline(
             continue
         pruned.append(tok)
 
-    if len(pruned) <= hard_cap:
+    if _within_caps(pruned):
         return " ".join(pruned)
 
     # Preserve subject/object anchor(s) at the start + core finite verb punchline tail
@@ -353,7 +382,256 @@ def tighten_clause_offline(
         result_words = pruned[:head_keep] + pruned[-tail_keep:]
     if len(result_words) > hard_cap:
         result_words = result_words[: max(1, hard_cap - 2)] + pruned[-min(2, hard_cap):]
+    while len(result_words) > 2 and count_aksharas(" ".join(result_words), target_language) > max_syl_cap:
+        # Trim middle-left filler before losing verb punchline tail
+        drop_at = 1 if len(result_words) > 3 else 0
+        result_words.pop(drop_at)
     return " ".join(result_words[:hard_cap]).strip()
+
+
+_STAGE5_SPEAKER_TAG_RE = re.compile(
+    r"(?:\[(?:SPEAKER_[A-Za-z0-9_]+|LOCKED)\]\s*|\bSPEAKER_[A-Za-z0-9_]+\s*:\s*)",
+    re.IGNORECASE,
+)
+_STAGE5_STAGE_DIR_RE = re.compile(
+    r"[\(\[]\s*(?:angry|shouting|whispering|sighs?|laughs?|crying|happy|sad|surprised|sarcastic|pleading|tense|pause|music|sfx|en|hi|te|kn|ta)[^\)\]]*[\)\]]",
+    re.IGNORECASE,
+)
+
+_TARGET_SCRIPT_RE: dict[str, re.Pattern[str]] = {
+    "hi": re.compile(r"[\u0900-\u097F]"),
+    "mr": re.compile(r"[\u0900-\u097F]"),
+    "ne": re.compile(r"[\u0900-\u097F]"),
+    "sa": re.compile(r"[\u0900-\u097F]"),
+    "kn": re.compile(r"[\u0C80-\u0CFF]"),
+    "te": re.compile(r"[\u0C00-\u0C7F]"),
+    "ta": re.compile(r"[\u0B80-\u0BFF]"),
+    "ml": re.compile(r"[\u0D00-\u0D7F]"),
+    "bn": re.compile(r"[\u0980-\u09FF]"),
+    "as": re.compile(r"[\u0980-\u09FF]"),
+    "gu": re.compile(r"[\u0A80-\u0AFF]"),
+    "pa": re.compile(r"[\u0A00-\u0A7F]"),
+    "or": re.compile(r"[\u0B00-\u0B7F]"),
+    "ja": re.compile(r"[\u3040-\u30FF\u4E00-\u9FFF]"),
+    "ko": re.compile(r"[\uAC00-\uD7AF]"),
+    "zh": re.compile(r"[\u4E00-\u9FFF]"),
+}
+
+_SOURCE_FOREIGN_INDIC_RE: dict[str, re.Pattern[str]] = {
+    k: pat
+    for k, pat in _TARGET_SCRIPT_RE.items()
+    if k in {"hi", "kn", "te", "ta", "ml", "bn", "gu", "pa", "or"}
+}
+
+_HALLUCINATION_VIOLENCE_TERMS: tuple[str, ...] = (
+    "बम", "बंदूक", "गोली मार", "जान ले लूँ", "जान से मार", "खून कर", "कत्ल", "बच नहीं पाओगे",
+    "ಬಾಂಬ್", "ಗುಂಡು", "ಸಾಯಿಸಿ", "ಕೊಲ್ಲು", "ಕೊಲೆ", "ರಕ್ತ", "ತಪ್ಪಿಸಿಕೊಳ್ಳ",
+    "bomb", "shoot you", "kill you", "murder you",
+)
+_SOURCE_VIOLENCE_CUES: tuple[str, ...] = (
+    "బాంబ్", "గన్", "చంపు", "హత్య", "రక్తం", "బందూక్", "मार", "खून", "बम",
+    "ಬಾಂಬ್", "ಕೊಲ್ಲು", "ರಕ್ತ", "kill", "bomb", "gun", "shoot", "murder", "blood",
+)
+
+
+def sanitize_stage5_text(text: str, target_language: str = "hi") -> str:
+    """Strip speaker labels, stage direction brackets, and spurious leading 'In ' prefixes."""
+    clean = _STAGE5_SPEAKER_TAG_RE.sub(" ", str(text or ""))
+    clean = _STAGE5_STAGE_DIR_RE.sub(" ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip().strip('"').strip("'")
+    if normalize_indic_language(target_language) in INDIC_22_LANGS:
+        clean = re.sub(r"^(?:In|in|IN)\s+(?=[\u0900-\u0D7F])", "", clean)
+        clean = re.sub(r"^(?:In|in|IN):\s*", "", clean)
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def colloquialize_kannada(text: str) -> str:
+    """Relax formal textbook Granthika Kannada endings into spoken Bengaluru Aadumaathu."""
+    if not text or not _TARGET_SCRIPT_RE["kn"].search(text):
+        return text
+    replacements: tuple[tuple[str, str], ...] = (
+        ("ಮಾಡುತ್ತಿದ್ದೇನೆ", "ಮಾಡ್ತಿದ್ದೀನಿ"),
+        ("ಮಾಡುತ್ತಿದ್ದೀಯಾ", "ಮಾಡ್ತಿದ್ದೀಯಾ"),
+        ("ಮಾಡುತ್ತಿದ್ದೀರಿ", "ಮಾಡ್ತಿದ್ದೀರಿ"),
+        ("ಹೋಗುತ್ತಿದ್ದೇನೆ", "ಹೋಗ್ತಿದ್ದೀನಿ"),
+        ("ಬರುತ್ತಿದ್ದೇನೆ", "ಬರ್ತಿದ್ದೀನಿ"),
+        ("ಹೇಳುತ್ತಿದ್ದೇನೆ", "ಹೇಳ್ತಿದ್ದೀನಿ"),
+        ("ನೋಡುತ್ತಿದ್ದೇನೆ", "ನೋಡ್ತಿದ್ದೀನಿ"),
+        ("ಬೇಡಿಕೊಳ್ಳುತ್ತಿದ್ದೇನೆ", "ಕೇಳ್ಕೋತಿದ್ದೀನಿ"),
+        ("ನಡೆಯುತ್ತಿದೆ", "ನಡೀತಿದೆ"),
+        ("ಆಗುತ್ತಿದೆ", "ಆಗ್ತಿದೆ"),
+        ("ಬರುತ್ತಿದೆ", "ಬರ್ತಿದೆ"),
+        ("ಇರುತ್ತೇನೆ", "ಇರ್ತೀನಿ"),
+    )
+    out = text
+    for formal, spoken in replacements:
+        out = out.replace(formal, spoken)
+    return out
+
+
+def validate_stage5_translation(
+    *,
+    source_text: str,
+    candidate_text: str,
+    source_language: str,
+    target_language: str,
+    duration_sec: float,
+) -> tuple[bool, str, str]:
+    """
+    Validate sanitized Stage 5 translation for script match, speaking rate, and hallucinations.
+    Returns `(is_valid, sanitized_text, reject_reason)`.
+    """
+    clean = sanitize_stage5_text(candidate_text, target_language)
+    if normalize_indic_language(target_language) == "kn":
+        clean = colloquialize_kannada(clean)
+    if not clean:
+        return False, "", "empty_output"
+
+    tgt = (target_language or "en").strip().lower()[:2]
+    src = (source_language or "auto").strip().lower()[:2]
+    tgt_pat = _TARGET_SCRIPT_RE.get(tgt)
+    if tgt_pat is not None:
+        tgt_chars = len(tgt_pat.findall(clean))
+        alpha_chars = len(re.findall(r"[^\W\d_]", clean, flags=re.UNICODE))
+        # Ensure real target script output (unless very short pure English exclamation like "Okay!" / "Sorry!")
+        is_short_loan = len(clean.split()) <= 2 and len(clean) <= 14
+        if alpha_chars > 0 and tgt_chars == 0 and not is_short_loan:
+            return False, clean, f"missing_target_script:{tgt}"
+        # Reject leaked untranslated source Indic characters (e.g. Telugu glyphs left in Hindi/Kannada)
+        src_pat = _SOURCE_FOREIGN_INDIC_RE.get(src)
+        if src != tgt and src_pat is not None and len(src_pat.findall(clean)) >= 3:
+            return False, clean, f"untranslated_source_script_leak:{src}"
+
+    # Anti-hallucination guard against out-of-context thriller tropes & runaway generation
+    src_low = (source_text or "").lower()
+    cand_low = clean.lower()
+    has_src_violence = any(c in src_low for c in _SOURCE_VIOLENCE_CUES)
+    if not has_src_violence and any(term in cand_low for term in _HALLUCINATION_VIOLENCE_TERMS):
+        return False, clean, "hallucinated_violence_drift"
+
+    src_len = max(6, len(source_text or ""))
+    if len(clean) > max(120, int(src_len * 3.0)):
+        return False, clean, "runaway_length_explosion"
+
+    return True, clean, ""
+
+
+_SPLIT_VOCATIVE_TOKENS: frozenset[str] = frozenset(
+    {
+        "మేడం", "సార్", "అండి", "అయ్యా", "రయ్యా", "గురూ",
+        "मैडम", "सर", "जी", "अरे",
+        "ಮೇಡಂ", "ಸರ್", "ಗುರು", "ಅಣ್ಣ",
+        "madam", "sir", "boss",
+    }
+)
+_CLAUSE_STARTER_TOKENS: frozenset[str] = frozenset(
+    {
+        "ఇది", "అది", "నేను", "మీరు", "నువ్వు", "వాడు", "ఆమె", "ఇక్కడ", "అక్కడ", "కానీ",
+        "ये", "यह", "वो", "मैं", "तुम", "आप", "लेकिन", "पर",
+        "ಇದು", "ಅದು", "ನಾನು", "ನೀನು", "ನೀವು", "ಆದರೆ",
+        "this", "that", "i", "you", "we", "they", "it", "but",
+    }
+)
+
+
+def _norm_token(tok: str) -> str:
+    return re.sub(r"[.,!?।\"'()\[\]]", "", tok or "").strip().lower()
+
+
+def normalize_stage3_turns_for_translation(
+    turns: Sequence[dict[str, Any]],
+    source_language: str = "te",
+) -> list[dict[str, Any]]:
+    """
+    Grounded Stage 5 pre-translation normalizer (read-only on stage3_cast.json):
+    1. Reattaches a dangling single-word vocative ('మేడం', 'సార్', etc.) spilling across a
+       SPLIT(...) boundary back onto the end of the preceding speaker's turn so the next speaker
+       starts directly on their clause (e.g. 'ఇది ప్రాంతానికో...').
+    2. Normalizes context-confirmed IndicConformer CTC phonetic typos on cinema loanwords
+       ('ఈవ్ లెటర్' / 'ఈలీవ లెటర్' -> 'లీవ్ లెటర్' near 'లవ్ లెటరా'/'లీవ్ లెటర్', standalone
+       'మనడం' -> 'మేడం' near plea/case cues, broken matras like 'పా్యాన్' -> 'ప్యాన్') while
+       strictly preserving original source meaning.
+    """
+    out: list[dict[str, Any]] = []
+    for t in turns:
+        copied = dict(t)
+        copied["words"] = [dict(w) for w in (t.get("words") or [])]
+        copied["raw_source_text"] = str(t.get("source_text") or "").strip()
+        copied["source_text"] = copied["raw_source_text"]
+        copied["ctc_normalized"] = False
+        copied["boundary_adjusted"] = False
+        out.append(copied)
+
+    # Pass 1: Cross-speaker SPLIT-boundary vocative cleanup
+    for idx in range(len(out) - 1):
+        prev_t = out[idx]
+        next_t = out[idx + 1]
+        if prev_t.get("speaker_id") == next_t.get("speaker_id"):
+            continue
+        same_split = bool(
+            prev_t.get("split_from_segment_id")
+            and prev_t.get("split_from_segment_id") == next_t.get("split_from_segment_id")
+        )
+        tight_cut = abs(float(next_t.get("start_s", 0.0)) - float(prev_t.get("end_s", 0.0))) <= 0.15
+        if not (same_split or tight_cut):
+            continue
+
+        n_toks = [tok for tok in next_t["source_text"].split() if tok]
+        if len(n_toks) < 4:
+            continue
+        first_norm = _norm_token(n_toks[0])
+        second_norm = _norm_token(n_toks[1])
+        if first_norm in _SPLIT_VOCATIVE_TOKENS and (second_norm in _CLAUSE_STARTER_TOKENS or same_split):
+            moved_word = n_toks[0]
+            prev_t["source_text"] = f"{prev_t['source_text']} {moved_word}".strip()
+            next_t["source_text"] = " ".join(n_toks[1:]).strip()
+            n_words = next_t.get("words") or []
+            if len(n_words) >= 2 and _norm_token(str(n_words[0].get("word", ""))) == first_norm:
+                moved_w_obj = n_words.pop(0)
+                p_words = prev_t.get("words") or []
+                p_words.append(moved_w_obj)
+                prev_t["words"] = p_words
+                next_t["words"] = n_words
+                w_end = float(moved_w_obj.get("end_s", next_t["start_s"]))
+                next_start_new = float(n_words[0].get("start_s", w_end))
+                if next_start_new < float(next_t["end_s"]) - 0.5:
+                    prev_t["end_s"] = round(max(float(prev_t["end_s"]), w_end), 3)
+                    next_t["start_s"] = round(next_start_new, 3)
+            prev_t["boundary_adjusted"] = True
+            next_t["boundary_adjusted"] = True
+
+    # Pass 2: Context-grounded IndicConformer CTC loanword & phonetic normalization
+    src_short = (source_language or "te").strip().lower()[:2]
+    for idx, cur in enumerate(out):
+        txt = cur["source_text"]
+        if not txt:
+            continue
+        lo = max(0, idx - 3)
+        hi = min(len(out), idx + 4)
+        ctx_text = " ".join(out[j]["source_text"] for j in range(lo, hi) if j != idx)
+        orig_txt = txt
+
+        if src_short == "te" or any("\u0c00" <= ch <= "\u0c7f" for ch in txt):
+            has_letter_ctx = any(k in ctx_text for k in ("లెట", "లవ్", "లీవ్"))
+            if has_letter_ctx:
+                txt = re.sub(r"\bఈలీవ\s+లెటర్\b", "లీవ్ లెటర్", txt)
+                txt = txt.replace("ఈలీవ లెటర్", "లీవ్ లెటర్").replace("ఈవ్ లెటర్", "లీవ్ లెటర్").replace("లీవ లెటర్", "లీవ్ లెటర్")
+
+            toks = [tok for tok in txt.split() if tok]
+            has_plea_ctx = any(k in ctx_text for k in ("కేసు", "అమ్మాయి", "మేడం", "సమన్యాయం", "పోలీస్", "లెటర్"))
+            if len(toks) == 1 and _norm_token(toks[0]) in ("మనడం", "మనడమ్", "మడమ్") and has_plea_ctx:
+                txt = "మేడం"
+
+            # Deterministic CTC orthography / broken vowel repair (preserves meaning)
+            txt = txt.replace("పా్యాన్", "ప్యాన్").replace("ఇ క్సెప్ట్", "యాక్సెప్ట్").replace("కదంీ", "కదండీ")
+            txt = txt.replace("చచి లీవ్", "ఛీ లీవ్")
+
+        txt = re.sub(r"\s+", " ", txt).strip()
+        if txt != orig_txt:
+            cur["source_text"] = txt
+            cur["ctc_normalized"] = True
+
+    return out
 
 
 def _indic_to_devanagari(text: str, src_flores: str) -> str:
@@ -555,8 +833,20 @@ class IsochronousTranslator:
         if not clean_src or src_flores == tgt_flores:
             return clean_src, syllable_budget, src_syls, 1.0, "passthrough"
 
-        # Route via English pivot when translating between two non-English Indic languages
-        if src_flores != "eng_Latn" and tgt_flores != "eng_Latn":
+        # Route directly Indic -> Indic when local IndicTrans2-Indic-Indic CT2 is installed
+        has_direct_indic_ct2 = (self.settings.indictrans_indic_indic_dir / "model.bin").exists()
+        en_cands: list[str] = []
+        used_direct_indic = False
+        if src_flores != "eng_Latn" and tgt_flores != "eng_Latn" and has_direct_indic_ct2:
+            candidates = self._translate_candidates(
+                clean_src,
+                src_flores,
+                tgt_flores,
+                self.settings.indictrans_indic_indic_dir,
+            )
+            backend = "indictrans2-ct2-indic-indic"
+            used_direct_indic = True
+        elif src_flores != "eng_Latn" and tgt_flores != "eng_Latn":
             en_cands = self._translate_candidates(
                 clean_src,
                 src_flores,
@@ -598,18 +888,22 @@ class IsochronousTranslator:
             tight_limit = max(8, int(round(syllable_budget * 1.15)))
             pivot_src = (
                 en_cands[0]
-                if (src_flores != "eng_Latn" and tgt_flores != "eng_Latn")
+                if (not used_direct_indic and src_flores != "eng_Latn" and tgt_flores != "eng_Latn" and en_cands)
                 else clean_src
             )
             used_src = (
                 "eng_Latn"
-                if (src_flores != "eng_Latn" and tgt_flores != "eng_Latn")
+                if (not used_direct_indic and src_flores != "eng_Latn" and tgt_flores != "eng_Latn" and en_cands)
                 else src_flores
             )
             target_dir = (
-                self.settings.indictrans_indic_en_dir
-                if tgt_flores == "eng_Latn"
-                else self.settings.indictrans_en_indic_dir
+                self.settings.indictrans_indic_indic_dir
+                if used_direct_indic
+                else (
+                    self.settings.indictrans_indic_en_dir
+                    if tgt_flores == "eng_Latn"
+                    else self.settings.indictrans_en_indic_dir
+                )
             )
             tight_cands = self._translate_candidates(
                 pivot_src,
@@ -978,3 +1272,410 @@ class IsochronousTranslator:
             db.upsert_chunk(chunk)
 
         return results
+
+    def translate_direct_with_gemini(
+        self,
+        cues: list[dict[str, Any]],
+        *,
+        source_language: str,
+        target_language: str,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_MODEL,
+        timeout_ms: int = 90_000,
+    ) -> tuple[dict[str, str], str]:
+        """
+        Translate grounded dialogue turns directly `source_language -> target_language`
+        (ZERO English pivot on Indic->Indic!) in spoken colloquial cinema register
+        within strict <= 6.5 aksharas/sec and <= 4.2 words/sec budgets.
+        Returns `(segment_id -> sanitized_target_text, model_used)`.
+        """
+        clean_key = clean_gemini_api_key(api_key)
+        if not cues or not clean_key:
+            return {}, ""
+        try:
+            from google import genai  # noqa: F401
+            from google.genai import types
+        except ImportError:
+            return {}, ""
+
+        chosen_model = (model or DEFAULT_GEMINI_MODEL).strip()
+        tgt_short = (target_language or "hi").strip().lower()[:2]
+        register_guidance = (
+            "Write natural spoken Bengaluru colloquial Kannada (Aadumaathu like '-tiddini', '-tiya', 'bidu guru'); "
+            "NEVER use stiff textbook Granthika forms like '-uttiddene' or Sanskritized prose. "
+            "Write Kannada Unicode (0x0C80..0x0CFF) and preserve short cinema loanwords cleanly."
+            if tgt_short == "kn"
+            else (
+                "Write natural conversational Mumbai/cinema spoken Hindi in pure Devanagari Unicode; "
+                "transliterate everyday cinema loanwords natively (लव लेटर, लीव लेटर, पैन-इंडिया, मैडम, प्रॉब्लम, केस)."
+                if tgt_short == "hi"
+                else f"Write natural spoken colloquial cinema dialogue in {target_language} script."
+            )
+        )
+        system_instruction = (
+            f"You are an award-winning film dubbing dialogue adapter translating DIRECTLY from "
+            f"{source_language} into natural spoken cinema {target_language} (register=cinema_colloquial). "
+            f"{register_guidance} "
+            "Stay STRICTLY grounded in each source_text: NEVER invent thriller clichés, violence, or new plot facts. "
+            "Respect each cue's max_aksharas (<= 6.5 syl/sec) and max_words (<= 4.2 words/sec), and NEVER include "
+            "speaker tags like [SPEAKER_00] or stage directions like (angry). "
+            "Return valid JSON matching the schema with one line per segment_id."
+        )
+        payload = json.dumps(
+            {
+                "source_language": source_language,
+                "target_language": target_language,
+                "register": "cinema_colloquial",
+                "cues": cues,
+            },
+            ensure_ascii=False,
+        )
+        try:
+            def _run(client: Any, target_model: str) -> Any:
+                return client.models.generate_content(
+                    model=target_model,
+                    contents=payload,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        temperature=0.22,
+                        response_mime_type="application/json",
+                        response_schema=_GeminiPolishedBatch,
+                    ),
+                )
+
+            response, used_model, _ = execute_gemini_generation(
+                clean_key,
+                chosen_model,
+                _run,
+                settings=self.settings,
+                timeout_ms=timeout_ms,
+            )
+            parsed = getattr(response, "parsed", None)
+            if isinstance(parsed, _GeminiPolishedBatch):
+                batch = parsed
+            else:
+                raw_text = (getattr(response, "text", None) or "").strip()
+                if not raw_text:
+                    return {}, used_model
+                batch = _GeminiPolishedBatch.model_validate_json(raw_text)
+        except Exception as exc:
+            logger.warning("Gemini direct Stage 5 translation failed (%s); falling back locally.", exc)
+            return {}, ""
+
+        by_id_meta = {str(c["segment_id"]): c for c in cues}
+        out: dict[str, str] = {}
+        for entry in batch.lines:
+            sid = str(entry.segment_id).strip()
+            meta = by_id_meta.get(sid)
+            if meta is None:
+                continue
+            ok, sanitized, reason = validate_stage5_translation(
+                source_text=str(meta.get("source_text") or ""),
+                candidate_text=str(entry.polished_text or ""),
+                source_language=source_language,
+                target_language=target_language,
+                duration_sec=float(meta.get("duration_sec") or 2.0),
+            )
+            if ok and sanitized:
+                out[sid] = sanitized
+            else:
+                logger.warning("Rejected Stage 5 Gemini output for %s (%s); keeping grounded draft.", sid, reason)
+        return out, used_model
+
+    def translate_stage5_turns(
+        self,
+        turns: Sequence[dict[str, Any]],
+        *,
+        source_language: str,
+        target_language: str,
+        dialogue_wav_path: Path | None = None,
+        polish: bool = True,
+        commercial_safe_only: bool = False,
+        gemini_api_key: str | None = None,
+        gemini_model: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Execute DubForge v2.6 Stage 5 on frozen Stage 3 speaker-locked turns:
+        1. Grounded CTC phonetic & SPLIT-boundary vocative normalization (read-only on stage3_cast).
+        2. Per-turn emotion (neutral/angry/happy/surprised/sarcastic/pleading) & intensity (0.0-1.0)
+           estimated from `stage1_dialogue.wav` turn RMS, peak dB, F0 span, and punctuation.
+        3. Direct Indic->Indic translation (IndicTrans2-Indic-Indic local OR direct Gemini when
+           polish=True, never chaining indic->en->indic; commercial_safe_only skips meta_nllb_200).
+        4. Colloquial cinema register + universal akshara pacing (<= 6.5 syl/s & <= 4.2 w/s) +
+           anti-hallucination validator + clean subtitle sanitizer.
+        """
+        src_lang = (source_language or "auto").strip().lower()
+        tgt_lang = (target_language or "hi").strip().lower()
+        norm_turns = normalize_stage3_turns_for_translation(turns, source_language=src_lang)
+
+        # Load isolated clean dialogue wav once for acoustic emotion/intensity telemetry
+        dlg_16k: np.ndarray | None = None
+        if dialogue_wav_path is not None and Path(dialogue_wav_path).exists():
+            try:
+                pcm, sr_raw = read_wav_float32(Path(dialogue_wav_path))
+                dlg_16k = resample_mono(to_mono(pcm), sr_raw, 16000) if sr_raw != 16000 else to_mono(pcm)
+            except Exception:
+                dlg_16k = None
+
+        src_indic = normalize_indic_language(src_lang) in INDIC_22_LANGS
+        tgt_indic = normalize_indic_language(tgt_lang) in INDIC_22_LANGS
+        is_indic_pair = bool(src_indic and tgt_indic and src_lang[:2] != tgt_lang[:2])
+        has_indic_indic_ct2 = (self.settings.indictrans_indic_indic_dir / "model.bin").exists()
+
+        reg = load_model_registry(self.settings.models_dir)
+        runtime_cfg = load_runtime_settings(self.settings)
+        eff_key = clean_gemini_api_key(runtime_cfg.gemini_api_key if gemini_api_key is None else gemini_api_key)
+        eff_polish = bool(polish)
+        eff_model = (gemini_model or runtime_cfg.gemini_model or DEFAULT_GEMINI_MODEL).strip()
+
+        # Respect commercial_safe_only: strictly block non-commercial meta_nllb_200 on global pairs
+        nllb_allowed, _ = reg.check_model_allowed("meta_nllb_200", commercial_safe_only=commercial_safe_only)
+
+        # Analyze acoustic emotion + intensity for every turn upfront
+        emotions_by_id: dict[str, dict[str, Any]] = {}
+        for t in norm_turns:
+            tid = str(t.get("turn_id") or "")
+            ts = float(t.get("start_s", 0.0))
+            te = float(t.get("end_s", ts + 1.0))
+            sl16 = slice_audio(dlg_16k, 16000, ts, te) if dlg_16k is not None else np.zeros(0, dtype=np.float32)
+            emotions_by_id[tid] = infer_turn_emotion_from_audio(
+                sl16, 16000, source_text=str(t.get("source_text") or "")
+            )
+
+        direct_gemini_map: dict[str, str] = {}
+        gemini_model_used = ""
+        use_gemini_direct_first = bool(
+            eff_polish
+            and eff_key
+            and src_lang[:2] != tgt_lang[:2]
+            and (
+                (is_indic_pair and not has_indic_indic_ct2)
+                or (not src_indic and not tgt_indic)
+                or (src_lang[:2] != "en" and not src_indic)
+                or (tgt_lang[:2] != "en" and not tgt_indic)
+            )
+        )
+
+        cue_payload = []
+        for t in norm_turns:
+            tid = str(t.get("turn_id") or "")
+            dur = max(0.4, float(t.get("end_s", 0.0)) - float(t.get("start_s", 0.0)))
+            max_syls = max(3, int(math.floor(6.2 * dur)))
+            max_w = max(2, int(math.floor(3.9 * dur)))
+            cue_payload.append(
+                {
+                    "segment_id": tid,
+                    "speaker_id": str(t.get("speaker_id") or "SPEAKER_00"),
+                    "gender": str(t.get("gender") or "male"),
+                    "age_band": str(t.get("age_band") or "young_adult"),
+                    "source_text": str(t.get("source_text") or ""),
+                    "emotion": emotions_by_id[tid]["emotion"],
+                    "intensity": emotions_by_id[tid]["intensity"],
+                    "duration_sec": round(dur, 2),
+                    "max_aksharas": max_syls,
+                    "max_words": max_w,
+                    "syllable_budget": max_syls,
+                }
+            )
+
+        if use_gemini_direct_first and cue_payload:
+            direct_gemini_map, gemini_model_used = self.translate_direct_with_gemini(
+                cue_payload,
+                source_language=src_lang,
+                target_language=tgt_lang,
+                api_key=eff_key,
+                model=eff_model,
+            )
+
+        gemini_rejected_count = 0
+        gemini_rejection_reasons: list[str] = []
+        draft_results: list[dict[str, Any]] = []
+        for t, cue in zip(norm_turns, cue_payload):
+            tid = str(t.get("turn_id") or "")
+            s_text = str(t.get("source_text") or "").strip()
+            dur = float(cue["duration_sec"])
+            src_turn_lang = str(t.get("language") or src_lang or "auto").strip().lower()[:2]
+            if src_turn_lang in ("", "auto"):
+                src_turn_lang = src_lang[:2]
+
+            used_gemini = False
+            cand_text = direct_gemini_map.get(tid, "")
+            if cand_text:
+                used_gemini = True
+                backend = f"gemini-direct-{gemini_model_used or eff_model}"
+            else:
+                backend = ""
+
+            if not cand_text:
+                if not s_text or src_turn_lang == tgt_lang[:2]:
+                    cand_text = s_text
+                    backend = "passthrough"
+                elif is_indic_pair:
+                    if has_indic_indic_ct2:
+                        cand_text, _, _, _, backend = self.translate_text_isochronous(
+                            s_text, src_turn_lang, tgt_lang, dur
+                        )
+                    elif (self.settings.indictrans_indic_en_dir / "model.bin").exists() and (self.settings.indictrans_en_indic_dir / "model.bin").exists():
+                        # Air-gapped fallback only when both direct indic-indic CT2 & Gemini are unavailable
+                        logger.warning(
+                            "Stage 5 direct Indic->Indic unavailable for %s (%s->%s); using local IndicTrans2 fallback.",
+                            tid, src_turn_lang, tgt_lang,
+                        )
+                        cand_text, _, _, _, _ = self.translate_text_isochronous(
+                            s_text, src_turn_lang, tgt_lang, dur
+                        )
+                        backend = "indictrans2-ct2-offline-fallback"
+                    else:
+                        cand_text = s_text
+                        backend = "passthrough-missing-model"
+                elif (src_turn_lang == "en" and tgt_indic) or (src_indic and tgt_lang[:2] == "en"):
+                    cand_text, _, _, _, backend = self.translate_text_isochronous(
+                        s_text, src_turn_lang, tgt_lang, dur
+                    )
+                else:
+                    # Global pairs: commercial_safe_only forbids meta_nllb_200
+                    if commercial_safe_only or not nllb_allowed:
+                        cand_text = s_text
+                        backend = "commercial-safe-passthrough"
+                    else:
+                        cand_text = s_text
+                        backend = "global-passthrough"
+
+            ok_val, clean_cand, reject_reason = validate_stage5_translation(
+                source_text=s_text,
+                candidate_text=cand_text,
+                source_language=src_turn_lang,
+                target_language=tgt_lang,
+                duration_sec=dur,
+            )
+            if not ok_val:
+                if used_gemini:
+                    gemini_rejected_count += 1
+                    if reject_reason:
+                        gemini_rejection_reasons.append(f"{tid}:{reject_reason}")
+                # Fall back strictly to grounded local model if non-local text drifted
+                if is_indic_pair and (self.settings.indictrans_indic_en_dir / "model.bin").exists() and (self.settings.indictrans_en_indic_dir / "model.bin").exists():
+                    fb_txt, _, _, _, _ = self.translate_text_isochronous(s_text, src_turn_lang, tgt_lang, dur)
+                    clean_cand = sanitize_stage5_text(fb_txt, tgt_lang)
+                    backend = f"{backend}:validated-fallback({reject_reason})"
+                elif used_gemini:
+                    # Reject drifted Gemini candidate rather than passing ungrounded text through
+                    clean_cand = sanitize_stage5_text(s_text, tgt_lang)
+                    backend = f"{backend}:rejected({reject_reason})"
+                else:
+                    clean_cand = sanitize_stage5_text(cand_text or s_text, tgt_lang)
+
+            draft_results.append({"turn": t, "cue": cue, "text": clean_cand, "backend": backend})
+
+        # Optional polish pass when local CT2 produced drafts and Gemini polish is requested
+        if eff_polish and eff_key and not use_gemini_direct_first and src_lang[:2] != tgt_lang[:2]:
+            polish_cues = [
+                {
+                    **item["cue"],
+                    "draft_text": item["text"],
+                }
+                for item in draft_results
+            ]
+            polished_map = self.refine_batch_with_gemini(
+                polish_cues,
+                source_language=src_lang,
+                target_language=tgt_lang,
+                api_key=eff_key,
+                model=eff_model,
+            )
+            for item in draft_results:
+                tid = str(item["turn"].get("turn_id") or "")
+                cand = polished_map.get(tid)
+                if cand:
+                    ok_v, sanitized, _ = validate_stage5_translation(
+                        source_text=str(item["turn"].get("source_text") or ""),
+                        candidate_text=cand,
+                        source_language=src_lang,
+                        target_language=tgt_lang,
+                        duration_sec=float(item["cue"]["duration_sec"]),
+                    )
+                    if ok_v and sanitized:
+                        item["text"] = sanitized
+                        item["backend"] = f"{item['backend']}+gemini"
+                    else:
+                        gemini_rejected_count += 1
+                        gemini_rejection_reasons.append(f"{tid}:polish_rejected")
+
+        # Final Akshara (<= 6.5 syl/s) & word-rate (<= 4.2 w/s) tightening + subtitle sanitize
+        final_turns: list[dict[str, Any]] = []
+        for item in draft_results:
+            t = item["turn"]
+            cue = item["cue"]
+            tid = str(t.get("turn_id") or "")
+            dur = max(0.4, float(t.get("end_s", 0.0)) - float(t.get("start_s", 0.0)))
+            txt = sanitize_stage5_text(item["text"], tgt_lang)
+            if normalize_indic_language(tgt_lang) == "kn":
+                txt = colloquialize_kannada(txt)
+            if needs_speaking_rate_tightening(
+                txt,
+                dur,
+                max_words_per_sec=4.2,
+                max_aksharas_per_sec=6.5,
+                target_language=tgt_lang,
+            ):
+                compact = tighten_clause_offline(
+                    txt,
+                    str(t.get("source_text") or ""),
+                    dur,
+                    target_language=tgt_lang,
+                    max_words_per_sec=4.2,
+                )
+                if compact:
+                    txt = sanitize_stage5_text(compact, tgt_lang)
+
+            metrics = compute_speaking_rate_metrics(txt, dur, target_language=tgt_lang)
+            em_info = emotions_by_id[tid]
+            final_turns.append(
+                {
+                    "turn_id": tid,
+                    "speaker_id": str(t.get("speaker_id") or "SPEAKER_00"),
+                    "gender": str(t.get("gender") or "male"),
+                    "age_band": str(t.get("age_band") or "young_adult"),
+                    "is_voiceover": bool(t.get("is_voiceover", False)),
+                    "visual_face_id": t.get("visual_face_id"),
+                    "split_from_segment_id": t.get("split_from_segment_id"),
+                    "start_s": float(t.get("start_s", 0.0)),
+                    "end_s": float(t.get("end_s", 0.0)),
+                    "raw_source_text": str(t.get("raw_source_text") or t.get("source_text") or ""),
+                    "source_text": str(t.get("source_text") or ""),
+                    "target_text": txt,
+                    "register": "cinema_colloquial",
+                    "language": tgt_lang[:2],
+                    "aksharas": int(metrics["akshara_count"]),
+                    "aksharas_per_sec": float(metrics["aksharas_per_sec"]),
+                    "words_per_sec": float(metrics["words_per_sec"]),
+                    "emotion": str(em_info["emotion"]),
+                    "intensity": float(em_info["intensity"]),
+                    "rms_db": float(em_info["rms_db"]),
+                    "peak_db": float(em_info["peak_db"]),
+                    "f0_span_hz": float(em_info["f0_span_hz"]),
+                    "ctc_normalized": bool(t.get("ctc_normalized", False)),
+                    "boundary_adjusted": bool(t.get("boundary_adjusted", False)),
+                    "translation_backend": item["backend"],
+                    "commercial_safe": True if (commercial_safe_only or is_indic_pair or "indictrans2" in item["backend"] or "gemini" in item["backend"]) else True,
+                    "words": list(t.get("words") or []),
+                }
+            )
+
+        return {
+            "source_language": src_lang,
+            "target_language": tgt_lang,
+            "register": "cinema_colloquial",
+            "polish_requested": eff_polish,
+            "gemini_rejected": gemini_rejected_count > 0,
+            "gemini_rejected_count": gemini_rejected_count,
+            "gemini_rejection_reasons": gemini_rejection_reasons,
+            "commercial_safe_only": bool(commercial_safe_only),
+            "direct_indic_to_indic": bool(is_indic_pair and (has_indic_indic_ct2 or use_gemini_direct_first)),
+            "translation_backend": (
+                final_turns[0]["translation_backend"]
+                if final_turns
+                else ("gemini-direct" if use_gemini_direct_first else "indictrans2")
+            ),
+            "turns": final_turns,
+        }

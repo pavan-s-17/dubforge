@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from scipy import signal
@@ -11,6 +12,8 @@ from scipy import signal
 VALID_EMOTIONS: tuple[str, ...] = (
     "angry",
     "shouting",
+    "happy",
+    "surprised",
     "playful",
     "romantic",
     "pleading",
@@ -233,7 +236,7 @@ def map_emotion_to_synthesis_controls(
 
     if em in ("shouting", "angry"):
         exag = float(np.clip(max(1.35, 1.1 + 0.38 * inten), 1.35, 1.85))
-    elif em in ("playful", "comedic"):
+    elif em in ("playful", "comedic", "happy", "surprised"):
         exag = float(np.clip(0.82 + 0.22 * inten, 0.85, 1.25))
     elif em in ("romantic", "pleading", "tender"):
         exag = float(np.clip(0.55 + 0.18 * inten, 0.55, 0.88))
@@ -301,10 +304,10 @@ def map_emotion_to_edge_tts_prosody(emotion: str, intensity: float) -> dict[str,
         rate_pct = int(round(10 + 4 * min(1.5, inten)))
         pitch_hz = 4 if inten >= 1.2 else 3
         vol_pct = 15
-    elif em in ("playful", "comedic"):
-        rate_pct = 8
-        pitch_hz = 3
-        vol_pct = 5
+    elif em in ("playful", "comedic", "happy", "surprised"):
+        rate_pct = 8 if em != "surprised" else 6
+        pitch_hz = 4 if em == "surprised" else 3
+        vol_pct = 6
     elif em in ("romantic", "pleading", "tender"):
         rate_pct = -5
         pitch_hz = -2
@@ -339,8 +342,10 @@ def build_indic_parler_description(
 
     if em in ("shouting", "angry") or intensity >= 1.35:
         style = f"furious, shouting, {pace} voice with intense anger and high vocal energy"
-    elif em in ("playful", "comedic"):
-        style = f"surprised, playful, expressive, {pace} tone with lively animation"
+    elif em in ("playful", "comedic", "happy"):
+        style = f"lively, warm, cheerful, expressive, {pace} tone with engaging animation"
+    elif em == "surprised":
+        style = f"surprised, animated, lifted-pitch, {pace} reaction tone"
     elif em in ("romantic", "pleading", "tender"):
         style = f"warm, tender, soft-spoken, {pace} intimate tone"
     elif em in ("tense", "sarcastic", "serious"):
@@ -473,3 +478,82 @@ def analyze_segment_emotion(
         chatterbox_cfg_weight=controls["chatterbox_cfg_weight"],
         target_rms_db=controls["target_rms_db"],
     )
+
+
+def infer_turn_emotion_from_audio(
+    audio_16k: np.ndarray,
+    sr: int = 16000,
+    source_text: str = "",
+    hint_emotion: str | None = None,
+) -> dict[str, Any]:
+    """
+    Stage 5 acoustic + textual emotion estimator producing:
+      emotion: neutral | angry | happy | surprised | sarcastic | pleading
+      intensity: normalized scalar in [0.0, 1.0]
+    from clean `stage1_dialogue.wav` RMS, peak dB, F0 span, and punctuation cues.
+    """
+    txt = (source_text or "").strip()
+    if audio_16k is None or audio_16k.size < 64:
+        return {
+            "emotion": (hint_emotion or "neutral").lower(),
+            "intensity": 0.45,
+            "rms_db": -20.0,
+            "peak_db": -12.0,
+            "f0_span_hz": 0.0,
+        }
+
+    mono = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
+    peak = float(np.max(np.abs(mono)) + 1e-12)
+    rms_db = round(float(np.clip(20.0 * math.log10(max(rms, 1e-5)), -45.0, -2.0)), 2)
+    peak_db = round(float(np.clip(20.0 * math.log10(max(peak, 1e-5)), -45.0, 0.0)), 2)
+    _, f0_iqr = estimate_f0_distribution(mono, sr)
+
+    spec = np.abs(np.fft.rfft(mono * np.hanning(len(mono)))) ** 2 + 1e-12
+    freqs = np.fft.rfftfreq(len(mono), d=1.0 / sr)
+    low_e = float(np.sum(spec[(freqs >= 100.0) & (freqs <= 800.0)]))
+    high_e = float(np.sum(spec[(freqs >= 1000.0) & (freqs <= 4000.0)]))
+    spec_tilt = high_e / (low_e + 1e-9)
+
+    is_loud = rms_db >= -14.5 or peak_db >= -4.5 or (rms_db >= -16.8 and spec_tilt >= 0.48)
+    has_q = "?" in txt
+    has_exc = "!" in txt
+
+    if hint_emotion and hint_emotion.strip().lower() in (
+        "neutral", "angry", "happy", "surprised", "sarcastic", "pleading", "shouting", "playful", "romantic", "tense"
+    ):
+        em = hint_emotion.strip().lower()
+    elif is_loud and (spec_tilt >= 0.52 or f0_iqr >= 26.0 or has_exc):
+        em = "angry"
+    elif any(k in txt for k in ("పెట్టాలి", "ఉండాలి", "చేయండి", "అండి", "please", "sorry", "प्लीज़", "दया", "ದಯವಿಟ್ಟು")) and not is_loud:
+        em = "pleading"
+    elif has_q and f0_iqr >= 24.0:
+        em = "surprised" if rms_db >= -17.5 else "sarcastic"
+    elif has_exc and rms_db >= -18.0:
+        em = "happy" if f0_iqr >= 20.0 else "surprised"
+    elif rms_db >= -17.0 and f0_iqr >= 30.0:
+        em = "angry"
+    else:
+        em = "neutral"
+
+    # Normalized intensity [0.15 .. 1.0] driven smoothly by active loudness & pitch excursion
+    e_norm = float(np.clip((rms_db + 28.0) / 20.0, 0.0, 1.0))
+    f_norm = float(np.clip(f0_iqr / 55.0, 0.0, 1.0))
+    if em in ("angry", "shouting"):
+        inten = 0.62 + 0.36 * max(e_norm, f_norm)
+    elif em in ("surprised", "happy", "playful"):
+        inten = 0.45 + 0.35 * (0.5 * e_norm + 0.5 * f_norm)
+    elif em in ("sarcastic", "tense"):
+        inten = 0.42 + 0.30 * e_norm
+    elif em == "pleading":
+        inten = 0.40 + 0.28 * f_norm
+    else:
+        inten = 0.25 + 0.30 * e_norm
+
+    return {
+        "emotion": em,
+        "intensity": round(float(np.clip(inten, 0.15, 1.0)), 3),
+        "rms_db": rms_db,
+        "peak_db": peak_db,
+        "f0_span_hz": round(float(f0_iqr), 2),
+    }
