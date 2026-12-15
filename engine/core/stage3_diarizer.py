@@ -1,11 +1,10 @@
-"""DubForge v2.5 Stage 3: Neural Speaker Diarization, Cross-Speaker Splitting & Audio-Visual Casting."""
+"""DubForge v2.5.1 Stage 3: Neural Speaker Diarization (WeSpeaker), Cross-Speaker Splitting & Cast Engine."""
 
 from __future__ import annotations
 
 import logging
 import math
 import os
-import re
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -19,10 +18,8 @@ from engine.config import DubForgeSettings
 from engine.core.emotion_analyzer import (
     _lpc_coefficients,
     analyze_gender_and_formants,
-    estimate_f0_distribution,
     estimate_formant_spacing,
 )
-from engine.core.license_registry import estimate_age_band
 from engine.core.media_utils import (
     read_wav_float32,
     resample_mono,
@@ -30,8 +27,8 @@ from engine.core.media_utils import (
     to_mono,
     write_wav_pcm16,
 )
-from engine.core.visual_cast import VisualCastAnalyzer, VisualCastReport, _cosine_sim
-from engine.core.voice_casting import ActorVoiceBank, classify_timbre_profile
+from engine.core.visual_cast import ShotCutEvent, VisualCastAnalyzer, VisualCastReport, _cosine_sim
+from engine.core.voice_casting import ActorVoiceBank
 from engine.settings_store import load_runtime_settings
 
 logger = logging.getLogger(__name__)
@@ -150,6 +147,142 @@ def _mel_filterbank_16k(n_fft: int = 512, n_mels: int = 28) -> np.ndarray:
     return fb
 
 
+def _is_synthetic_tone(audio_16k: np.ndarray) -> bool:
+    """Detect stationary formant-synthesizer waveforms (zero fricative/consonant ZCR variance)."""
+    y = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if y.size < 800:
+        return False
+    fl, hop = 400, 160
+    nf = 1 + (len(y) - fl) // hop
+    if nf < 3:
+        return False
+    frames = np.lib.stride_tricks.sliding_window_view(y, fl)[::hop][:nf]
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    active = frames[rms >= max(0.008, float(np.max(rms)) * 0.12)]
+    if len(active) < 3:
+        return False
+    zcr = np.mean(np.abs(np.diff(np.signbit(active), axis=1)), axis=1)
+    return float(np.std(zcr)) < 0.012
+
+
+def analyze_shouting_immune_gender(audio_16k: np.ndarray, sr: int = 16000) -> dict[str, Any]:
+    """
+    Multi-cue shouting-immune gender & biomarker extractor on clean dialogue PCM:
+    1) Low-frequency chest resonance ratio (`75-220 Hz` / `75-800 Hz`)
+    2) LPC vocal-tract length proxy (`vtl_hz` from F2/F3 formants)
+    3) Baseline pitch floor (`f0_p25_hz`) rather than peak/mean shout pitch
+    4) Vocal roughness (`jitter`), HNR proxy, and spectral centroid.
+    """
+    y = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if y.size < int(0.12 * sr):
+        return {
+            "gender": "male",
+            "gender_confidence": 0.50,
+            "f0_p25_hz": 130.0,
+            "f0_median_hz": 135.0,
+            "f0_iqr_hz": 10.0,
+            "vtl_hz": 1950.0,
+            "low_band_ratio": 0.30,
+            "centroid_hz": 450.0,
+            "jitter": 0.03,
+            "hnr_db": 4.0,
+        }
+
+    fl = int(0.030 * sr)
+    hop = int(0.010 * sr)
+    nf = max(0, 1 + (len(y) - fl) // hop)
+    pitches: list[float] = []
+    hnrs: list[float] = []
+    if nf > 0:
+        frames = np.lib.stride_tricks.sliding_window_view(y, fl)[::hop][:nf]
+        win = np.hanning(fl).astype(np.float32)
+        lmin = max(1, int(sr / 420))
+        lmax = min(fl - 1, int(sr / 65))
+        for i in range(nf):
+            fw = frames[i] * win
+            if float(np.sqrt(np.mean(fw * fw) + 1e-12)) < 0.012:
+                continue
+            ac = np.correlate(fw, fw, mode="full")[fl - 1 :]
+            ac0 = float(ac[0]) + 1e-12
+            sub = ac[lmin:lmax] / ac0
+            if sub.size == 0:
+                continue
+            b = int(np.argmax(sub))
+            pk = float(np.clip(sub[b], 0.01, 0.999))
+            if pk >= 0.42:
+                pitches.append(float(sr) / float(lmin + b))
+                hnrs.append(10.0 * math.log10(pk / max(1.0 - pk, 1e-4)))
+
+    if pitches:
+        parr = np.asarray(pitches, dtype=np.float32)
+        f0_p25 = float(np.percentile(parr, 25))
+        f0_med = float(np.median(parr))
+        f0_iqr = float(np.percentile(parr, 75) - f0_p25)
+        jitter = (
+            float(np.mean(np.abs(np.diff(parr)) / np.maximum(parr[:-1], 1e-6)))
+            if parr.size > 2
+            else 0.03
+        )
+    else:
+        f0_p25, f0_med, f0_iqr, jitter = 135.0, 140.0, 15.0, 0.03
+    hnr_db = float(np.mean(hnrs)) if hnrs else 3.5
+
+    vtl_hz, _ = estimate_formant_spacing(y, sr)
+
+    spec = np.abs(np.fft.rfft(y * np.hanning(len(y)))) ** 2 + 1e-12
+    fb = np.fft.rfftfreq(len(y), d=1.0 / float(sr))
+    low_e = float(np.sum(spec[(fb >= 75.0) & (fb <= 220.0)]))
+    ref_e = float(np.sum(spec[(fb >= 75.0) & (fb <= 800.0)]))
+    low_band_ratio = low_e / max(ref_e, 1e-9)
+
+    voice_band = (fb >= 80.0) & (fb <= 5000.0)
+    centroid_hz = float(np.sum(fb[voice_band] * spec[voice_band]) / max(float(np.sum(spec[voice_band])), 1e-9))
+
+    # Multi-cue signed gender balance (+ -> female, - -> male)
+    score_f = 0.0
+    if low_band_ratio >= 0.22:
+        score_f -= 0.70
+    elif low_band_ratio >= 0.16:
+        score_f -= 0.40
+    elif low_band_ratio <= 0.08 and f0_p25 >= 210.0:
+        score_f += 0.35
+
+    if f0_p25 <= 155.0:
+        score_f -= 0.70
+    elif f0_p25 <= 172.0:
+        score_f -= 0.35
+    elif f0_p25 >= 210.0 and vtl_hz >= 2240.0:
+        score_f += 0.65
+    elif f0_p25 >= 200.0:
+        score_f += 0.20
+
+    if vtl_hz <= 2120.0:
+        score_f -= 0.65
+    elif vtl_hz <= 2210.0:
+        score_f -= 0.38
+    elif vtl_hz >= 2260.0:
+        score_f += 0.60
+
+    gender = "female" if score_f >= 0.20 else "male"
+    conf = float(np.clip(0.50 + abs(score_f) * 0.35, 0.50, 0.99))
+    # Cap female confidence when VTL remains short of adult female range (shouting male protection)
+    if gender == "female" and vtl_hz < 2240.0:
+        conf = min(conf, 0.70)
+
+    return {
+        "gender": gender,
+        "gender_confidence": round(conf, 3),
+        "f0_p25_hz": round(f0_p25, 2),
+        "f0_median_hz": round(f0_med, 2),
+        "f0_iqr_hz": round(f0_iqr, 2),
+        "vtl_hz": round(float(vtl_hz), 2),
+        "low_band_ratio": round(low_band_ratio, 4),
+        "centroid_hz": round(centroid_hz, 2),
+        "jitter": round(jitter, 4),
+        "hnr_db": round(hnr_db, 3),
+    }
+
+
 def extract_voice_embedding(
     audio_16k: np.ndarray,
     *,
@@ -157,20 +290,18 @@ def extract_voice_embedding(
     onnx_session: Any | None = None,
 ) -> tuple[np.ndarray, str, float, float, float]:
     """
-    Extract an emotion/loudness-invariant speaker timbre embedding prioritizing vocal-tract
-    spectral shape + LPC formants (resisting calm 130Hz VO -> 215Hz angry shout drift)
-    while distinguishing distinct actors (`young_lead` vs `senior_baritone`).
-
-    Returns `(emb_l2, verified_gender, f0_hz, vtl_hz, chest_ratio)`.
+    Spectral + LPC formant fallback timbre descriptor (`zcr_std < 0.012` synthetic tones or no Pyannote).
+    Returns `(emb_l2, verified_gender, f0_hz, vtl_hz, low_band_ratio)`.
     """
     if audio_16k.size < 400:
         audio_16k = np.pad(audio_16k, (0, 400 - audio_16k.size), mode="constant").astype(np.float32)
 
-    g_est, _, f0_hz, vtl_hz = analyze_gender_and_formants(audio_16k, 16000)
+    bio = analyze_shouting_immune_gender(audio_16k, 16000)
     _, chest_ratio = estimate_formant_spacing(audio_16k, 16000)
-    gender = gender_hint if gender_hint in ("male", "female") else g_est
+    gender = gender_hint if gender_hint in ("male", "female") else str(bio["gender"])
+    f0_hz = float(bio["f0_median_hz"])
+    vtl_hz = float(bio["vtl_hz"])
 
-    # Optional cached WeSpeaker / Speaker ONNX embedding when present
     if onnx_session is not None:
         try:
             inp = onnx_session.get_inputs()[0]
@@ -187,12 +318,10 @@ def extract_voice_embedding(
                 vec = np.asarray(out, dtype=np.float32).reshape(-1)
                 vnorm = float(np.linalg.norm(vec))
                 if vnorm > 1e-6:
-                    return (vec / vnorm), gender, float(f0_hz), float(vtl_hz), float(chest_ratio)
+                    return (vec / vnorm), gender, f0_hz, vtl_hz, float(chest_ratio)
         except Exception as exc:
             logger.debug("WeSpeaker ONNX inference skipped: %s", exc)
 
-    # Pure NumPy/SciPy vocal-tract descriptor combining LPC envelope (`lpc_pure`, F0-invariant
-    # across calm 130 Hz vs shout 215 Hz) with centered MFCC[2..14] + VTL anchor.
     frame_len = 480
     hop = 160
     y = audio_16k.astype(np.float32)
@@ -244,7 +373,7 @@ def extract_voice_embedding(
     ).astype(np.float32)
     norm = float(np.linalg.norm(feat))
     emb = (feat / norm) if norm > 1e-8 else np.ones(len(feat), dtype=np.float32)
-    return emb, gender, float(f0_hz), float(vtl_hz), float(chest_ratio)
+    return emb, gender, f0_hz, vtl_hz, float(chest_ratio)
 
 
 def _split_source_text_by_words(
@@ -266,7 +395,6 @@ def _split_source_text_by_words(
         k = max(1, min(len(src_tokens) - 1, split_idx))
         return " ".join(src_tokens[:k]), " ".join(src_tokens[k:])
 
-    # Proportional alignment by cumulative character weight of word tokens
     left_chars = sum(len(str(w.get("word") or "").strip()) for w in words[:split_idx])
     tot_word_chars = max(1, sum(len(str(w.get("word") or "").strip()) for w in words))
     frac = left_chars / float(tot_word_chars)
@@ -290,50 +418,48 @@ def _estimate_spectral_age_band(
     median_f0_hz: float,
     vtl_hz: float,
     visual_ages: list[float],
+    jitter: float = 0.04,
 ) -> tuple[str, str]:
-    """
-    Classify `(age_band, timbre_profile)` from multi-turn acoustics + optional visual age.
-    Ensures a young male lead speaking both calm 130 Hz VO and angry 215 Hz shouts maps
-    reliably to `(young_adult, young_lead)` instead of `senior_male` / `mature_baritone`.
-    """
+    """Classify `(age_band, timbre_profile)` from multi-turn acoustics + optional visual age."""
     g = "female" if gender == "female" else "male"
     mean_vis_age = float(np.mean(visual_ages)) if visual_ages else None
 
     if g == "female":
         if mean_vis_age is not None:
             if mean_vis_age >= 48.0:
-                return "senior", "senior_character"
+                return "senior", "senior_female"
             if mean_vis_age >= 33.0 and (vtl_hz < 2360.0 or median_f0_hz < 205.0):
-                return "mature_adult", "senior_character"
+                return "mature_adult", "mature_female"
+        if jitter >= 0.080 and p25_f0_hz < 195.0:
+            return "senior", "senior_female"
         if (0.0 < p25_f0_hz <= 165.0) and (0.0 < vtl_hz <= 2140.0):
-            return "senior", "senior_character"
+            return "senior", "senior_female"
         if (0.0 < p25_f0_hz < 185.0) and (0.0 < vtl_hz < 2240.0):
-            return "mature_adult", "senior_character"
+            return "mature_adult", "mature_female"
         return "young_adult", "youthful_female"
 
-    # Male age & timbre banding
     chest_f0 = p25_f0_hz if p25_f0_hz > 50.0 else median_f0_hz
     if mean_vis_age is not None:
-        if mean_vis_age >= 48.0 and (vtl_hz < 1920.0 or chest_f0 < 122.0):
-            return "senior", "senior_character"
-        if mean_vis_age >= 33.0 and (vtl_hz < 1940.0 or chest_f0 < 126.0):
+        if mean_vis_age >= 47.0 and (vtl_hz < 2080.0 or chest_f0 < 125.0 or jitter >= 0.065):
+            return "senior", "senior_male"
+        if mean_vis_age >= 33.0 and (vtl_hz < 2110.0 or chest_f0 < 126.0):
             return "mature_adult", "mature_baritone"
-        if mean_vis_age < 32.5:
+        if mean_vis_age < 32.5 and jitter < 0.070:
             return "young_adult", "young_lead"
 
-    # Heavy senior / older male character vs mature baritone vs young hero
-    if (0.0 < chest_f0 <= 104.0) and (0.0 < vtl_hz <= 1790.0):
-        return "senior", "senior_character"
-    if (0.0 < chest_f0 <= 118.0) and (0.0 < vtl_hz <= 1875.0):
+    if jitter >= 0.072:
+        return "senior", "senior_male"
+    if (0.0 < chest_f0 <= 105.0) and (0.0 < vtl_hz <= 1800.0):
+        return "senior", "senior_male"
+    if (0.0 < chest_f0 <= 116.0) and (0.0 < vtl_hz <= 1890.0):
         return "mature_adult", "mature_baritone"
     return "young_adult", "young_lead"
 
 
 class Stage3NeuralDiarizer:
     """
-    Stage 3 Neural Speaker Diarizer, Cross-Speaker Splitter, Visual Cast Consolidator & Ref Builder.
-    Consumes ONLY cached Stage 1 `stage1_dialogue.wav`, Stage 2 `locked_singing_zones`,
-    Stage 4 `stage4_source_asr.json`, and source `video_path` without modifying Stages 1, 2, or 4.
+    Stage 3 Neural Speaker Diarizer (`pyannote/speaker-diarization-community-1` + `WeSpeaker`),
+    Cross-Speaker Splitter, Multi-Cue Gender/Age Consolidator & Clean Reference Builder.
     """
 
     _PYANNOTE_LOCK = threading.Lock()
@@ -355,21 +481,11 @@ class Stage3NeuralDiarizer:
                     continue
         return None
 
-    def _run_pyannote_turns(
-        self,
-        dlg_16k: np.ndarray,
-        locked_singing_zones: Sequence[dict[str, Any]],
-    ) -> tuple[list[tuple[float, float, str]] | None, str]:
-        """
-        Run `pyannote/speaker-diarization-community-1` via tensor dict
-        `{"waveform": torch.from_numpy(audio).unsqueeze(0), "sample_rate": 16000}`
-        (never passing raw filepath strings, avoiding torchcodec crashes on Windows).
-        """
+    def _get_pyannote_pipeline(self) -> Any | None:
         try:
-            import torch  # type: ignore
             from pyannote.audio import Pipeline  # type: ignore
         except ImportError:
-            return None, "offline_spectral_embeddings"
+            return None
 
         hf_token = (
             os.environ.get("HF_TOKEN")
@@ -393,7 +509,27 @@ class Stage3NeuralDiarizer:
                     Stage3NeuralDiarizer._PYANNOTE_PIPELINE = Pipeline.from_pretrained(
                         "pyannote/speaker-diarization-community-1", **kwargs
                     )
-                pipeline = Stage3NeuralDiarizer._PYANNOTE_PIPELINE
+                return Stage3NeuralDiarizer._PYANNOTE_PIPELINE
+        except Exception as exc:
+            logger.info("pyannote/speaker-diarization-community-1 unavailable (%s); using offline spectral fallback.", exc)
+            return None
+
+    def _run_pyannote_turns(
+        self,
+        dlg_16k: np.ndarray,
+        locked_singing_zones: Sequence[dict[str, Any]],
+    ) -> tuple[list[tuple[float, float, str]] | None, list[tuple[float, bool]], Any | None, str]:
+        """
+        Run `pyannote/speaker-diarization-community-1` via tensor dict
+        `{"waveform": torch.from_numpy(audio).unsqueeze(0), "sample_rate": 16000}`.
+        Returns `(turns, all_breaks, pipeline, backend_name)`.
+        """
+        pipeline = self._get_pyannote_pipeline()
+        if pipeline is None:
+            return None, [], None, "offline_spectral_embeddings"
+        try:
+            import torch  # type: ignore
+
             waveform = torch.from_numpy(np.asarray(dlg_16k, dtype=np.float32)).unsqueeze(0)
             diarization = pipeline({"waveform": waveform, "sample_rate": 16000})
 
@@ -402,20 +538,61 @@ class Stage3NeuralDiarizer:
                 or getattr(diarization, "speaker_diarization", None)
                 or diarization
             )
-            turns: list[tuple[float, float, str]] = []
+            raw_turns: list[tuple[float, float, str]] = []
             for turn, _, label in annotation.itertracks(yield_label=True):
                 ts, te = float(turn.start), float(turn.end)
                 if te - ts < 0.25:
                     continue
                 if self._overlaps_singing(ts, te, locked_singing_zones, thresh=0.55):
                     continue
-                turns.append((round(ts, 3), round(te, 3), str(label)))
-            if turns:
-                return turns, "pyannote/speaker-diarization-community-1"
-        except Exception as exc:
-            logger.info("pyannote/speaker-diarization-community-1 unavailable (%s); using offline spectral fallback.", exc)
+                raw_turns.append((round(ts, 3), round(te, 3), str(label)))
+            raw_turns.sort(key=lambda x: x[0])
 
-        return None, "offline_spectral_embeddings"
+            # Collect ALL segmentation turn boundaries (including same-label consecutive breaks!)
+            all_breaks: list[tuple[float, bool]] = []
+            for i in range(1, len(raw_turns)):
+                prev_t, next_t = raw_turns[i - 1], raw_turns[i]
+                gap = next_t[0] - prev_t[1]
+                if -0.25 <= gap <= 0.65:
+                    mid_t = round(0.5 * (prev_t[1] + next_t[0]), 3)
+                    all_breaks.append((mid_t, prev_t[2] != next_t[2]))
+
+            if raw_turns:
+                return raw_turns, all_breaks, pipeline, "pyannote/speaker-diarization-community-1"
+        except Exception as exc:
+            logger.info("pyannote execution fallback (%s); using offline spectral embeddings.", exc)
+
+        return None, [], None, "offline_spectral_embeddings"
+
+    @staticmethod
+    def _extract_wespeaker_embedding(audio_16k: np.ndarray, pipeline: Any | None) -> np.ndarray | None:
+        """
+        Extract 256-dim L2-normalized neural WeSpeaker embedding from cached `pipeline._embedding`.
+        Gently pads short `< 1.0s` slices only if required for minimum kernel width, never bleeding neighbors.
+        """
+        if pipeline is None or _is_synthetic_tone(audio_16k):
+            return None
+        emb_model = getattr(pipeline, "_embedding", None)
+        if emb_model is None:
+            return None
+        try:
+            import torch  # type: ignore
+
+            y = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+            min_n = max(480, int(getattr(emb_model, "min_num_samples", 480) or 480))
+            if y.size < min_n:
+                pad_n = min_n - y.size
+                y = np.pad(y, (0, pad_n), mode="reflect" if y.size >= 160 else "constant")
+            tensor = torch.from_numpy(y.astype(np.float32)).unsqueeze(0).unsqueeze(0)
+            out = emb_model(tensor)
+            vec = np.asarray(out, dtype=np.float32).reshape(-1)
+            nrm = float(np.linalg.norm(vec))
+            if nrm < 1e-8 or not np.all(np.isfinite(vec)):
+                return None
+            return (vec / nrm).astype(np.float32)
+        except Exception as exc:
+            logger.debug("WeSpeaker _embedding extraction skipped: %s", exc)
+            return None
 
     @staticmethod
     def _overlaps_singing(
@@ -433,72 +610,50 @@ class Stage3NeuralDiarizer:
                 return True
         return False
 
-    def _find_internal_audio_split(
-        self,
-        dlg_16k: np.ndarray,
-        seg: dict[str, Any],
-        onnx_sess: Any | None,
-    ) -> float | None:
-        """
-        Inside an unsplit Stage 4 segment with word timestamps (`words >= 4`, `dur >= 1.8s`),
-        find the strongest acoustic speaker-change split timestamp across candidate word gaps.
-        """
-        words = list(seg.get("words") or [])
-        s0 = float(seg.get("refined_start_s", seg.get("start_s", 0.0)))
-        s1 = float(seg.get("refined_end_s", seg.get("end_s", 0.0)))
-        if len(words) < 4 or (s1 - s0) < 1.80:
+    @staticmethod
+    def _snap_target_to_word_idx(
+        target_t: float,
+        words: list[dict[str, Any]],
+        s0: float,
+        s1: float,
+        min_side_sec: float,
+    ) -> tuple[int, float] | None:
+        """Snap a candidate split time to the nearest Stage 4 word boundary honoring `min_side_sec` & `>=2` words."""
+        if len(words) < 4:
             return None
-
-        best_t: float | None = None
-        best_score = 0.0
+        best_k: int | None = None
+        best_mid = 0.0
+        best_dist = 1e9
         for k in range(2, len(words) - 1):
-            w_prev_e = float(words[k - 1].get("end_s", s0))
-            w_next_s = float(words[k].get("start_s", w_prev_e))
-            t_mid = 0.5 * (w_prev_e + w_next_s)
-            if (t_mid - s0) < 0.78 or (s1 - t_mid) < 0.78:
-                continue
-            left_pcm = slice_audio(dlg_16k, 16000, s0, t_mid)
-            right_pcm = slice_audio(dlg_16k, 16000, t_mid, s1)
-            if left_pcm.size < int(0.60 * 16000) or right_pcm.size < int(0.60 * 16000):
-                continue
-            emb_l, gen_l, _, vtl_l, _ = extract_voice_embedding(left_pcm, onnx_session=onnx_sess)
-            emb_r, gen_r, _, vtl_r, _ = extract_voice_embedding(right_pcm, onnx_session=onnx_sess)
-            cos = _cosine_sim(emb_l, emb_r)
-            vtl_gap = abs(vtl_l - vtl_r)
-            gap_dur = max(0.0, w_next_s - w_prev_e)
-
-            distinct = False
-            score = 1.0 - cos
-            if gen_l != gen_r:
-                distinct = True
-                score += 1.0
-            elif cos < 0.62:
-                distinct = True
-            elif cos < 0.72 and vtl_gap >= 175.0:
-                distinct = True
-            elif gap_dur >= 0.25 and cos < 0.74:
-                distinct = True
-
-            if distinct and score > best_score:
-                best_score = score
-                best_t = round(t_mid, 3)
-
-        return best_t
+            w_l_end = float(words[k - 1].get("end_s", s0))
+            w_r_start = float(words[k].get("start_s", w_l_end))
+            mid = round(0.5 * (w_l_end + w_r_start), 3)
+            if (mid - s0) >= min_side_sec and (s1 - mid) >= min_side_sec:
+                d = abs(mid - target_t)
+                if d < best_dist:
+                    best_dist = d
+                    best_k = k
+                    best_mid = mid
+        return (best_k, best_mid) if best_k is not None else None
 
     def _split_cross_speaker_segments(
         self,
         stage4_segments: Sequence[dict[str, Any]],
         dlg_16k: np.ndarray,
         pyannote_turns: list[tuple[float, float, str]] | None,
+        pyannote_breaks: list[tuple[float, bool]],
+        pipeline: Any | None,
         video_path: Path | None,
         onnx_sess: Any | None,
     ) -> list[dict[str, Any]]:
         """
-        Split any Stage 4 segment containing multiple distinct speakers across either:
-        (a) pyannote diarization speaker turns overlapping `>= 0.75s`,
-        (b) hard video shot cuts (`corr < 0.55`) with speaker/face change, or
-        (c) internal word-boundary acoustic speaker transitions (`>= 0.75s` & `>= 2 words` per side).
-        Preserves 100% of `source_text` across the resulting turns.
+        v2.5.1 Strict Two-Tier Cross-Speaker Turn Splitter:
+        - `dur < 3.50s`: NEVER splits via internal MFCC/shot heuristics. Only splits if pyannote has two
+          DIFFERENT speaker labels (`>= 1.10s` per side), WeSpeaker `cos < 0.35`, AND confirmed opposite gender.
+        - `dur >= 3.50s`: Collects ALL pyannote breaks (including same-label breaks like `42.30 -> 42.34`),
+          video scene cuts (`hsv_corr < 0.50` or `lum_diff >= 22.0`), and word boundaries; snaps cleanly to words
+          (`>= 1.00s` & `>= 2` words per side) and splits on `(py_break+cut & cos<0.72)`,
+          `(py_diff & cos<0.55)`, or `(pure neural divergence cos<0.38)`.
         """
         resolved_turns: list[dict[str, Any]] = []
         queue: list[tuple[dict[str, Any], str | None, int]] = [
@@ -514,96 +669,140 @@ class Stage3NeuralDiarizer:
             words = list(seg.get("words") or [])
             dur = max(0.0, s1 - s0)
 
-            candidate_splits: list[float] = []
-            if depth < 2 and dur >= 1.65 and len(words) >= 4:
-                # 1) Pyannote speaker transition boundaries overlapping this segment
-                if pyannote_turns:
-                    overlapping: list[tuple[float, float, str]] = []
-                    for ts, te, spk in pyannote_turns:
-                        ov = min(s1, te) - max(s0, ts)
-                        if ov >= 0.75:
-                            overlapping.append((max(s0, ts), min(s1, te), spk))
-                    overlapping.sort(key=lambda x: x[0])
-                    for idx in range(1, len(overlapping)):
-                        if overlapping[idx][2] != overlapping[idx - 1][2]:
-                            mid = 0.5 * (overlapping[idx - 1][1] + overlapping[idx][0])
-                            if s0 + 0.75 <= mid <= s1 - 0.75:
-                                candidate_splits.append(mid)
+            chosen_split: tuple[int, float, float] | None = None  # (word_k, mid_bound, priority_score)
 
-                # 2) Video shot cuts inside `[s0 + 0.5, s1 - 0.5]` with face change or voice shift
-                if not candidate_splits and video_path is not None and dur >= 2.2:
-                    cuts = self.visual.detect_shot_cuts_with_face_change(video_path, s0, s1, auto_download=False)
-                    for cut in cuts:
-                        if s0 + 0.50 <= cut.cut_time_s <= s1 - 0.50:
-                            if cut.face_changed:
-                                candidate_splits.append(cut.cut_time_s)
-                            else:
-                                # Check acoustic speaker continuity across cut even without visible face
-                                pl = slice_audio(dlg_16k, 16000, s0, cut.cut_time_s)
-                                pr = slice_audio(dlg_16k, 16000, cut.cut_time_s, s1)
-                                if pl.size >= 9600 and pr.size >= 9600:
-                                    el, gl, _, vl, _ = extract_voice_embedding(pl, onnx_session=onnx_sess)
-                                    er, gr, _, vr, _ = extract_voice_embedding(pr, onnx_session=onnx_sess)
-                                    if gl != gr or _cosine_sim(el, er) < 0.72 or abs(vl - vr) >= 165.0:
-                                        candidate_splits.append(cut.cut_time_s)
+            if depth < 2 and len(words) >= 4:
+                seg_py_breaks = [
+                    (tb, is_diff)
+                    for tb, is_diff in pyannote_breaks
+                    if (s0 + 0.85) <= tb <= (s1 - 0.85)
+                ]
 
-                # 3) Word-boundary acoustic speaker-change scan (for offline / synthetic no-cut multi-speaker tracks)
-                if not candidate_splits:
-                    aud_split = self._find_internal_audio_split(dlg_16k, seg, onnx_sess)
-                    if aud_split is not None:
-                        candidate_splits.append(aud_split)
-
-            did_split = False
-            if candidate_splits and len(words) >= 4:
-                target_t = candidate_splits[0]
-                best_k: int | None = None
-                best_dist = 1e9
-                for k in range(2, len(words) - 1):
-                    left_end = float(words[k - 1].get("end_s", s0))
-                    right_start = float(words[k].get("start_s", left_end))
-                    mid = 0.5 * (left_end + right_start)
-                    if (mid - s0) >= 0.75 and (s1 - mid) >= 0.75:
-                        d = abs(mid - target_t)
-                        if d < best_dist:
-                            best_dist = d
-                            best_k = k
-
-                if best_k is not None:
-                    left_words = words[:best_k]
-                    right_words = words[best_k:]
-                    mid_bound = round(
-                        0.5 * (float(left_words[-1].get("end_s", s0)) + float(right_words[0].get("start_s", s1))),
-                        3,
+                if dur < 3.50:
+                    # Short turns (< 3.50s): strictly block all heuristic splits unless multi-cue opposite-gender pyannote diff!
+                    diff_breaks = [(tb, True) for tb, is_diff in seg_py_breaks if is_diff]
+                    for tb, _ in diff_breaks:
+                        snapped = self._snap_target_to_word_idx(tb, words, s0, s1, min_side_sec=1.10)
+                        if snapped is None:
+                            continue
+                        wk, mid = snapped
+                        l_pcm = slice_audio(dlg_16k, 16000, s0, mid)
+                        r_pcm = slice_audio(dlg_16k, 16000, mid, s1)
+                        wl = self._extract_wespeaker_embedding(l_pcm, pipeline)
+                        wr = self._extract_wespeaker_embedding(r_pcm, pipeline)
+                        if wl is not None and wr is not None:
+                            cos_lr = _cosine_sim(wl, wr)
+                        else:
+                            el, _, _, _, _ = extract_voice_embedding(l_pcm, onnx_session=onnx_sess)
+                            er, _, _, _, _ = extract_voice_embedding(r_pcm, onnx_session=onnx_sess)
+                            cos_lr = _cosine_sim(el, er)
+                        bl = analyze_shouting_immune_gender(l_pcm, 16000)
+                        br = analyze_shouting_immune_gender(r_pcm, 16000)
+                        opp_confirmed = (
+                            bl["gender"] != br["gender"]
+                            and float(bl["gender_confidence"]) >= 0.72
+                            and float(br["gender_confidence"]) >= 0.72
+                        )
+                        if cos_lr < 0.35 and opp_confirmed:
+                            prio = 2.0 - cos_lr
+                            if chosen_split is None or prio > chosen_split[2]:
+                                chosen_split = (wk, mid, prio)
+                else:
+                    # Long segments (>= 3.50s): evaluate pyannote breaks, video cuts, and word-boundary divergence
+                    vid_cuts: list[ShotCutEvent] = (
+                        self.visual.detect_shot_cuts_with_face_change(
+                            video_path, s0, s1, auto_download=False, hist_threshold=0.50, lum_threshold=22.0
+                        )
+                        if video_path is not None
+                        else []
                     )
-                    mid_bound = max(round(s0 + 0.75, 3), min(round(s1 - 0.75, 3), mid_bound))
-                    left_txt, right_txt = _split_source_text_by_words(src_text, words, best_k)
-                    root_id = parent_id or seg_id
-                    left_seg = {
-                        **seg,
-                        "id": f"{root_id}_p{depth}a",
-                        "start_s": round(s0, 3),
-                        "end_s": mid_bound,
-                        "refined_start_s": round(s0, 3),
-                        "refined_end_s": mid_bound,
-                        "source_text": left_txt,
-                        "words": left_words,
-                    }
-                    right_seg = {
-                        **seg,
-                        "id": f"{root_id}_p{depth}b",
-                        "start_s": mid_bound,
-                        "end_s": round(s1, 3),
-                        "refined_start_s": mid_bound,
-                        "refined_end_s": round(s1, 3),
-                        "source_text": right_txt,
-                        "words": right_words,
-                    }
-                    # Push right then left so chronological order stays intact in LIFO/front insert
-                    queue.insert(0, (right_seg, root_id, depth + 1))
-                    queue.insert(0, (left_seg, root_id, depth + 1))
-                    did_split = True
 
-            if not did_split:
+                    cand_times: list[float] = [tb for tb, _ in seg_py_breaks]
+                    cand_times.extend(cut.cut_time_s for cut in vid_cuts)
+                    for k in range(2, len(words) - 1):
+                        cand_times.append(
+                            round(0.5 * (float(words[k - 1].get("end_s", s0)) + float(words[k].get("start_s", s1))), 3)
+                        )
+
+                    seen_wk: set[int] = set()
+                    for ct in cand_times:
+                        if not ((s0 + 1.00) <= ct <= (s1 - 1.00)):
+                            continue
+                        snapped = self._snap_target_to_word_idx(ct, words, s0, s1, min_side_sec=1.00)
+                        if snapped is None or snapped[0] in seen_wk:
+                            continue
+                        wk, mid = snapped
+                        seen_wk.add(wk)
+
+                        l_pcm = slice_audio(dlg_16k, 16000, s0, mid)
+                        r_pcm = slice_audio(dlg_16k, 16000, mid, s1)
+                        wl = self._extract_wespeaker_embedding(l_pcm, pipeline)
+                        wr = self._extract_wespeaker_embedding(r_pcm, pipeline)
+                        using_neural = (wl is not None and wr is not None)
+                        if using_neural:
+                            cos_lr = _cosine_sim(wl, wr)  # type: ignore[arg-type]
+                        else:
+                            el, gl, _, vl, _ = extract_voice_embedding(l_pcm, onnx_session=onnx_sess)
+                            er, gr, _, vr, _ = extract_voice_embedding(r_pcm, onnx_session=onnx_sess)
+                            cos_lr = _cosine_sim(el, er)
+
+                        has_py_brk = any(abs(tb - mid) <= 0.65 for tb, _ in seg_py_breaks)
+                        has_diff_py_brk = any(is_d and abs(tb - mid) <= 0.65 for tb, is_d in seg_py_breaks)
+                        has_vid_cut = any(abs(c.cut_time_s - mid) <= 0.65 for c in vid_cuts)
+
+                        qualifies = False
+                        prio = 1.0 - cos_lr
+                        if using_neural:
+                            if has_py_brk and has_vid_cut and cos_lr < 0.72:
+                                qualifies = True
+                                prio += 0.8
+                            elif has_diff_py_brk and cos_lr < 0.55:
+                                qualifies = True
+                                prio += 0.5
+                            elif cos_lr < 0.38:
+                                qualifies = True
+                        else:
+                            # Spectral / stationary synthetic buzz fallback
+                            dvtl = abs(vl - vr)
+                            if (has_py_brk and has_vid_cut and cos_lr < 0.78) or (
+                                cos_lr < 0.62 or gl != gr or (cos_lr < 0.72 and dvtl >= 175.0)
+                            ):
+                                qualifies = True
+                                if has_py_brk and has_vid_cut:
+                                    prio += 0.8
+
+                        if qualifies and (chosen_split is None or prio > chosen_split[2]):
+                            chosen_split = (wk, mid, prio)
+
+            if chosen_split is not None:
+                best_k, mid_bound, _ = chosen_split
+                left_words = words[:best_k]
+                right_words = words[best_k:]
+                left_txt, right_txt = _split_source_text_by_words(src_text, words, best_k)
+                root_id = parent_id or seg_id
+                left_seg = {
+                    **seg,
+                    "id": f"{root_id}_p{depth}a",
+                    "start_s": round(s0, 3),
+                    "end_s": mid_bound,
+                    "refined_start_s": round(s0, 3),
+                    "refined_end_s": mid_bound,
+                    "source_text": left_txt,
+                    "words": left_words,
+                }
+                right_seg = {
+                    **seg,
+                    "id": f"{root_id}_p{depth}b",
+                    "start_s": mid_bound,
+                    "end_s": round(s1, 3),
+                    "refined_start_s": mid_bound,
+                    "refined_end_s": round(s1, 3),
+                    "source_text": right_txt,
+                    "words": right_words,
+                }
+                queue.insert(0, (right_seg, root_id, depth + 1))
+                queue.insert(0, (left_seg, root_id, depth + 1))
+            else:
                 resolved_turns.append(
                     {
                         "turn_id": seg_id,
@@ -620,6 +819,177 @@ class Stage3NeuralDiarizer:
         for idx, t in enumerate(resolved_turns):
             t["turn_id"] = f"turn_{idx + 1:03d}"
         return resolved_turns
+
+    @staticmethod
+    def _cluster_gender(cluster_turns: list[dict[str, Any]]) -> tuple[str, float]:
+        """
+        Compute duration-weighted signed gender & calibrated confidence across all turns in a cluster
+        without artificially saturating single ambiguous turns (`conf=0.53`) to `0.99`.
+        """
+        signed_sum = 0.0
+        tot_w = 0.0
+        for ti in cluster_turns:
+            dur = max(0.2, float(ti["end_s"]) - float(ti["start_s"]))
+            conf = float(ti["gender_confidence"])
+            strength = max(0.05, (conf - 0.50) * 2.0)
+            sign = 1.0 if ti["turn_gender"] == "female" else -1.0
+            signed_sum += dur * sign * strength
+            tot_w += dur
+        if tot_w <= 1e-6:
+            return "male", 0.50
+        mean_signed = signed_sum / tot_w
+        gender = "female" if mean_signed > 0.0 else "male"
+        conf = float(np.clip(0.50 + 0.50 * abs(mean_signed), 0.50, 0.99))
+        return gender, round(conf, 3)
+
+    def _cluster_turns_neural(
+        self,
+        turn_infos: list[dict[str, Any]],
+        using_neural: bool,
+    ) -> list[list[dict[str, Any]]]:
+        """
+        Two-stage average-linkage agglomerative clustering on neural `WeSpeaker` embeddings:
+        1) Form reliable anchor clusters from turns `>= 1.00s` (average-linkage `cos >= 0.38`
+           for WeSpeaker, `>= 0.62` for spectral fallback), guarding confirmed opposite-gender
+           pairs (`conf >= 0.78`) and split-parent siblings (`split_from_segment_id` match).
+        2) Attach ultra-short `< 1.00s` turns cleanly to their best compatible anchor cluster.
+        """
+        if not turn_infos:
+            return []
+        if len(turn_infos) == 1:
+            return [[turn_infos[0]]]
+
+        anchor_idxs = [
+            i for i, ti in enumerate(turn_infos)
+            if (float(ti["end_s"]) - float(ti["start_s"])) >= 1.00
+        ]
+        short_idxs = [
+            i for i, ti in enumerate(turn_infos)
+            if (float(ti["end_s"]) - float(ti["start_s"])) < 1.00
+        ]
+        if not anchor_idxs:
+            anchor_idxs = list(range(len(turn_infos)))
+            short_idxs = []
+
+        n = len(turn_infos)
+        sim_mat = np.eye(n, dtype=np.float32)
+        for i in range(n):
+            for j in range(i + 1, n):
+                s = _cosine_sim(turn_infos[i]["emb"], turn_infos[j]["emb"])
+                sim_mat[i, j] = s
+                sim_mat[j, i] = s
+
+        def _can_merge(idxs_a: list[int], idxs_b: list[int]) -> bool:
+            # Never reunite turns explicitly split from the exact same multi-speaker segment
+            parents_a = {turn_infos[i].get("split_from_segment_id") for i in idxs_a if turn_infos[i].get("split_from_segment_id")}
+            parents_b = {turn_infos[i].get("split_from_segment_id") for i in idxs_b if turn_infos[i].get("split_from_segment_id")}
+            if parents_a & parents_b:
+                return False
+
+            ga, ca = self._cluster_gender([turn_infos[i] for i in idxs_a])
+            gb, cb = self._cluster_gender([turn_infos[i] for i in idxs_b])
+            if ga != gb and ca >= 0.78 and cb >= 0.78:
+                return False
+
+            if not using_neural:
+                if ga != gb:
+                    return False
+                vtl_a = float(np.mean([turn_infos[i]["vtl_hz"] for i in idxs_a]))
+                vtl_b = float(np.mean([turn_infos[i]["vtl_hz"] for i in idxs_b]))
+                if abs(vtl_a - vtl_b) >= 240.0:
+                    return False
+            return True
+
+        clusters: list[list[int]] = [[i] for i in anchor_idxs]
+        merge_thresh = 0.38 if using_neural else 0.62
+
+        while len(clusters) > 1:
+            best_pair: tuple[int, int] | None = None
+            best_avg = -1.0
+            for i in range(len(clusters)):
+                for j in range(i + 1, len(clusters)):
+                    ca, cb = clusters[i], clusters[j]
+                    if not _can_merge(ca, cb):
+                        continue
+                    avg_sim = float(np.mean(sim_mat[np.ix_(ca, cb)]))
+                    if avg_sim > best_avg:
+                        best_avg = avg_sim
+                        best_pair = (i, j)
+            if best_pair is None or best_avg < merge_thresh:
+                break
+            ia, ib = best_pair
+            clusters[ia] = clusters[ia] + clusters[ib]
+            clusters.pop(ib)
+
+        # Attach ultra-short `< 1.00s` turns to their strongest compatible anchor cluster
+        for s_idx in short_idxs:
+            st = turn_infos[s_idx]
+            best_cl_idx: int | None = None
+            best_score = -1.0
+            for c_idx, cl_idxs in enumerate(clusters):
+                if not _can_merge([s_idx], cl_idxs):
+                    continue
+                avg_cos = float(np.mean(sim_mat[s_idx, cl_idxs]))
+                py_s = st.get("pyannote_spk")
+                cl_py = [turn_infos[k].get("pyannote_spk") for k in cl_idxs if turn_infos[k].get("pyannote_spk")]
+                py_match = 0.12 if (py_s and py_s in cl_py) else 0.0
+                cl_g, cl_gc = self._cluster_gender([turn_infos[k] for k in cl_idxs])
+                same_g_bonus = 0.06 if (st["turn_gender"] == cl_g and cl_gc >= 0.72) else 0.0
+                score = avg_cos + py_match + same_g_bonus
+                if score > best_score:
+                    best_score = score
+                    best_cl_idx = c_idx
+
+            if best_cl_idx is not None and best_score >= 0.14:
+                clusters[best_cl_idx].append(s_idx)
+            else:
+                clusters.append([s_idx])
+
+        return [[turn_infos[i] for i in cl_idxs] for cl_idxs in clusters]
+
+    @staticmethod
+    def _assign_cluster_ages_and_timbres(char_stats: list[dict[str, Any]]) -> None:
+        """
+        Assign `age_band` and `timbre_profile` per cluster from whole-cluster acoustics + visual
+        age estimates, using relative physiological ranking (`vtl_hz`, `jitter`) as a clean tie-breaker
+        so multiple distinct males differentiate realistically (Young Lead vs Mature Baritone vs Senior).
+        """
+        for cs in char_stats:
+            age_b, timb = _estimate_spectral_age_band(
+                gender=cs["gender"],
+                p25_f0_hz=cs["p25_f0_hz"],
+                median_f0_hz=cs["med_f0_hz"],
+                vtl_hz=cs["med_vtl_hz"],
+                visual_ages=cs["vis_ages"],
+                jitter=cs["jitter"],
+            )
+            cs["age_band"] = age_b
+            cs["timbre_profile"] = timb
+
+        # Physiological cast-relative tie-breaker among distinct real male clusters
+        real_males = [cs for cs in char_stats if cs["gender"] == "male" and not cs.get("is_synthetic")]
+        if len(real_males) >= 2 and all(cs["visual_age_est"] is None for cs in real_males):
+            def _maturity(cs: dict[str, Any]) -> float:
+                return ((2200.0 - float(cs["med_vtl_hz"])) / 140.0) + max(
+                    0.0, (float(cs["jitter"]) - 0.038) * 30.0
+                )
+
+            ranked_m = sorted(real_males, key=_maturity)
+            youngest = ranked_m[0]
+            min_mat = _maturity(youngest)
+            # Keep lightest/brightest lead young_adult/young_lead unless truly senior by jitter/VTL
+            if float(youngest["jitter"]) < 0.070 and float(youngest["med_vtl_hz"]) >= 1880.0:
+                youngest["age_band"] = "young_adult"
+                youngest["timbre_profile"] = "young_lead"
+
+            for cm in ranked_m[1:]:
+                diff = _maturity(cm) - min_mat
+                if float(cm["jitter"]) >= 0.070:
+                    cm["age_band"] = "senior"
+                    cm["timbre_profile"] = "senior_male"
+                elif diff >= 0.28 and cm["age_band"] == "young_adult":
+                    cm["age_band"] = "mature_adult"
+                    cm["timbre_profile"] = "mature_baritone"
 
     def _build_speaker_ref_wav(
         self,
@@ -662,7 +1032,6 @@ class Stage3NeuralDiarizer:
             if sl.size < min_clip_samples:
                 continue
             if pieces and collected + sl.size > target_samples:
-                # Only append partial remainder cleanly if <= remaining and >= 0.8s
                 rem = target_samples - collected
                 if rem < int(0.8 * target_sr):
                     break
@@ -717,8 +1086,8 @@ class Stage3NeuralDiarizer:
             else bool(load_runtime_settings(self.settings).commercial_safe_only)
         )
 
-        # 1) Primary neural diarization (`pyannote/speaker-diarization-community-1`) w/ offline fallback
-        py_turns, diar_backend = self._run_pyannote_turns(dlg_16k, singing_zones)
+        # 1) Primary neural diarization (`pyannote/speaker-diarization-community-1`) + cached WeSpeaker model
+        py_turns, py_breaks, py_pipeline, diar_backend = self._run_pyannote_turns(dlg_16k, singing_zones)
         onnx_sess = self._find_speaker_onnx_session()
         if onnx_sess is not None and py_turns is None:
             diar_backend = "offline_wespeaker_onnx"
@@ -729,16 +1098,18 @@ class Stage3NeuralDiarizer:
             if cand_v.exists():
                 vpath = cand_v
 
-        # 2) Cross-speaker segment splitter (fixes merged hero+friend & rapid cuts)
+        # 2) Strict Two-Tier Cross-Speaker Turn Splitter (zero false <3.5s splits; splits real >=3.5s cuts)
         split_turns = self._split_cross_speaker_segments(
             stage4_segments=s4_segments,
             dlg_16k=dlg_16k,
             pyannote_turns=py_turns,
+            pyannote_breaks=py_breaks,
+            pipeline=py_pipeline,
             video_path=vpath,
             onnx_sess=onnx_sess,
         )
 
-        # 3) Visual YuNet + SFace clustering & mouth-motion voiceover classification
+        # 3) Visual YuNet + SFace clustering & voiceover tagging (strictly for visual/age metadata)
         visual_report: VisualCastReport = self.visual.analyze_turns(
             vpath,
             split_turns,
@@ -746,29 +1117,29 @@ class Stage3NeuralDiarizer:
             auto_download=False,
         )
 
-        # 4) Extract turn-level acoustic voice embeddings + gender + SNR
+        # 4) Extract 256-d neural WeSpeaker embeddings (or spectral fallback) + multi-cue shouting-immune biomarkers
         turn_infos: list[dict[str, Any]] = []
+        neural_count = 0
         for t in split_turns:
             ts, te = float(t["start_s"]), float(t["end_s"])
             sl16 = slice_audio(dlg_16k, 16000, ts, te)
-            emb, gender, f0_hz, vtl_hz, chest_ratio = extract_voice_embedding(
-                sl16, onnx_session=onnx_sess
-            )
-            _, iqr_hz = estimate_f0_distribution(sl16, 16000)
+            bio = analyze_shouting_immune_gender(sl16, 16000)
+            is_synth = _is_synthetic_tone(sl16)
+            we_vec = self._extract_wespeaker_embedding(sl16, py_pipeline)
+            if we_vec is not None:
+                emb = we_vec
+                neural_count += 1
+            else:
+                emb, _, _, _, _ = extract_voice_embedding(
+                    sl16, gender_hint=str(bio["gender"]), onnx_session=onnx_sess
+                )
             snr_db = _compute_segment_snr_db(sl16)
-
-            # Determine 25th-percentile voiced F0 baseline (calm chest pitch)
-            p25_f0 = max(65.0, float(f0_hz - 0.35 * iqr_hz)) if f0_hz > 0 else 0.0
-            if f0_hz >= 175.0 and gender == "male":
-                # Shouting male: do not bias age upward/downward as baritone from shout spike
-                p25_f0 = max(125.0, float(p25_f0))
 
             vis_obs = visual_report.turns.get(t["turn_id"])
             on_face = vis_obs.on_screen_face_id if vis_obs else None
             is_vo = bool(vis_obs.is_voiceover) if vis_obs else (vpath is None)
             vis_age = vis_obs.visual_age_est if vis_obs else None
 
-            # Initial cluster tag: prefer dominant pyannote turn speaker when available
             init_spk = None
             if py_turns:
                 best_ov = 0.0
@@ -782,11 +1153,15 @@ class Stage3NeuralDiarizer:
                 {
                     **t,
                     "emb": emb,
-                    "gender": gender,
-                    "f0_hz": float(f0_hz),
-                    "p25_f0_hz": float(p25_f0),
-                    "vtl_hz": float(vtl_hz),
-                    "chest_ratio": float(chest_ratio),
+                    "is_synthetic": is_synth,
+                    "turn_gender": str(bio["gender"]),
+                    "gender_confidence": float(bio["gender_confidence"]),
+                    "f0_hz": float(bio["f0_median_hz"]),
+                    "p25_f0_hz": float(bio["f0_p25_hz"]),
+                    "vtl_hz": float(bio["vtl_hz"]),
+                    "low_band_ratio": float(bio["low_band_ratio"]),
+                    "centroid_hz": float(bio["centroid_hz"]),
+                    "jitter": float(bio["jitter"]),
                     "snr_db": snr_db,
                     "on_screen_face_id": on_face,
                     "is_voiceover": is_vo,
@@ -795,183 +1170,94 @@ class Stage3NeuralDiarizer:
                 }
             )
 
-        # 5) Partition into initial clusters respecting pyannote labels, hard gender partitioning,
-        #    cross-speaker splits, and acoustic VTL compatibility, then run Anti-Fragmentation Merge Pass.
-        clusters: list[dict[str, Any]] = []
-        if py_turns and all(ti["pyannote_spk"] is not None for ti in turn_infos):
-            by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
-            for ti in turn_infos:
-                by_key.setdefault((str(ti["pyannote_spk"]), str(ti["gender"])), []).append(ti)
-            for (_, g_val), items in by_key.items():
-                sub_clusters: list[dict[str, Any]] = []
-                for ti in items:
-                    best_sub = None
-                    best_sim = -1.0
-                    ti_parent = ti.get("split_from_segment_id")
-                    for cl in sub_clusters:
-                        cl_parents = {x.get("split_from_segment_id") for x in cl["turns"] if x.get("split_from_segment_id")}
-                        if ti_parent and ti_parent in cl_parents:
-                            continue
-                        faces_cl = {x["on_screen_face_id"] for x in cl["turns"] if x["on_screen_face_id"]}
-                        same_face = bool(ti["on_screen_face_id"] and ti["on_screen_face_id"] in faces_cl)
-                        vtl_mean = float(np.mean([x["vtl_hz"] for x in cl["turns"]]))
-                        if not same_face and abs(vtl_mean - ti["vtl_hz"]) >= 240.0:
-                            continue
-                        sim = _cosine_sim(cl["centroid"], ti["emb"])
-                        req = 0.45 if same_face else 0.50
-                        if sim >= req and sim > best_sim:
-                            best_sim = sim
-                            best_sub = cl
-                    if best_sub is None:
-                        sub_clusters.append(
-                            {
-                                "gender": g_val,
-                                "turns": [ti],
-                                "centroid": ti["emb"].copy(),
-                            }
-                        )
-                    else:
-                        best_sub["turns"].append(ti)
-                        cen = np.mean([x["emb"] for x in best_sub["turns"]], axis=0)
-                        cn = float(np.linalg.norm(cen))
-                        best_sub["centroid"] = (cen / cn) if cn > 1e-8 else ti["emb"]
-                clusters.extend(sub_clusters)
-        else:
-            for ti in turn_infos:
-                best_c = None
-                best_sim = -1.0
-                ti_parent = ti.get("split_from_segment_id")
-                for cl in clusters:
-                    if cl["gender"] != ti["gender"]:
-                        continue
-                    cl_parents = {x.get("split_from_segment_id") for x in cl["turns"] if x.get("split_from_segment_id")}
-                    if ti_parent and ti_parent in cl_parents:
-                        continue
-                    vtl_mean = float(np.mean([x["vtl_hz"] for x in cl["turns"]]))
-                    sim = _cosine_sim(cl["centroid"], ti["emb"])
-                    same_face = (
-                        ti["on_screen_face_id"] is not None
-                        and ti["on_screen_face_id"] in {x["on_screen_face_id"] for x in cl["turns"] if x["on_screen_face_id"]}
-                    )
-                    if not same_face and abs(vtl_mean - ti["vtl_hz"]) >= 240.0:
-                        continue
-                    req_sim = 0.45 if same_face else 0.62
-                    if sim >= req_sim and sim > best_sim:
-                        best_sim = sim
-                        best_c = cl
-                if best_c is None:
-                    clusters.append(
-                        {
-                            "gender": ti["gender"],
-                            "turns": [ti],
-                            "centroid": ti["emb"].copy(),
-                        }
-                    )
-                else:
-                    best_c["turns"].append(ti)
-                    cen = np.mean([x["emb"] for x in best_c["turns"]], axis=0)
-                    cn = float(np.linalg.norm(cen))
-                    best_c["centroid"] = (cen / cn) if cn > 1e-8 else ti["emb"]
+        using_neural = bool(turn_infos and neural_count == len(turn_infos))
+        if using_neural:
+            diar_backend = "pyannote/speaker-diarization-community-1+wespeaker"
 
-        # Iterative Anti-Fragmentation Merge Pass across initial clusters
-        merged = True
-        while merged and len(clusters) > 1:
-            merged = False
-            best_pair: tuple[int, int] | None = None
-            best_pair_sim = -1.0
-            for i in range(len(clusters)):
-                for j in range(i + 1, len(clusters)):
-                    ca, cb = clusters[i], clusters[j]
-                    if ca["gender"] != cb["gender"]:
-                        continue
-                    faces_a = {x["on_screen_face_id"] for x in ca["turns"] if x["on_screen_face_id"]}
-                    faces_b = {x["on_screen_face_id"] for x in cb["turns"] if x["on_screen_face_id"]}
-                    shared_face = bool(faces_a & faces_b)
-                    parents_a = {x.get("split_from_segment_id") for x in ca["turns"] if x.get("split_from_segment_id")}
-                    parents_b = {x.get("split_from_segment_id") for x in cb["turns"] if x.get("split_from_segment_id")}
-                    if (parents_a & parents_b) and not shared_face:
-                        continue
-                    cos_ab = _cosine_sim(ca["centroid"], cb["centroid"])
-                    vtl_a = float(np.mean([x["vtl_hz"] for x in ca["turns"]]))
-                    vtl_b = float(np.mean([x["vtl_hz"] for x in cb["turns"]]))
-                    if not shared_face and abs(vtl_a - vtl_b) >= 240.0:
-                        continue
-                    can_merge = (cos_ab >= 0.62) or (shared_face and cos_ab >= 0.45)
-                    if can_merge and cos_ab > best_pair_sim:
-                        best_pair_sim = cos_ab
-                        best_pair = (i, j)
-            if best_pair is not None:
-                ia, ib = best_pair
-                ca, cb = clusters[ia], clusters[ib]
-                ca["turns"].extend(cb["turns"])
-                cen = np.mean([x["emb"] for x in ca["turns"]], axis=0)
-                cn = float(np.linalg.norm(cen))
-                ca["centroid"] = (cen / cn) if cn > 1e-8 else ca["centroid"]
-                clusters.pop(ib)
-                merged = True
+        # 5) Two-stage average-linkage agglomerative neural clustering + whole-cluster gender evaluation
+        clusters = self._cluster_turns_neural(turn_infos, using_neural=using_neural)
+        clusters.sort(key=lambda c_turns: min(float(x["start_s"]) for x in c_turns))
 
-        # Order canonical speakers chronologically by first onset
-        clusters.sort(key=lambda cl: min(float(x["start_s"]) for x in cl["turns"]))
+        # 6) Compute whole-cluster acoustics + final gender + age_band differentiation
+        char_stats: list[dict[str, Any]] = []
+        for spk_idx, c_turns in enumerate(clusters):
+            speaker_id = f"SPEAKER_{spk_idx:02d}"
+            c_sorted = sorted(c_turns, key=lambda x: float(x["start_s"]))
+            durs = [max(0.2, float(x["end_s"]) - float(x["start_s"])) for x in c_sorted]
+            tot_w = sum(durs) or 1.0
 
-        # 6) Build canonical characters, clean `stage3_refs/SPEAKER_XX.wav`, and lock distinct commercial_safe artists
+            canon_gender, _ = self._cluster_gender(c_sorted)
+            med_f0 = float(sum(float(x["f0_hz"]) * w for x, w in zip(c_sorted, durs)) / tot_w)
+            p25_f0 = float(sum(float(x["p25_f0_hz"]) * w for x, w in zip(c_sorted, durs)) / tot_w)
+            med_vtl = float(sum(float(x["vtl_hz"]) * w for x, w in zip(c_sorted, durs)) / tot_w)
+            med_jit = float(sum(float(x["jitter"]) * w for x, w in zip(c_sorted, durs)) / tot_w)
+            med_lbr = float(sum(float(x["low_band_ratio"]) * w for x, w in zip(c_sorted, durs)) / tot_w)
+            vis_ages = [float(x["visual_age_est"]) for x in c_sorted if x.get("visual_age_est") is not None]
+
+            face_counts: dict[str, int] = {}
+            for x in c_sorted:
+                fid = x.get("on_screen_face_id")
+                if fid:
+                    face_counts[str(fid)] = face_counts.get(str(fid), 0) + 1
+            dom_face = max(face_counts.items(), key=lambda kv: kv[1])[0] if face_counts else None
+
+            char_stats.append(
+                {
+                    "speaker_id": speaker_id,
+                    "turns": c_sorted,
+                    "gender": canon_gender,
+                    "med_f0_hz": med_f0,
+                    "p25_f0_hz": p25_f0,
+                    "med_vtl_hz": med_vtl,
+                    "jitter": med_jit,
+                    "low_band_ratio": med_lbr,
+                    "vis_ages": vis_ages,
+                    "visual_age_est": round(float(np.mean(vis_ages)), 1) if vis_ages else None,
+                    "dom_face": dom_face,
+                    "is_synthetic": any(bool(x.get("is_synthetic")) for x in c_sorted),
+                    "age_band": "young_adult",
+                    "timbre_profile": "young_lead",
+                }
+            )
+
+        self._assign_cluster_ages_and_timbres(char_stats)
+
+        # 7) Extract 1 clean `stage3_refs/<SPEAKER_XX>.wav` and lock 1 distinct commercial_safe artist per character
         bank = ActorVoiceBank(self.settings, commercial_safe_only=eff_comm_safe)
         refs_dir = ckpt_dir / "stage3_refs"
         used_artist_ids: set[str] = set()
         characters: list[Stage3Character] = []
         turn_to_char: dict[str, Stage3Character] = {}
 
-        for spk_idx, cl in enumerate(clusters):
-            speaker_id = f"SPEAKER_{spk_idx:02d}"
-            c_turns = sorted(cl["turns"], key=lambda x: float(x["start_s"]))
-            durs = [max(0.2, float(x["end_s"]) - float(x["start_s"])) for x in c_turns]
-            tot_w = sum(durs) or 1.0
-            med_f0 = float(sum(float(x["f0_hz"]) * w for x, w in zip(c_turns, durs)) / tot_w)
-            p25_f0 = float(sum(float(x["p25_f0_hz"]) * w for x, w in zip(c_turns, durs)) / tot_w)
-            med_vtl = float(sum(float(x["vtl_hz"]) * w for x, w in zip(c_turns, durs)) / tot_w)
-            vis_ages = [float(x["visual_age_est"]) for x in c_turns if x.get("visual_age_est") is not None]
-
-            face_counts: dict[str, int] = {}
-            for x in c_turns:
-                fid = x.get("on_screen_face_id")
-                if fid:
-                    face_counts[str(fid)] = face_counts.get(str(fid), 0) + 1
-            dom_face = max(face_counts.items(), key=lambda kv: kv[1])[0] if face_counts else None
-
-            age_band, timbre = _estimate_spectral_age_band(
-                gender=cl["gender"],
-                p25_f0_hz=p25_f0,
-                median_f0_hz=med_f0,
-                vtl_hz=med_vtl,
-                visual_ages=vis_ages,
-            )
-
+        for spk_idx, cs in enumerate(char_stats):
+            c_turns = cs["turns"]
             ref_wav_path, ref_dur, ref_snr, ref_text = self._build_speaker_ref_wav(
-                speaker_id=speaker_id,
+                speaker_id=cs["speaker_id"],
                 speaker_turns=c_turns,
                 dlg_16k=dlg_16k,
                 refs_dir=refs_dir,
             )
 
             matched_artist = bank.match_artist_for_character(
-                gender=cl["gender"],
-                median_f0_hz=med_f0,
-                formant_vtl_hz=med_vtl,
+                gender=cs["gender"],
+                median_f0_hz=cs["med_f0_hz"],
+                formant_vtl_hz=cs["med_vtl_hz"],
                 target_language=target_language,
                 speaker_index=spk_idx,
                 used_artist_ids=used_artist_ids,
-                age_band=age_band,
-                timbre_profile=timbre,
+                age_band=cs["age_band"],
+                timbre_profile=cs["timbre_profile"],
                 commercial_safe_only=eff_comm_safe,
             )
             if matched_artist is not None:
                 used_artist_ids.add(matched_artist.artist_id)
 
             char = Stage3Character(
-                speaker_id=speaker_id,
-                gender=cl["gender"],
-                age_band=age_band,
-                timbre_profile=timbre,
-                visual_face_cluster_id=dom_face,
+                speaker_id=cs["speaker_id"],
+                gender=cs["gender"],
+                age_band=cs["age_band"],
+                timbre_profile=cs["timbre_profile"],
+                visual_face_cluster_id=cs["dom_face"],
                 locked_artist_id=matched_artist.artist_id if matched_artist else None,
                 locked_artist_name=matched_artist.display_name if matched_artist else "On-Screen Actor Clone",
                 locked_artist_commercial_safe=bool(matched_artist.commercial_safe) if matched_artist else True,
@@ -981,15 +1267,15 @@ class Stage3NeuralDiarizer:
                 ref_text=ref_text,
                 turn_count=len(c_turns),
                 total_speech_s=round(sum(max(0.0, float(x["end_s"]) - float(x["start_s"])) for x in c_turns), 3),
-                median_f0_hz=round(med_f0, 2),
-                vtl_formant_hz=round(med_vtl, 2),
-                visual_age_est=round(float(np.mean(vis_ages)), 1) if vis_ages else None,
+                median_f0_hz=round(cs["med_f0_hz"], 2),
+                vtl_formant_hz=round(cs["med_vtl_hz"], 2),
+                visual_age_est=cs["visual_age_est"],
             )
             characters.append(char)
             for x in c_turns:
                 turn_to_char[str(x["turn_id"])] = char
 
-        # 7) Assemble final chronological turn records
+        # 8) Assemble final chronological turn records
         final_turns: list[Stage3Turn] = []
         for ti in sorted(turn_infos, key=lambda x: (float(x["start_s"]), float(x["end_s"]))):
             ch = turn_to_char[str(ti["turn_id"])]

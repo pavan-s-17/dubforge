@@ -34,7 +34,10 @@ from engine.core.media_utils import (  # noqa: E402
     to_mono,
     write_wav_pcm16,
 )
-from engine.core.stage3_diarizer import Stage3NeuralDiarizer  # noqa: E402
+from engine.core.stage3_diarizer import (  # noqa: E402
+    Stage3NeuralDiarizer,
+    analyze_shouting_immune_gender,
+)
 from engine.core.stage_checkpoints import (  # noqa: E402
     StageCheckpointManager,
     compute_video_hash,
@@ -376,13 +379,77 @@ def test_5_checkpoint_resume_and_audit_cli() -> None:
     print("      PASS: Stage 3 reused Stage 1/2/4 caches cleanly, wrote stage3_cast.json, and CLI printed both tables.")
 
 
+def test_6_short_shouting_male_never_splits_or_flips_gender() -> None:
+    print("\n[6/6] Verifying v2.5.1 Guard: <3.5s Shouting Male Never Splits Mid-Sentence or Flips Female + Target-Lang Artist Priority...")
+    with tempfile.TemporaryDirectory(prefix="df_v251_shout_") as td:
+        tmp = Path(td)
+        settings = _make_settings(tmp / "ws")
+        ckpt_dir = tmp / "ckpt"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        sr = 16000
+
+        # Build a 2.20s (<3.50s) expressive shouting male utterance whose pitch jumps dramatically
+        # (135 Hz -> 222 Hz with male vocal-tract formants (620, 1460, 2450) across 6 words).
+        part_a = _synth_voice(135.0, (620.0, 1460.0, 2450.0), 1.05, target_rms=0.18, sr=sr)
+        part_b = _synth_voice(222.0, (620.0, 1460.0, 2450.0), 1.15, target_rms=0.28, sr=sr)
+        dlg = np.concatenate([part_a, part_b]).astype(np.float32)
+
+        bio_full = analyze_shouting_immune_gender(dlg, sr)
+        bio_shout = analyze_shouting_immune_gender(part_b, sr)
+        assert bio_full["gender"] == "male", f"Expressive male flipped female! {bio_full}"
+        assert bio_shout["gender"] == "male", f"222 Hz shouting male with male VTL flipped female! {bio_shout}"
+
+        dlg_wav = ckpt_dir / "stage1_dialogue.wav"
+        write_wav_pcm16(dlg_wav, np.stack([dlg, dlg], axis=1), sr)
+        words = [
+            {"word": "చచి", "start_s": 0.10, "end_s": 0.35, "prob": 0.9},
+            {"word": "ఈవ్", "start_s": 0.38, "end_s": 0.75, "prob": 0.9},
+            {"word": "లెటర్", "start_s": 0.78, "end_s": 1.15, "prob": 0.9},
+            {"word": "అండి", "start_s": 1.18, "end_s": 1.48, "prob": 0.9},
+            {"word": "మేడం", "start_s": 1.52, "end_s": 1.82, "prob": 0.9},
+            {"word": "ఇది", "start_s": 1.85, "end_s": 2.12, "prob": 0.9},
+        ]
+        diarizer = Stage3NeuralDiarizer(settings)
+        st3 = diarizer.run(
+            stage1_stems={"video_hash": "hshout", "stage1_dialogue_wav": str(dlg_wav)},
+            stage2_timeline={"locked_singing_zones": []},
+            stage4_source_asr={
+                "video_hash": "hshout",
+                "source_language": "te",
+                "segments": [
+                    {
+                        "id": "s_short_shout",
+                        "start_s": 0.0,
+                        "end_s": 2.20,
+                        "refined_start_s": 0.0,
+                        "refined_end_s": 2.20,
+                        "source_text": "చచి ఈవ్ లెటర్ అండి మేడం ఇది",
+                        "words": words,
+                    }
+                ],
+            },
+            ckpt_dir=ckpt_dir,
+            target_language="hi",
+            commercial_safe_only=True,
+        )
+        assert len(st3["turns"]) == 1, f"<3.5s shouting turn falsely split! {st3['turns']}"
+        assert len(st3["characters"]) == 1 and st3["characters"][0]["gender"] == "male", st3["characters"]
+        # Target language preference: Hindi target MUST pick an `indictts_hi_male_*` voice first!
+        assert str(st3["characters"][0]["locked_artist_id"]).startswith("indictts_hi_male_"), (
+            f"Target=hi failed to prioritize Hindi male artist: {st3['characters'][0]}"
+        )
+
+    print("      PASS: <3.5s shouting male stayed unbroken (1 turn), stayed male, and cast a native Hindi artist.")
+
+
 def main() -> int:
-    print("=== DubForge v2.5 Stage 3 Diarization, Visual/Age Casting & commercial_safe Verification ===")
+    print("=== DubForge v2.5.1 Stage 3 Neural WeSpeaker Diarization, Casting & commercial_safe Verification ===")
     test_1_license_and_commercial_safe_governance()
     test_2_cross_speaker_turn_splitting()
     test_3_and_4_antifrag_age_band_refs_and_distinct_cast()
     test_5_checkpoint_resume_and_audit_cli()
-    print("\n=== ALL 5 V2.5 STAGE 3 & COMMERCIAL_SAFE GATES PASSED (EXIT CODE 0) ===")
+    test_6_short_shouting_male_never_splits_or_flips_gender()
+    print("\n=== ALL 6 V2.5.1 STAGE 3 & COMMERCIAL_SAFE GATES PASSED (EXIT CODE 0) ===")
     return 0
 
 

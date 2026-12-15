@@ -381,7 +381,15 @@ class ActorVoiceBank:
 
         eff_gender = gender if gender in ("male", "female") else "male"
         short_lang = (target_language or "hi").strip().lower()[:2]
-        target_timbre = timbre_profile or classify_timbre_profile(eff_gender, median_f0_hz, formant_vtl_hz)
+        raw_timbre = (timbre_profile or "").strip().lower()
+        timbre_alias = {
+            "senior_male": "senior_character",
+            "senior_female": "senior_character",
+            "mature_authoritative": "mature_baritone",
+            "mature_female": "senior_character",
+        }
+        canon_timbre = timbre_alias.get(raw_timbre, raw_timbre)
+        target_timbre = canon_timbre or classify_timbre_profile(eff_gender, median_f0_hz, formant_vtl_hz)
         target_age = age_band or estimate_age_band(target_timbre, median_f0_hz, formant_vtl_hz, eff_gender)
 
         # Strict gender lock first: NEVER cast female voice to a verified male character!
@@ -389,19 +397,22 @@ class ActorVoiceBank:
         if not gender_pool:
             gender_pool = eff_artists
 
+        _indic_pool = {"hi", "mr", "gu", "pa", "bn", "te", "kn", "ta", "ml", "or", "as"}
+
         def _score(artist: DubbingArtistProfile) -> tuple[float, str]:
             cost = 0.0
             if artist.language != short_lang:
-                # Prefer native target language first, else expressive Indic/English actor bank
-                cost += 2.2 if artist.language in ("hi", "te", "kn", "ta") else 4.0
-            if artist.timbre_profile != target_timbre:
-                cost += 1.6
+                # Strongly prefer exact target_language first; allow Indic fallback only after target-lang voices
+                cost += 4.5 if artist.language in _indic_pool else 6.5
+            a_timbre = timbre_alias.get(artist.timbre_profile, artist.timbre_profile)
+            if a_timbre != target_timbre:
+                cost += 1.4
             if target_age and artist.age_band != target_age:
-                # Strongly penalize pairing a young lead with a senior/baritone artist or vice versa
-                cost += 3.2 if {artist.age_band, target_age} == {"young_adult", "senior"} else 1.8
+                # Strongly penalize pairing a young lead with a senior artist or vice versa
+                cost += 2.6 if {artist.age_band, target_age} == {"young_adult", "senior"} else 1.5
             if used_artist_ids and artist.artist_id in used_artist_ids:
-                # Encourage distinct artists for multi-character dialogues
-                cost += 10.0
+                # Strictly prioritize unused artists for distinct multi-character voices
+                cost += 25.0
             f0_ref = median_f0_hz if median_f0_hz > 50 else (205.0 if eff_gender == "female" else 130.0)
             vtl_ref = formant_vtl_hz if formant_vtl_hz > 500 else (2350.0 if eff_gender == "female" else 1920.0)
             cost += abs(artist.median_f0_hz - f0_ref) / 85.0

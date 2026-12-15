@@ -49,11 +49,12 @@ _MODEL_MIRRORS: dict[str, tuple[str, ...]] = {
 
 @dataclass(slots=True)
 class ShotCutEvent:
-    """Hard HSV scene cut inside an ASR segment paired with face-identity continuity check."""
+    """Hard HSV/luminance scene cut inside an ASR segment paired with face-identity check."""
 
     cut_time_s: float
     hist_corr: float
     face_changed: bool
+    lum_diff: float = 0.0
 
 
 @dataclass(slots=True)
@@ -270,11 +271,13 @@ class VisualCastAnalyzer:
         end_s: float,
         *,
         auto_download: bool = False,
-        hist_threshold: float = 0.55,
+        hist_threshold: float = 0.50,
+        lum_threshold: float = 22.0,
     ) -> list[ShotCutEvent]:
         """
-        Inspect `[start_s + 0.45, end_s - 0.45]` for hard HSV scene cuts and check if the
-        on-screen face identity changes across each cut.
+        Inspect `[start_s + 0.35, end_s - 0.35]` at 10 fps for hard scene cuts
+        (HSV histogram correlation < 0.50 OR LAB luminance jump >= 22.0) and check
+        whether the active face identity changes across each cut.
         """
         if not HAS_CV2 or not video_path:
             return []
@@ -290,14 +293,14 @@ class VisualCastAnalyzer:
 
         events: list[ShotCutEvent] = []
         try:
-            step = 0.16
-            scan_start = start_s + 0.45
-            scan_end = end_s - 0.45
+            step = 0.10
+            scan_start = start_s + 0.35
+            scan_end = end_s - 0.35
             times = np.arange(scan_start, scan_end + 1e-4, step)
             if len(times) < 2:
                 return []
 
-            hists: list[tuple[float, np.ndarray]] = []
+            frames_meta: list[tuple[float, np.ndarray, float]] = []
             for t in times:
                 frm = self._sample_frame_at(cap, float(t))
                 if frm is None:
@@ -306,22 +309,24 @@ class VisualCastAnalyzer:
                 hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
                 h = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
                 cv2.normalize(h, h, alpha=1.0, beta=0.0, norm_type=cv2.NORM_L1)
-                hists.append((float(t), h))
+                lum = float(np.mean(cv2.cvtColor(small, cv2.COLOR_BGR2LAB)[:, :, 0]))
+                frames_meta.append((float(t), h, lum))
 
-            raw_cuts: list[tuple[float, float]] = []
-            for i in range(1, len(hists)):
-                corr = float(cv2.compareHist(hists[i - 1][1], hists[i][1], cv2.HISTCMP_CORREL))
-                if corr < hist_threshold:
-                    cut_t = 0.5 * (hists[i - 1][0] + hists[i][0])
-                    if not raw_cuts or cut_t - raw_cuts[-1][0] >= 0.65:
-                        raw_cuts.append((cut_t, corr))
+            raw_cuts: list[tuple[float, float, float]] = []
+            for i in range(1, len(frames_meta)):
+                corr = float(cv2.compareHist(frames_meta[i - 1][1], frames_meta[i][1], cv2.HISTCMP_CORREL))
+                dlum = abs(frames_meta[i][2] - frames_meta[i - 1][2])
+                if corr < hist_threshold or dlum >= lum_threshold:
+                    cut_t = 0.5 * (frames_meta[i - 1][0] + frames_meta[i][0])
+                    if not raw_cuts or cut_t - raw_cuts[-1][0] >= 0.55:
+                        raw_cuts.append((cut_t, corr, dlum))
 
             if not raw_cuts:
                 return []
 
             has_sface = self.ensure_models(auto_download=auto_download)
             det = rec = None
-            for cut_t, corr in raw_cuts:
+            for cut_t, corr, dlum in raw_cuts:
                 face_changed = False
                 if has_sface:
                     f_before = self._sample_frame_at(cap, max(start_s + 0.05, cut_t - 0.20))
@@ -332,7 +337,14 @@ class VisualCastAnalyzer:
                         face_changed = _cosine_sim(emb_a, emb_b) < 0.38
                     elif (emb_a is None) != (emb_b is None):
                         face_changed = True
-                events.append(ShotCutEvent(cut_time_s=round(cut_t, 3), hist_corr=round(corr, 3), face_changed=face_changed))
+                events.append(
+                    ShotCutEvent(
+                        cut_time_s=round(cut_t, 3),
+                        hist_corr=round(corr, 3),
+                        face_changed=face_changed,
+                        lum_diff=round(dlum, 2),
+                    )
+                )
             return events
         finally:
             cap.release()
