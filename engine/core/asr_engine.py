@@ -21,6 +21,12 @@ from pydantic import BaseModel, Field
 
 from engine.config import DubForgeSettings
 from engine.core.emotion_analyzer import VALID_EMOTIONS, analyze_segment_emotion
+from engine.core.indic_asr import (
+    INDIC_22_LANGS,
+    IndicConformerASR,
+    is_indic_22_language,
+    normalize_indic_language,
+)
 from engine.core.media_utils import (
     detect_vad_intervals,
     extract_wav,
@@ -75,6 +81,7 @@ class ASRChunkResult:
     words_by_segment: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     backend: str = "faster-whisper-int8"
     segment_metrics: dict[str, dict[str, Any]] = field(default_factory=dict)
+    raw_segment_metrics: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -160,6 +167,12 @@ _EXPECTED_NATIVE_SCRIPT: dict[str, str] = {
     "pa": "gurmukhi",
     "or": "oriya",
     "ur": "arabic",
+    "ks": "arabic",
+    "sd": "arabic",
+    "mai": "devanagari",
+    "kok": "devanagari",
+    "doi": "devanagari",
+    "brx": "devanagari",
     "ar": "arabic",
     "fa": "arabic",
     "ja": "japanese",
@@ -274,7 +287,7 @@ def validate_asr_segment(
     cross-script hallucination/translation leaks, and physically impossible speaking rates.
     """
     clean = (text or "").strip()
-    if float(no_speech_prob) > 0.75 and float(active_rms_db) < -38.0:
+    if float(no_speech_prob) > 0.80 and float(active_rms_db) < -38.0:
         return ASRValidationResult(
             is_valid=False,
             hallucination_warning=True,
@@ -340,6 +353,27 @@ def validate_asr_segment(
                     warning_reason=f"script_mismatch:expected_{expected}_got_{bad_script}",
                     action="fallback_whisper",
                 )
+
+        # For non-Latin Indic source languages, reject >=5-word 100% pure ASCII English translations
+        # while allowing short 1-4 word English movie loanwords ("love letter?", "leave letter").
+        ascii_words = [
+            w
+            for w in re.split(r"\s+", clean)
+            if w and re.fullmatch(r"[A-Za-z0-9'\-\.,!?;:\"]+", w) and re.search(r"[A-Za-z]", w)
+        ]
+        if (
+            expected != "latin"
+            and src_norm in (_INDIC_CODEMIX_CODES | INDIC_22_LANGS)
+            and counts.get(expected, 0) == 0
+            and counts.get("latin", 0) == total_alpha
+            and len(ascii_words) >= 5
+        ):
+            return ASRValidationResult(
+                is_valid=False,
+                hallucination_warning=True,
+                warning_reason="script_mismatch:unexpected_full_english_translation",
+                action="fallback_whisper",
+            )
 
         # If source language expects a non-Latin script and Gemini translated Whisper's native
         # draft into pure English/Latin when target is English, reject the translation leak.
@@ -580,10 +614,49 @@ def _encode_pcm_wav_bytes(audio_16k: np.ndarray, sr: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+def _describe_whisper_model_size(model_dir: Path) -> str:
+    """Resolve concrete Whisper model size label (tiny/base/small/medium/large-v3) from dir/config/bytes."""
+    name_low = model_dir.name.lower()
+    for tag in ("large-v3-turbo", "large-v3", "large-v2", "medium", "small", "base", "tiny"):
+        if tag in name_low:
+            return tag
+    cfg_path = model_dir / "config.json"
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            layers = int(cfg.get("decoder_layers") or cfg.get("num_layers") or 0)
+            n_mels = int(cfg.get("num_mel_bins") or cfg.get("n_mels") or 80)
+            if layers == 4:
+                return "large-v3-turbo" if n_mels >= 128 else "tiny"
+            if layers == 6:
+                return "base"
+            if layers == 12:
+                return "small"
+            if layers == 24:
+                return "medium"
+            if layers >= 32:
+                return "large-v3" if n_mels >= 128 else "large-v2"
+        except Exception:
+            pass
+    bin_path = model_dir / "model.bin"
+    if bin_path.exists():
+        size_mb = bin_path.stat().st_size / (1024.0 * 1024.0)
+        if size_mb < 65.0:
+            return "tiny"
+        if size_mb < 140.0:
+            return "base"
+        if size_mb < 620.0:
+            return "small"
+        if size_mb < 1600.0:
+            return "medium"
+        return "large-v3"
+    return model_dir.name
+
+
 class ASREngine:
     """
-    Runs CTranslate2-accelerated faster-whisper (int8, vad_filter=False)
-    strictly on Gate-3 unlocked dialogue intervals and binds global speaker IDs.
+    Runs CTranslate2-accelerated faster-whisper (int8, vad_filter=False) and
+    loop-free IndicConformer-600M-ONNX CTC strictly on unlocked dialogue segments.
     """
 
     _MODEL_LOCK = threading.Lock()
@@ -592,6 +665,7 @@ class ASREngine:
     def __init__(self, settings: DubForgeSettings) -> None:
         self.settings = settings
         self.speaker_bank = SpeakerBankBuilder(settings)
+        self.indic_asr = IndicConformerASR(settings)
 
     def _get_model(self, asr_mode: str = "whisper_large_v3") -> tuple[Any, str]:
         if not HAS_FASTER_WHISPER:
@@ -611,10 +685,11 @@ class ASREngine:
 
         device = "cpu"
         compute_type = self.settings.whisper_compute_type
+        size_label = _describe_whisper_model_size(model_dir)
         key = (str(model_dir.resolve()), device, compute_type)
         with self._MODEL_LOCK:
             if key not in self._MODEL_CACHE:
-                logger.info("Loading faster-whisper INT8 from %s", model_dir)
+                logger.info("Loading faster-whisper (%s) INT8 from %s", size_label, model_dir)
                 self._MODEL_CACHE[key] = WhisperModel(
                     str(model_dir),
                     device=device,
@@ -622,7 +697,7 @@ class ASREngine:
                     cpu_threads=self.settings.cpu_threads,
                     local_files_only=True,
                 )
-            return self._MODEL_CACHE[key], f"faster-whisper:{model_dir.name}:{compute_type}"
+            return self._MODEL_CACHE[key], f"faster-whisper:{size_label}:{compute_type}"
 
     def analyze_chunk_cinema_gemini(
         self,
@@ -1010,6 +1085,134 @@ class ASREngine:
         except Exception:
             return False
 
+    @staticmethod
+    def _remote_worker_has_indic_flex(remote_client: RemoteWorkerClient) -> bool:
+        try:
+            health = remote_client.health_check()
+            caps = health.get("capabilities") or []
+            return (
+                "indic-transcribe-flex" in caps
+                or "indic_conformer" in caps
+                or bool(health.get("indic_conformer_loaded"))
+            )
+        except Exception:
+            return False
+
+    def _run_hardened_whisper(
+        self,
+        model: Any,
+        padded_16k: np.ndarray,
+        language: str | None,
+        beam_size: int,
+        initial_prompt: str | None,
+        temperature: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8),
+        chunk_base: float = 0.0,
+        ctx_s: float = 0.0,
+    ) -> tuple[str, list[dict[str, Any]], Any, float, float, float]:
+        """Run anti-loop faster-whisper decoding (`task=transcribe`, repetition_penalty=1.15, no_repeat_ngram_size=3)."""
+        wh_segments, info = model.transcribe(
+            padded_16k,
+            language=language,
+            task="transcribe",
+            beam_size=beam_size,
+            vad_filter=False,  # Gate 3 / Stage 2 Silero VAD + singing wall already filtered segments
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            repetition_penalty=1.15,
+            no_repeat_ngram_size=3,
+            temperature=temperature,
+            no_speech_threshold=0.60,
+            compression_ratio_threshold=2.0,
+            log_prob_threshold=-1.2,
+            initial_prompt=initial_prompt,
+            without_timestamps=False,
+        )
+        collected_texts: list[str] = []
+        seg_words: list[dict[str, Any]] = []
+        seg_logprobs: list[float] = []
+        seg_noprobs: list[float] = []
+        seg_comp_ratios: list[float] = []
+        for wseg in wh_segments:
+            txt = (wseg.text or "").strip()
+            if txt:
+                collected_texts.append(txt)
+            seg_logprobs.append(float(getattr(wseg, "avg_logprob", -0.35)))
+            seg_noprobs.append(float(getattr(wseg, "no_speech_prob", 0.05)))
+            seg_comp_ratios.append(float(getattr(wseg, "compression_ratio", 1.0)))
+            if getattr(wseg, "words", None):
+                for w in wseg.words:
+                    w_start = max(chunk_base, chunk_base + ctx_s + float(w.start))
+                    w_end = max(w_start, chunk_base + ctx_s + float(w.end))
+                    seg_words.append(
+                        {
+                            "word": w.word,
+                            "start_sec": round(w_start, 3),
+                            "end_sec": round(w_end, 3),
+                            "probability": round(float(getattr(w, "probability", 0.0)), 3),
+                        }
+                    )
+        text = " ".join(collected_texts).strip()
+        avg_lp = float(np.mean(seg_logprobs)) if seg_logprobs else -0.35
+        nsp = float(np.max(seg_noprobs)) if seg_noprobs else 0.0
+        comp_r = float(np.max(seg_comp_ratios)) if seg_comp_ratios else 1.0
+        return text, seg_words, info, avg_lp, nsp, comp_r
+
+    @staticmethod
+    def _run_remote_asr_slice(
+        remote_client: RemoteWorkerClient,
+        padded_16k: np.ndarray,
+        slice_wav: Path,
+        language: str,
+        initial_prompt: str,
+        beam_size: int,
+        chunk_base: float,
+        ctx_s: float,
+        default_backend: str,
+    ) -> tuple[str, list[dict[str, Any]], float, float, float, str, str, float]:
+        """Dispatch single slice to remote T4 ASR worker and normalize word timestamps."""
+        slice_wav.write_bytes(_encode_pcm_wav_bytes(padded_16k, 16000))
+        try:
+            rem = remote_client.transcribe_audio(
+                audio_wav=slice_wav,
+                source_language=language,
+                initial_prompt=initial_prompt,
+                beam_size=beam_size,
+            )
+            rem_txt = str(rem.get("text") or "").strip()
+            seg_words: list[dict[str, Any]] = []
+            seg_logprobs: list[float] = []
+            seg_noprobs: list[float] = []
+            seg_comp_ratios: list[float] = []
+            for rseg in rem.get("segments") or []:
+                if "avg_logprob" in rseg:
+                    seg_logprobs.append(float(rseg["avg_logprob"]))
+                if "no_speech_prob" in rseg:
+                    seg_noprobs.append(float(rseg["no_speech_prob"]))
+                if "compression_ratio" in rseg:
+                    seg_comp_ratios.append(float(rseg["compression_ratio"]))
+                for w in rseg.get("words") or []:
+                    ws_rel = float(w.get("start_sec", w.get("start", 0.0)))
+                    we_rel = float(w.get("end_sec", w.get("end", ws_rel)))
+                    w_abs_s = max(chunk_base, chunk_base + ctx_s + ws_rel)
+                    w_abs_e = max(w_abs_s, chunk_base + ctx_s + we_rel)
+                    seg_words.append(
+                        {
+                            "word": w.get("word", ""),
+                            "start_sec": round(w_abs_s, 3),
+                            "end_sec": round(w_abs_e, 3),
+                            "probability": round(float(w.get("probability", w.get("prob", 0.9))), 3),
+                        }
+                    )
+            det_lang_val = normalize_whisper_language(rem.get("language") or language)
+            det_prob = float(rem.get("language_probability", 0.95))
+            backend = str(rem.get("backend") or default_backend)
+            avg_lp = float(np.mean(seg_logprobs)) if seg_logprobs else -0.35
+            nsp = float(np.max(seg_noprobs)) if seg_noprobs else 0.0
+            comp_r = float(np.max(seg_comp_ratios)) if seg_comp_ratios else 1.0
+            return rem_txt, seg_words, avg_lp, nsp, comp_r, backend, det_lang_val, det_prob
+        finally:
+            slice_wav.unlink(missing_ok=True)
+
     def transcribe_chunk(
         self,
         job_id: str,
@@ -1026,15 +1229,14 @@ class ASREngine:
         remote_worker_url: str | None = None,
     ) -> ASRChunkResult:
         """
-        v2.4 Grounded Stage 4 Source ASR (All Languages):
+        v2.4.1 Grounded Stage 4 Source ASR (All Languages):
         - Decouples verbatim source transcription from target translation permanently.
-        - Transcribes every Stage 2 clean `stage1_dialogue.wav` slice (+-80ms context) via
-          faster-whisper-large-v3 (T4 CUDA `/health` + `/transcribe` when available, else local INT8)
-          with word timestamps, condition_on_previous_text=False, beam_size=5, temperature=(0.0, 0.2),
-          no_speech_threshold=0.60, compression_ratio_threshold=2.2, log_prob_threshold=-1.2.
-        - Applies word-level onset/offset refinement (`refined_start_s`, `refined_end_s`).
-        - Optionally refines verbatim source tokens via Transcription-Only Gemini, guarded by
-          `validate_asr_segment` anti-hallucination & script-mismatch checks.
+        - Routes Indic-22 languages to loop-free CTC (`IndicConformer-600M-ONNX` or T4 `indic-transcribe-flex`),
+          and global languages / rescues to hardened `faster-whisper` (`task=transcribe`,
+          `repetition_penalty=1.15`, `no_repeat_ngram_size=3`, full temperature retry ladder).
+        - Runs secondary rescue chain on active speech (`>-32 dBFS`) so Stage 2 cues are never silently dropped.
+        - Guards word-level onset refinement with `not hallucination_warning and abs(first_w_s - orig_s) <= 0.45s`.
+        - Optionally refines verbatim source tokens via Transcription-Only Gemini, preserving a 1:1 raw Stage 2->4 map.
         """
         if not chunk.dialogue_stem_path or not Path(chunk.dialogue_stem_path).exists():
             raise FileNotFoundError(
@@ -1071,20 +1273,42 @@ class ASREngine:
             else normalize_whisper_language(source_language)
         )
         lang_hint: str | None = concrete_src
+        indic_lang = normalize_indic_language(concrete_src) if concrete_src else ""
         spk_gender_map = {s.speaker_label: s.gender for s in speakers}
 
-        # Check T4 Worker `/health` for `whisper_large_v3` capability when remote worker URL provided
-        remote_client: RemoteWorkerClient | None = None
+        # Check T4 Worker `/health` for `indic-transcribe-flex` and/or `whisper_large_v3`
+        remote_whisper_client: RemoteWorkerClient | None = None
+        remote_indic_client: RemoteWorkerClient | None = None
         if remote_worker_url and asr_mode in ("whisper_large_v3", "gemini_cinema"):
             try:
                 cand_client = RemoteWorkerClient(str(remote_worker_url))
+                if concrete_src and is_indic_22_language(concrete_src) and self._remote_worker_has_indic_flex(cand_client):
+                    remote_indic_client = cand_client
                 if self._remote_worker_has_whisper_large_v3(cand_client):
-                    remote_client = cand_client
+                    remote_whisper_client = cand_client
             except Exception:
-                remote_client = None
+                remote_whisper_client = None
+                remote_indic_client = None
 
-        model, local_backend_name = self._get_model(asr_mode)
-        backend_name = local_backend_name
+        local_indic_ok = self.indic_asr.is_available_local()
+        use_indic_primary = bool(
+            concrete_src
+            and is_indic_22_language(concrete_src)
+            and asr_mode != "fast_small"
+            and (remote_indic_client is not None or local_indic_ok)
+        )
+
+        model: Any = None
+        local_whisper_backend = "faster-whisper:unavailable:int8"
+        if use_indic_primary:
+            try:
+                model, local_whisper_backend = self._get_model(asr_mode)
+            except FileNotFoundError:
+                model = None
+        else:
+            model, local_whisper_backend = self._get_model(asr_mode)
+
+        backend_name = f"indic-conformer-600m-onnx:{indic_lang}" if use_indic_primary else local_whisper_backend
 
         codemix_prompt = build_indic_codemixed_prompt(concrete_src)
         beam_n = 5 if asr_mode in ("whisper_large_v3", "gemini_cinema") else 3
@@ -1096,10 +1320,10 @@ class ASREngine:
         tmp_asr_dir = (
             (job_workspace / "asr" / "tmp_slices") if job_workspace is not None else None
         )
-        if remote_client is not None and tmp_asr_dir is not None:
+        if (remote_whisper_client is not None or remote_indic_client is not None) and tmp_asr_dir is not None:
             tmp_asr_dir.mkdir(parents=True, exist_ok=True)
 
-        # Stage 4A: Primary grounded Whisper transcription on every clean Stage 2 dialogue slice (+-80ms context)
+        # Stage 4A: Primary grounded transcription on every clean Stage 2 dialogue slice (+-80ms context)
         seg_ctx_meta: dict[str, dict[str, Any]] = {}
         for seg_pos, seg in enumerate(dialogue_segs):
             if progress_callback is not None:
@@ -1131,10 +1355,12 @@ class ASREngine:
             locked_secondary = False
             seg_dur = max(0.0, orig_ce - orig_cs)
 
-            if concrete_src is not None and dub_only_source_lang and seg_dur >= 0.75:
+            if concrete_src is not None and dub_only_source_lang and seg_dur >= 0.75 and model is not None:
                 det_raw, det_lang_prob, _ = model.detect_language(audio=padded)
                 seg_det_norm = normalize_whisper_language(det_raw)
-                if seg_det_norm != concrete_src and float(det_lang_prob) >= 0.68:
+                # Guard Indic small-model lang-ID noise while honoring genuine English/foreign locking
+                lock_thresh = (0.85 if seg_det_norm == "en" else 0.90) if is_indic_22_language(concrete_src) else 0.68
+                if seg_det_norm != concrete_src and float(det_lang_prob) >= lock_thresh:
                     locked_secondary = True
                     seg.detected_lang = seg_det_norm
                     seg.skip_dub = True
@@ -1145,99 +1371,113 @@ class ASREngine:
                 else:
                     seg.detected_lang = concrete_src
 
-            used_remote_asr = False
-            seg_backend = local_backend_name
-            collected_texts: list[str] = []
+            used_indic_primary = False
+            seg_backend = local_whisper_backend
+            primary_text = ""
             seg_words: list[dict[str, Any]] = []
             det_prob = 0.92
             info = None
-            seg_logprobs: list[float] = []
-            seg_noprobs: list[float] = []
-            seg_comp_ratios: list[float] = []
+            avg_logprob = -0.35
+            no_speech_prob = 0.0
+            comp_ratio = 1.0
 
-            if remote_client is not None and tmp_asr_dir is not None and not locked_secondary:
-                slice_wav = tmp_asr_dir / f"{seg.id}.wav"
-                try:
-                    slice_wav.write_bytes(_encode_pcm_wav_bytes(padded, 16000))
-                    rem = remote_client.transcribe_audio(
-                        audio_wav=slice_wav,
-                        source_language=seg_transcribe_lang or "auto",
-                        initial_prompt=codemix_prompt,
-                        beam_size=beam_n,
+            # 1) Primary ASR Dispatch (IndicConformer ONNX CTC for Indic-22; hardened Whisper for global/fast_small)
+            if not locked_secondary and use_indic_primary:
+                if remote_indic_client is not None and tmp_asr_dir is not None:
+                    try:
+                        (
+                            primary_text,
+                            seg_words,
+                            avg_logprob,
+                            no_speech_prob,
+                            comp_ratio,
+                            seg_backend,
+                            det_val,
+                            det_prob,
+                        ) = self._run_remote_asr_slice(
+                            remote_indic_client,
+                            padded,
+                            tmp_asr_dir / f"{seg.id}_indic.wav",
+                            indic_lang,
+                            codemix_prompt,
+                            beam_n,
+                            chunk_base,
+                            ctx_s,
+                            f"t4:indic-transcribe-flex:{indic_lang}",
+                        )
+                        seg.detected_lang = det_val
+                        used_indic_primary = True
+                    except Exception as exc:
+                        logger.debug("Remote T4 Indic ASR fallback: %s", exc)
+
+                if not used_indic_primary and local_indic_ok:
+                    try:
+                        ind_res = self.indic_asr.transcribe_slice(
+                            padded,
+                            language=indic_lang,
+                            offset_sec=max(0.0, chunk_base + ctx_s),
+                            auto_download=False,
+                        )
+                        primary_text = ind_res.text
+                        seg_words = list(ind_res.words)
+                        avg_logprob = float(ind_res.avg_logprob)
+                        no_speech_prob = float(ind_res.no_speech_prob)
+                        comp_ratio = 1.0
+                        seg_backend = ind_res.backend
+                        seg.detected_lang = ind_res.language
+                        det_prob = 0.96
+                        used_indic_primary = True
+                    except Exception as exc:
+                        logger.warning("Local IndicConformer fallback to Whisper on %s: %s", seg.id, exc)
+
+            if not used_indic_primary:
+                used_remote_wh = False
+                if remote_whisper_client is not None and tmp_asr_dir is not None and not locked_secondary:
+                    try:
+                        (
+                            primary_text,
+                            seg_words,
+                            avg_logprob,
+                            no_speech_prob,
+                            comp_ratio,
+                            seg_backend,
+                            det_val,
+                            det_prob,
+                        ) = self._run_remote_asr_slice(
+                            remote_whisper_client,
+                            padded,
+                            tmp_asr_dir / f"{seg.id}.wav",
+                            seg_transcribe_lang or "auto",
+                            codemix_prompt,
+                            beam_n,
+                            chunk_base,
+                            ctx_s,
+                            "t4:faster-whisper-large-v3:fp16",
+                        )
+                        seg.detected_lang = det_val
+                        used_remote_wh = True
+                    except Exception as exc:
+                        logger.debug("Remote T4 ASR fallback to local Whisper: %s", exc)
+
+                if not used_remote_wh and model is not None:
+                    (
+                        primary_text,
+                        seg_words,
+                        info,
+                        avg_logprob,
+                        no_speech_prob,
+                        comp_ratio,
+                    ) = self._run_hardened_whisper(
+                        model=model,
+                        padded_16k=padded,
+                        language=seg_transcribe_lang,
+                        beam_size=2 if locked_secondary else beam_n,
+                        initial_prompt=codemix_prompt if (codemix_prompt and not locked_secondary) else None,
+                        temperature=(0.0, 0.2, 0.4, 0.6, 0.8),
+                        chunk_base=chunk_base,
+                        ctx_s=ctx_s,
                     )
-                    rem_txt = str(rem.get("text") or "").strip()
-                    collected_texts = [rem_txt] if rem_txt else []
-                    for rseg in rem.get("segments") or []:
-                        if "avg_logprob" in rseg:
-                            seg_logprobs.append(float(rseg["avg_logprob"]))
-                        if "no_speech_prob" in rseg:
-                            seg_noprobs.append(float(rseg["no_speech_prob"]))
-                        if "compression_ratio" in rseg:
-                            seg_comp_ratios.append(float(rseg["compression_ratio"]))
-                        for w in rseg.get("words") or []:
-                            ws_rel = float(w.get("start_sec", w.get("start", 0.0)))
-                            we_rel = float(w.get("end_sec", w.get("end", ws_rel)))
-                            w_abs_s = max(chunk_base, chunk_base + ctx_s + ws_rel)
-                            w_abs_e = max(w_abs_s, chunk_base + ctx_s + we_rel)
-                            seg_words.append(
-                                {
-                                    "word": w.get("word", ""),
-                                    "start_sec": round(w_abs_s, 3),
-                                    "end_sec": round(w_abs_e, 3),
-                                    "probability": round(float(w.get("probability", w.get("prob", 0.9))), 3),
-                                }
-                            )
-                    det_lang_val = normalize_whisper_language(rem.get("language") or seg_transcribe_lang or "en")
-                    seg.detected_lang = det_lang_val
-                    det_prob = float(rem.get("language_probability", 0.95))
-                    seg_backend = str(rem.get("backend") or "t4:faster-whisper-large-v3")
-                    backend_name = seg_backend
-                    used_remote_asr = True
-                except Exception as exc:
-                    logger.debug("Remote T4 ASR fallback to local Whisper: %s", exc)
-                finally:
-                    slice_wav.unlink(missing_ok=True)
-
-            if not used_remote_asr:
-                wh_segments, info = model.transcribe(
-                    padded,
-                    language=seg_transcribe_lang,
-                    beam_size=2 if locked_secondary else beam_n,
-                    vad_filter=False,  # Gate 3 / Stage 2 Silero VAD + singing wall already filtered segments
-                    word_timestamps=True,
-                    condition_on_previous_text=False,
-                    temperature=(0.0, 0.2),
-                    no_speech_threshold=0.60,
-                    compression_ratio_threshold=2.2,
-                    log_prob_threshold=-1.2,
-                    initial_prompt=codemix_prompt if (codemix_prompt and not locked_secondary) else None,
-                    without_timestamps=False,
-                )
-
-                for wseg in wh_segments:
-                    txt = (wseg.text or "").strip()
-                    if txt:
-                        collected_texts.append(txt)
-                    seg_logprobs.append(float(getattr(wseg, "avg_logprob", -0.35)))
-                    seg_noprobs.append(float(getattr(wseg, "no_speech_prob", 0.05)))
-                    seg_comp_ratios.append(float(getattr(wseg, "compression_ratio", 1.0)))
-                    if getattr(wseg, "words", None):
-                        for w in wseg.words:
-                            w_start = max(chunk_base, chunk_base + ctx_s + float(w.start))
-                            w_end = max(w_start, chunk_base + ctx_s + float(w.end))
-                            seg_words.append(
-                                {
-                                    "word": w.word,
-                                    "start_sec": round(w_start, 3),
-                                    "end_sec": round(w_end, 3),
-                                    "probability": round(float(getattr(w, "probability", 0.0)), 3),
-                                }
-                            )
-
-            whisper_text = " ".join(collected_texts).strip()
-            avg_logprob = float(np.mean(seg_logprobs)) if seg_logprobs else -0.35
-            no_speech_prob = float(np.max(seg_noprobs)) if seg_noprobs else 0.0
-            comp_ratio = float(np.max(seg_comp_ratios)) if seg_comp_ratios else 1.0
+                    seg_backend = local_whisper_backend
 
             det_lang = normalize_whisper_language(
                 seg.detected_lang or (getattr(info, "language", None) if info else None) or (lang_hint or "en")
@@ -1245,46 +1485,154 @@ class ASREngine:
             if info is not None:
                 det_prob = float(getattr(info, "language_probability", 0.9))
 
-            # Word-level onset & offset refinement
-            refined_start_s = orig_s
-            refined_end_s = orig_e
-            usable_words = [w for w in seg_words if str(w.get("word") or "").strip()]
-            if usable_words and not locked_secondary:
-                first_w_s = min(float(w["start_sec"]) for w in usable_words)
-                last_w_e = max(float(w["end_sec"]) for w in usable_words)
-                cand_rs = max(chunk_base, max(orig_s - 0.05, first_w_s))
-                cand_re = min(chunk_base + chunk_dur_sec, min(orig_e + 0.10, last_w_e))
-                if cand_re - cand_rs >= 0.20:
-                    refined_start_s = round(cand_rs, 3)
-                    refined_end_s = round(cand_re, 3)
-                    seg.start_sec = refined_start_s
-                    seg.end_sec = refined_end_s
-                    seg.chunk_start_sec = round(max(0.0, refined_start_s - chunk_base), 3)
-                    seg.chunk_end_sec = round(min(chunk_dur_sec, refined_end_s - chunk_base), 3)
-
-            # Validate grounded Whisper output against silence hallucinations & boilerplate
-            v_wh = validate_asr_segment(
-                whisper_text,
+            # 2) Validate primary ASR BEFORE applying word-level timestamp refinement
+            v_prim = validate_asr_segment(
+                primary_text,
                 source_language=concrete_src or det_lang,
-                duration_sec=max(0.25, refined_end_s - refined_start_s),
+                duration_sec=max(0.25, orig_e - orig_s),
                 active_rms_db=seg_rms_db,
                 no_speech_prob=no_speech_prob,
                 compression_ratio=comp_ratio,
-                whisper_draft_text=whisper_text,
+                whisper_draft_text=primary_text,
                 target_language=target_language,
             )
-            final_text = whisper_text
-            hallucination_warn = v_wh.hallucination_warning
-            warning_reason = v_wh.warning_reason
-            if not v_wh.is_valid and v_wh.action == "drop_silence":
-                final_text = ""
+            final_text = "" if (not v_prim.is_valid and v_prim.action == "drop_silence") else primary_text
+            hallucination_warn = v_prim.hallucination_warning
+            warning_reason = v_prim.warning_reason
+
+            # 3) Active-speech Secondary Rescue Chain (`rms > -32 dBFS` never silently dropped!)
+            if not locked_secondary and seg_rms_db > -32.0 and (not final_text or not v_prim.is_valid):
+                rescue_text = ""
+                rescue_words: list[dict[str, Any]] = []
+                rescue_lp = avg_logprob
+                rescue_nsp = no_speech_prob
+                rescue_comp = comp_ratio
+                rescue_backend = seg_backend
+                try:
+                    if used_indic_primary and model is not None:
+                        (
+                            rescue_text,
+                            rescue_words,
+                            _,
+                            rescue_lp,
+                            rescue_nsp,
+                            rescue_comp,
+                        ) = self._run_hardened_whisper(
+                            model=model,
+                            padded_16k=padded,
+                            language=seg_transcribe_lang,
+                            beam_size=beam_n,
+                            initial_prompt=codemix_prompt,
+                            temperature=(0.4, 0.6, 0.8),
+                            chunk_base=chunk_base,
+                            ctx_s=ctx_s,
+                        )
+                        rescue_backend = f"{local_whisper_backend}+rescue"
+                    elif (
+                        not used_indic_primary
+                        and concrete_src
+                        and is_indic_22_language(concrete_src)
+                        and local_indic_ok
+                        and asr_mode != "fast_small"
+                    ):
+                        ind_res = self.indic_asr.transcribe_slice(
+                            padded,
+                            language=indic_lang,
+                            offset_sec=max(0.0, chunk_base + ctx_s),
+                            auto_download=False,
+                        )
+                        rescue_text = ind_res.text
+                        rescue_words = list(ind_res.words)
+                        rescue_lp = float(ind_res.avg_logprob)
+                        rescue_nsp = float(ind_res.no_speech_prob)
+                        rescue_comp = 1.0
+                        rescue_backend = f"{ind_res.backend}+rescue"
+                    elif model is not None:
+                        (
+                            rescue_text,
+                            rescue_words,
+                            _,
+                            rescue_lp,
+                            rescue_nsp,
+                            rescue_comp,
+                        ) = self._run_hardened_whisper(
+                            model=model,
+                            padded_16k=padded,
+                            language=seg_transcribe_lang,
+                            beam_size=beam_n,
+                            initial_prompt=codemix_prompt,
+                            temperature=(0.4, 0.6, 0.8),
+                            chunk_base=chunk_base,
+                            ctx_s=ctx_s,
+                        )
+                        rescue_backend = f"{local_whisper_backend}+retry"
+                except Exception as exc:
+                    logger.debug("ASR secondary rescue attempt skipped on %s: %s", seg.id, exc)
+
+                if rescue_text:
+                    v_res = validate_asr_segment(
+                        rescue_text,
+                        source_language=concrete_src or det_lang,
+                        duration_sec=max(0.25, orig_e - orig_s),
+                        active_rms_db=seg_rms_db,
+                        no_speech_prob=rescue_nsp,
+                        compression_ratio=rescue_comp,
+                        whisper_draft_text=rescue_text,
+                        target_language=target_language,
+                    )
+                    if v_res.is_valid:
+                        final_text = rescue_text
+                        seg_words = rescue_words
+                        avg_logprob = rescue_lp
+                        no_speech_prob = rescue_nsp
+                        comp_ratio = rescue_comp
+                        seg_backend = rescue_backend
+                        hallucination_warn = False
+                        warning_reason = ""
+                    elif not v_prim.is_valid:
+                        final_text = ""
+                        seg_words = []
+                        hallucination_warn = True
+                        warning_reason = v_prim.warning_reason or v_res.warning_reason
+                elif not v_prim.is_valid:
+                    final_text = ""
+                    seg_words = []
+
+            # 4) Anchor-Guarded Onset & Offset Refinement (never let hallucinated words corrupt Stage 2 anchors)
+            refined_start_s = orig_s
+            refined_end_s = orig_e
+            usable_words = [w for w in seg_words if str(w.get("word") or "").strip()]
+            if (
+                usable_words
+                and not locked_secondary
+                and not hallucination_warn
+            ):
+                first_w_s = min(float(w["start_sec"]) for w in usable_words)
+                last_w_e = max(float(w["end_sec"]) for w in usable_words)
+                if abs(first_w_s - orig_s) <= 0.45:
+                    cand_rs = max(chunk_base, max(orig_s - 0.05, first_w_s))
+                    cand_re = (
+                        min(chunk_base + chunk_dur_sec, min(orig_e + 0.10, last_w_e))
+                        if abs(last_w_e - orig_e) <= 0.45
+                        else orig_e
+                    )
+                    if cand_re - cand_rs >= 0.20:
+                        refined_start_s = round(cand_rs, 3)
+                        refined_end_s = round(cand_re, 3)
+                        seg.start_sec = refined_start_s
+                        seg.end_sec = refined_end_s
+                        seg.chunk_start_sec = round(max(0.0, refined_start_s - chunk_base), 3)
+                        seg.chunk_end_sec = round(min(chunk_dur_sec, refined_end_s - chunk_base), 3)
 
             seg.detected_lang = det_lang
             seg.source_text = final_text
             # Stage 4 strictly leaves translated_text empty so Stage 5 always translates verified source_text
             seg.translated_text = ""
 
-            if v_wh.action == "drop_silence" and not locked_secondary:
+            is_true_silence = (seg_rms_db < -38.0 and no_speech_prob > 0.80) or (
+                seg_rms_db <= -32.0 and not v_prim.is_valid and v_prim.action == "drop_silence"
+            )
+            if is_true_silence and not locked_secondary:
                 seg.skip_dub = True
                 seg.lock_reason = "silence_detected"
                 seg.status = "locked"
@@ -1326,7 +1674,7 @@ class ASREngine:
                 "orig_end_s": round(orig_e, 3),
                 "refined_start_s": round(refined_start_s, 3),
                 "refined_end_s": round(refined_end_s, 3),
-                "whisper_text": whisper_text,
+                "whisper_text": final_text,
                 "active_rms_db": seg_rms_db,
                 "avg_logprob": round(avg_logprob, 4),
                 "no_speech_prob": round(no_speech_prob, 4),
@@ -1338,7 +1686,15 @@ class ASREngine:
                 "spk_prior_gender": spk_prior_gender,
             }
 
-        # Stage 4B: Optional Grounded Gemini Transcription-Only Refiner (guarded by validate_asr_segment)
+        backend_counts: dict[str, int] = {}
+        for m in seg_ctx_meta.values():
+            b = str(m.get("asr_backend") or "")
+            if b:
+                backend_counts[b] = backend_counts.get(b, 0) + 1
+        if backend_counts:
+            backend_name = max(backend_counts.items(), key=lambda kv: kv[1])[0]
+
+        # Stage 4B: Optional Grounded Gemini Transcription-Only Refiner (also third rescue tier on active speech)
         gemini_lines: dict[str, _GeminiTranscriptOnlyLine] = {}
         runtime_cfg = load_runtime_settings(self.settings)
         refine_candidates = [s for s in dialogue_segs if not s.skip_dub]
@@ -1387,10 +1743,10 @@ class ASREngine:
                     target_language=target_language,
                 )
                 if not g_txt or not v_gem.is_valid:
-                    # Hallucination / script-mismatch detected -> keep grounded Whisper verbatim text
+                    # Hallucination / script-mismatch detected -> keep grounded non-Gemini verbatim text
                     if not v_gem.is_valid:
                         logger.warning(
-                            "Stage 4 hallucination guard rejected Gemini text on %s (%s); kept Whisper draft.",
+                            "Stage 4 hallucination guard rejected Gemini text on %s (%s); kept grounded draft.",
                             seg.id,
                             v_gem.warning_reason,
                         )
@@ -1403,7 +1759,9 @@ class ASREngine:
                     seg.source_text = g_txt
                     seg.translated_text = ""
                     seg.status = "transcribed"
-                    meta["asr_backend"] = f"{meta.get('asr_backend', local_backend_name)}+gemini_refiner"
+                    meta["asr_backend"] = f"{meta.get('asr_backend', backend_name)}+gemini_refiner"
+                    meta["hallucination_warning"] = False
+                    meta["warning_reason"] = ""
                     if g_line.speaker_id:
                         seg.speaker_label = g_line.speaker_id.strip()
                     g_gender = g_line.gender.strip().lower() if g_line.gender else ""
@@ -1425,8 +1783,18 @@ class ASREngine:
                     seg.speaking_rate = emo.speaking_rate
                     seg.delivery_style = emo.delivery_style
 
-        # Build structured per-segment ASR telemetry BEFORE merging segments
+        # Re-enforce YAMNet singing locks before snapping the 1:1 Stage 2->4 map
+        singing_wins = (chunk.metadata or {}).get("singing_windows", [])
+        segments = enforce_singing_locks(
+            segments,
+            singing_windows=singing_wins,
+            gemini_lines=gemini_lines if gemini_lines else None,
+        )
+
+        # Build structured per-segment ASR telemetry BEFORE merging segments (strict 1:1 Stage 2 -> Stage 4 map)
         for seg in dialogue_segs:
+            if seg.skip_dub or seg.segment_type != "dialogue":
+                continue
             meta = seg_ctx_meta.get(seg.id, {})
             seg_words = words_by_segment.get(seg.id, [])
             segment_metrics[seg.id] = {
@@ -1437,6 +1805,7 @@ class ASREngine:
                 "refined_end_s": float(meta.get("refined_end_s", seg.end_sec)),
                 "language": seg.detected_lang or (concrete_src or "en"),
                 "source_text": seg.source_text,
+                "active_rms_db": float(meta.get("active_rms_db", -20.0)),
                 "words": [
                     {
                         "word": w.get("word", ""),
@@ -1453,14 +1822,8 @@ class ASREngine:
                 "warning_reason": str(meta.get("warning_reason", "")),
             }
 
-        # Re-enforce YAMNet singing locks, merge contiguous same-speaker/same-gender turns (<0.35s),
-        # and partition speaker IDs strictly by verified gender so cross-gender clusters never occur
-        singing_wins = (chunk.metadata or {}).get("singing_windows", [])
-        segments = enforce_singing_locks(
-            segments,
-            singing_windows=singing_wins,
-            gemini_lines=gemini_lines if gemini_lines else None,
-        )
+        raw_segment_metrics = {k: dict(v) for k, v in segment_metrics.items()}
+
         segments = merge_contiguous_dialogue_segments(
             segments,
             target_language=target_language,
@@ -1539,4 +1902,5 @@ class ASREngine:
             words_by_segment=words_by_segment,
             backend=backend_name,
             segment_metrics=segment_metrics,
+            raw_segment_metrics=raw_segment_metrics,
         )

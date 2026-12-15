@@ -321,6 +321,7 @@ class StageCheckpointManager:
         st1_dlg = Path(st1["stage1_dialogue_wav"])
         st1_mus = Path(st1["stage1_music_wav"])
         st1_sfx = Path(st1.get("stage1_effects_wav") or st1["stage1_music_wav"])
+        st1_orig = Path(st1["orig_48k_wav"]) if st1.get("orig_48k_wav") else None
 
         job_id = f"ckpt_{vhash}"
         segments, cls_backend = self.separator.classify_and_lock_segments(
@@ -330,6 +331,8 @@ class StageCheckpointManager:
             dialogue_wav=st1_dlg,
             music_wav=st1_mus,
             effects_wav=st1_sfx,
+            orig_audio_wav=st1_orig,
+            video_path=src if src.exists() else None,
         )
         speech_meta, singing_meta, bgm_meta = self.separator.build_stage2_timeline_payload(
             segments=segments,
@@ -490,15 +493,18 @@ class StageCheckpointManager:
             remote_worker_url=remote_url,
         )
 
-        updated_segs = db.get_segments(job_id, chunk_index=0)
+        raw_map = getattr(asr_res, "raw_segment_metrics", None) or asr_res.segment_metrics
         ordered_metrics: list[dict[str, Any]] = []
-        for s in updated_segs:
-            if s.skip_dub or s.segment_type != "dialogue":
-                continue
-            m = asr_res.segment_metrics.get(s.id)
-            if m is not None:
-                ordered_metrics.append(m)
-            else:
+        if raw_map:
+            ordered_metrics = sorted(
+                (dict(m) for m in raw_map.values()),
+                key=lambda x: (float(x.get("start_s", 0.0)), float(x.get("end_s", 0.0))),
+            )
+        else:
+            updated_segs = db.get_segments(job_id, chunk_index=0)
+            for s in updated_segs:
+                if s.skip_dub or s.segment_type != "dialogue":
+                    continue
                 ordered_metrics.append(
                     {
                         "id": s.id,

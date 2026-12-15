@@ -1,17 +1,26 @@
-"""v2.4 Stage-by-Stage Checkpointing, Millisecond Stage 2 Timeline & Grounded Stage 4 ASR Verification.
+"""v2.4.1 Stage-by-Stage Checkpointing, Millisecond Stage 2 Timeline & Grounded Stage 4 ASR Verification.
 
-Verifies all 5 v2.4 hard gates:
-1. Checkpoint Persistence & Resume: `stage1_stems.json`, `stage2_timeline.json`, and
-   `stage4_source_asr.json` save cleanly; resuming from Stage 2 reuses Stage 1 WAVs without MDX-Net.
-2. Impenetrable Singing Wall: Dialogue cue 0.4s before a 6s singing chorus is captured while
-   loud energy bursts inside the chorus (+2.0s to +5.0s) produce 0 false speech segments.
-3. Zero-Lag Onset Precision: Speech cues embedded over heavy rain/thunder noise recover exact
-   vocal onset timestamps within <= 80 ms on stage1_dialogue.wav.
-4. Anti-Hallucination & Script Guard: Mocked Gemini returning Devanagari Hindi thriller text on
-   `source_lang='te'` is rejected by `validate_asr_segment` and falls back to grounded Whisper text;
-   Whisper silence boilerplate / looping rate is dropped or flagged.
-5. All-Languages Parameter Routing: Explicit `source_lang` propagates cleanly for `te`, `hi`, `kn`,
-   `en`, and `ja` without forcing English-only or Hindi-only assumptions.
+Verifies all v2.4 + v2.4.1 hard gates:
+1. Checkpoint Persistence & Resume + Song/Shot-Cut Splitting:
+   - `stage1_stems.json`, `stage2_timeline.json`, and `stage4_source_asr.json` save cleanly;
+     resuming from Stage 2 reuses Stage 1 WAVs without MDX-Net; repeated Stage 4 runs are idempotent.
+   - Pre-song dialogue adjacent to a singing chorus splits into SPEECH + LOCKED_SONG (never merged 10s block).
+   - Long >4.0s speech block across a hard video shot cut splits cleanly into two Stage 2 SPEECH segments.
+2. Impenetrable Singing Wall + IndicConformer-600M-ONNX & Hardened Whisper:
+   - Dialogue cue 0.4s before a 6s chorus is captured while interior chorus energy yields 0 false segments.
+   - `IndicConformer-ONNX` routes cleanly for `te`, `kn`, `hi` with zero CTC token loops.
+   - Hardened `faster-whisper` logs concrete model size (`faster-whisper:<size>:int8`) and sets
+     `task="transcribe"`, `repetition_penalty=1.15`, `no_repeat_ngram_size=3`, `compression_ratio_threshold=2.0`.
+3. Zero-Lag Onset Precision + Hallucinated Word-Timestamp Anchor Guard:
+   - Speech cues over rain/thunder recover <=80 ms onset on stage1_dialogue.wav.
+   - Hallucinated +2.2s/+5.0s word timestamps never shift `refined_start_s` away from Stage 2 anchors.
+4. Active Speech Preservation (1:1 Stage 2 -> Stage 4 Map) + Anti-Hallucination Rescue:
+   - Active segments (`rms > -32 dBFS`) never drop between Stage 2 & Stage 4; secondary rescue runs cleanly.
+   - Mocked Gemini thriller hallucination on `te` is rejected in favor of grounded draft.
+5. All-Languages Routing & Full-English Translation Leak Guard:
+   - `validate_asr_segment` catches >=5-word pure ASCII English leaks on `source_lang="te"` while allowing
+     short 1-4 word loanwords (`"love letter?"`, `"leave letter"`).
+   - Explicit language routing works across `te`, `hi`, `kn`, `en`, and `ja`.
 """
 
 from __future__ import annotations
@@ -36,6 +45,7 @@ from engine.core.asr_engine import (  # noqa: E402
     ASREngine,
     _GeminiTranscriptOnlyLine,
     _GeminiTranscriptOnlyResponse,
+    _has_looping_ngram,
     validate_asr_segment,
 )
 from engine.core.media_utils import (  # noqa: E402
@@ -167,7 +177,80 @@ def test_1_checkpoint_persistence_and_resume() -> None:
         assert proc.returncode == 0, f"audit_stage.py failed:\n{proc.stdout}\n{proc.stderr}"
         assert "STAGE 2 TIMELINE" in proc.stdout
 
-    print("      PASS: All 3 checkpoint JSONs persisted; Stage 2 resume reused cached Stage 1 stems with 0 MDX-Net reruns.")
+        # v2.4.1 Gate [1a]: Pre-song spoken dialogue closely preceding a singing chorus MUST split cleanly
+        sr = 48000
+        dur_song_split = 9.4
+        n_tot = int(dur_song_split * sr)
+        te_pcm, te_sr = read_wav_float32(REPO_ROOT / "models" / "actor_voice_bank" / "clips" / "indictts_te_male_01.wav")
+        te48 = resample_mono(to_mono(te_pcm), te_sr, sr)
+        sp_len = int(2.2 * sr)
+        sp_seg = np.tile(te48, max(1, (sp_len // len(te48)) + 1))[:sp_len]
+        sp_seg *= 0.24 / max(float(np.sqrt(np.mean(sp_seg**2))), 1e-6)
+        chorus_v = _synth_formant_vocals(311.13, (670.0, 1210.0, 2620.0), 6.0, target_rms=0.22, sr=sr)
+        t_ch = np.arange(len(chorus_v), dtype=np.float32) / float(sr)
+        mus_l = (0.14 * np.sin(2.0 * math.pi * 196.0 * t_ch) + 0.10 * np.sin(2.0 * math.pi * 246.94 * t_ch)).astype(np.float32)
+        mus_r = (0.14 * np.sin(2.0 * math.pi * 293.66 * t_ch) + 0.10 * np.sin(2.0 * math.pi * 392.00 * t_ch)).astype(np.float32)
+
+        mix_ss = np.zeros((n_tot, 2), dtype=np.float32)
+        mix_ss[int(0.5 * sr) : int(0.5 * sr) + len(sp_seg), 0] += sp_seg
+        mix_ss[int(0.5 * sr) : int(0.5 * sr) + len(sp_seg), 1] += sp_seg
+        # Tight 0.12s gap before chorus [2.82 .. 8.82s]
+        ch_idx = int(2.82 * sr)
+        mix_ss[ch_idx : ch_idx + len(chorus_v), 0] += chorus_v + mus_l
+        mix_ss[ch_idx : ch_idx + len(chorus_v), 1] += chorus_v + mus_r
+
+        vid_ss = tmp / "presong_boundary_split.mp4"
+        wav_ss = tmp / "presong_boundary_split.wav"
+        write_wav_pcm16(wav_ss, np.clip(mix_ss, -0.96, 0.96), sr)
+        run_media_cmd(
+            [
+                settings.ffmpeg_bin, "-y", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", f"color=c=#0b0d10:s=320x180:d={dur_song_split:.2f}:r=24",
+                "-i", str(wav_ss), "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a", "aac", "-ac", "2", "-shortest", str(vid_ss),
+            ]
+        )
+        st2_ss = mgr.run_stage2(vid_ss, ckpt_dir=get_checkpoint_dir(settings, vid_ss, compute_video_hash(vid_ss)), force=True, force_stage1=True)
+        ss_speech = st2_ss["speech_segments"]
+        ss_sing = st2_ss["locked_singing_zones"]
+        assert ss_speech and ss_sing, f"Expected both pre-song SPEECH and LOCKED_SONG: speech={ss_speech} sing={ss_sing}"
+        max_sp_end = max(float(s["end_s"]) for s in ss_speech)
+        assert max_sp_end <= 3.6, f"Pre-song speech merged across chorus! ss_speech={ss_speech}, ss_sing={ss_sing}"
+
+        # v2.4.1 Gate [1b]: Long >4.0s speech block across hard HSV shot cut splits cleanly at dip
+        hi_pcm, hi_sr = read_wav_float32(REPO_ROOT / "models" / "actor_voice_bank" / "clips" / "indictts_hi_female_01.wav")
+        hi48 = resample_mono(to_mono(hi_pcm), hi_sr, sr)
+        dur_cut = 6.4
+        n_cut = int(dur_cut * sr)
+        seg_a = np.tile(te48, max(1, (int(2.55 * sr) // len(te48)) + 1))[: int(2.55 * sr)]
+        seg_a *= 0.25 / max(float(np.sqrt(np.mean(seg_a**2))), 1e-6)
+        seg_b = np.tile(hi48, max(1, (int(2.45 * sr) // len(hi48)) + 1))[: int(2.45 * sr)]
+        seg_b *= 0.25 / max(float(np.sqrt(np.mean(seg_b**2))), 1e-6)
+        # Brief 110ms quiet transition right at shot cut t=3.20s (<280ms VAD silence, >=10dB RMS dip)
+        mono_cut = np.zeros(n_cut, dtype=np.float32)
+        mono_cut[int(0.60 * sr) : int(0.60 * sr) + len(seg_a)] = seg_a
+        mono_cut[int(3.26 * sr) : int(3.26 * sr) + len(seg_b)] = seg_b
+        wav_cut = tmp / "shot_cut.wav"
+        vid_cut = tmp / "shot_cut.mp4"
+        write_wav_pcm16(wav_cut, np.stack([mono_cut, mono_cut], axis=1), sr)
+        run_media_cmd(
+            [
+                settings.ffmpeg_bin, "-y", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=#00E5FF:s=320x180:d=3.20:r=24",
+                "-f", "lavfi", "-i", "color=c=#B71C1C:s=320x180:d=3.20:r=24",
+                "-i", str(wav_cut),
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[vout]",
+                "-map", "[vout]", "-map", "2:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ac", "2", "-shortest", str(vid_cut),
+            ]
+        )
+        st2_cut = mgr.run_stage2(vid_cut, ckpt_dir=get_checkpoint_dir(settings, vid_cut, compute_video_hash(vid_cut)), force=True, force_stage1=True)
+        cut_speech = st2_cut["speech_segments"]
+        assert len(cut_speech) >= 2, f"Expected >4.0s speech block to split at 3.20s shot cut! Got {cut_speech}"
+        assert any(2.90 <= float(s["end_s"]) <= 3.55 for s in cut_speech), f"Split boundary missed shot cut: {cut_speech}"
+
+    print("      PASS: Checkpoints persisted, Stage 2 resume cached, pre-song boundary & shot-cut split passed.")
 
 
 def test_2_impenetrable_singing_wall() -> None:
@@ -232,7 +315,58 @@ def test_2_impenetrable_singing_wall() -> None:
         ]
         assert not interior_breaches, f"Singing interior breached by false speech segments: {interior_breaches}"
 
-    print(f"      PASS: Pre-song speech captured; 0 false dialogue segments across locked chorus ({sing_zones}).")
+        # v2.4.1 Gate [2b]: IndicConformer-600M-ONNX loop-free routing across te, kn, hi + hardened Whisper size label
+        asr = ASREngine(settings)
+        _, wh_label = asr._get_model("whisper_large_v3")
+        assert wh_label.startswith("faster-whisper:") and ":whisper:" not in wh_label, (
+            f"Vague Whisper backend label detected: {wh_label}"
+        )
+        assert asr.indic_asr.is_available_local(), "Expected models/indic_conformer_onnx to be cached!"
+
+        indic_samples = {
+            "te": "indictts_te_male_01.wav",
+            "kn": "indictts_kn_female_01.wav",
+            "hi": "indictts_hi_female_01.wav",
+        }
+        for ilang, cname in indic_samples.items():
+            cpath = REPO_ROOT / "models" / "actor_voice_bank" / "clips" / cname
+            pcm_i, sr_i = read_wav_float32(cpath)
+            m16 = resample_mono(to_mono(pcm_i), sr_i, 16000) if sr_i != 16000 else to_mono(pcm_i)
+            slice_wav = tmp / f"indic_{ilang}.wav"
+            write_wav_pcm16(slice_wav, np.stack([m16, m16], axis=1), 16000)
+            dur_i = round(len(m16) / 16000.0, 3)
+
+            db_i = DatabaseManager(tmp / f"db_ind_{ilang}.sqlite")
+            db_i.create_job(
+                JobRecord(
+                    id=f"j_ind_{ilang}", source_path="v.mp4", source_language=ilang,
+                    target_language="en", status="running", progress=0.0, duration_sec=dur_i,
+                    width=320, height=180, fps=24.0, audio_sample_rate=16000, has_video=True,
+                    output_path=str(tmp / "o.mp4"), workspace_dir=str(tmp / "ws"),
+                )
+            )
+            chk_i = ChunkRecord(
+                job_id=f"j_ind_{ilang}", chunk_index=0, start_sec=0.0, end_sec=dur_i, duration_sec=dur_i,
+                video_path="v.mp4", audio_path=str(slice_wav), dialogue_stem_path=str(slice_wav),
+            )
+            db_i.upsert_chunk(chk_i)
+            seg_i = SegmentRecord(
+                id=f"seg_ind_{ilang}", job_id=f"j_ind_{ilang}", chunk_index=0, segment_index=0,
+                speaker_label="SPEAKER_00", start_sec=0.0, end_sec=dur_i, chunk_start_sec=0.0,
+                chunk_end_sec=dur_i, segment_type="dialogue", skip_dub=False,
+            )
+            db_i.replace_chunk_segments(f"j_ind_{ilang}", 0, [seg_i])
+            res_i = asr.transcribe_chunk(
+                job_id=f"j_ind_{ilang}", chunk=chk_i, segments=[seg_i], speakers=[],
+                source_language=ilang, target_language="en", db=db_i, asr_mode="whisper_large_v3",
+                dub_only_source_lang=False,
+            )
+            assert res_i.backend.startswith(f"indic-conformer-600m-onnx:{ilang}"), f"Expected IndicConformer ONNX backend: {res_i.backend}"
+            out_txt = res_i.raw_segment_metrics[f"seg_ind_{ilang}"]["source_text"]
+            assert out_txt.strip(), f"Empty IndicConformer transcript for {ilang}"
+            assert not _has_looping_ngram(out_txt.split()), f"Token loop detected in IndicConformer ({ilang}): {out_txt}"
+
+    print(f"      PASS: Singing wall intact; IndicConformer-ONNX routed te/kn/hi loop-free; Whisper={wh_label}.")
 
 
 def test_3_zero_lag_onset_precision() -> None:
@@ -300,7 +434,67 @@ def test_3_zero_lag_onset_precision() -> None:
             errs_ms.append(err_ms)
             assert err_ms <= 80.0, f"Onset lag {err_ms:.1f}ms > 80ms at ground truth {gt:.3f}s (detected {matches[0]['start_s']})"
 
-    print(f"      PASS: Zero-lag onset error on stage1_dialogue.wav: cue1={errs_ms[0]:.1f}ms, cue2={errs_ms[1]:.1f}ms (<=80ms).")
+        # v2.4.1 Gate [3b]: Hallucinated +2.2s / +5.0s word timestamps NEVER shift Stage 2 anchors
+        asr = ASREngine(settings)
+        clip_p = REPO_ROOT / "models" / "actor_voice_bank" / "clips" / "ravdess_actor_05_tense.wav"
+        p_pcm, p_sr = read_wav_float32(clip_p)
+        m16 = resample_mono(to_mono(p_pcm), p_sr, 16000)
+        pad_audio = np.zeros(int(7.0 * 16000), dtype=np.float32)
+        take = min(len(m16), int(1.8 * 16000))
+        pad_audio[int(1.0 * 16000) : int(1.0 * 16000) + take] = m16[:take]
+        anchor_wav = tmp / "anchor_dlg.wav"
+        write_wav_pcm16(anchor_wav, np.stack([pad_audio, pad_audio], axis=1), 16000)
+
+        db_a = DatabaseManager(tmp / "anchor.sqlite")
+        db_a.create_job(
+            JobRecord(
+                id="j_anc", source_path="v.mp4", source_language="en", target_language="hi",
+                status="running", progress=0.0, duration_sec=7.0, width=320, height=180, fps=24.0,
+                audio_sample_rate=16000, has_video=True, output_path=str(tmp / "o.mp4"),
+                workspace_dir=str(tmp / "ws"),
+            )
+        )
+        chk_a = ChunkRecord(
+            job_id="j_anc", chunk_index=0, start_sec=0.0, end_sec=7.0, duration_sec=7.0,
+            video_path="v.mp4", audio_path=str(anchor_wav), dialogue_stem_path=str(anchor_wav),
+        )
+        db_a.upsert_chunk(chk_a)
+        seg_a = SegmentRecord(
+            id="s_anc_late", job_id="j_anc", chunk_index=0, segment_index=0, speaker_label="SPEAKER_00",
+            start_sec=1.00, end_sec=2.80, chunk_start_sec=1.00, chunk_end_sec=2.80,
+            segment_type="dialogue", skip_dub=False,
+        )
+        db_a.replace_chunk_segments("j_anc", 0, [seg_a])
+
+        def _late_words_transcribe(audio, **kw):
+            # Simulate hallucinated +2.22s late word start inside padded chunk slice
+            wseg = SimpleNamespace(
+                text="Look over there",
+                avg_logprob=-0.30,
+                no_speech_prob=0.05,
+                compression_ratio=1.0,
+                words=[
+                    SimpleNamespace(word="Look", start=2.30, end=2.55, probability=0.80),
+                    SimpleNamespace(word="there", start=2.60, end=2.90, probability=0.80),
+                ],
+            )
+            return [wseg], SimpleNamespace(language="en", language_probability=0.95)
+
+        fake_late_model = SimpleNamespace(
+            detect_language=lambda audio: ("en", 0.95, None),
+            transcribe=_late_words_transcribe,
+        )
+        with patch.object(asr, "_get_model", return_value=(fake_late_model, "faster-whisper:small:int8")):
+            res_anc = asr.transcribe_chunk(
+                job_id="j_anc", chunk=chk_a, segments=[seg_a], speakers=[],
+                source_language="en", target_language="hi", db=db_a, asr_mode="whisper_large_v3",
+            )
+        m_anc = res_anc.raw_segment_metrics["s_anc_late"]
+        assert m_anc["refined_start_s"] == 1.00 and m_anc["refined_end_s"] == 2.80, (
+            f"Hallucinated +2.2s late words shifted Stage 2 anchor! Got {m_anc}"
+        )
+
+    print(f"      PASS: Zero-lag onset cue1={errs_ms[0]:.1f}ms, cue2={errs_ms[1]:.1f}ms (<=80ms); +2.2s late word shift blocked.")
 
 
 def test_4_anti_hallucination_and_script_guard() -> None:
@@ -325,6 +519,23 @@ def test_4_anti_hallucination_and_script_guard() -> None:
 
     v_codemix = validate_asr_segment("అరే love letter problem madam", source_language="te", duration_sec=2.5, target_language="hi")
     assert v_codemix.is_valid and not v_codemix.hallucination_warning, v_codemix
+
+    # v2.4.1 Gate [5a]: >=5-word pure ASCII English translation leak rejected on Indic source; short loanwords pass!
+    v_eng_leak = validate_asr_segment(
+        "Hey mister, why are you following me?",
+        source_language="te",
+        duration_sec=2.2,
+        target_language="hi",
+    )
+    assert (
+        not v_eng_leak.is_valid
+        and v_eng_leak.hallucination_warning
+        and v_eng_leak.warning_reason == "script_mismatch:unexpected_full_english_translation"
+    ), f"Failed to flag full-English translation leak on te: {v_eng_leak}"
+
+    for short_loan in ("love letter?", "leave letter"):
+        v_ok = validate_asr_segment(short_loan, source_language="te", duration_sec=1.2, target_language="hi")
+        assert v_ok.is_valid and not v_ok.hallucination_warning, f"False rejection of loanword '{short_loan}': {v_ok}"
 
     # 4b. End-to-end transcribe_chunk check: Gemini returns Devanagari thriller hallucination on source_lang='te'
     with tempfile.TemporaryDirectory(prefix="df_v24_halluc_") as td:
@@ -391,7 +602,8 @@ def test_4_anti_hallucination_and_script_guard() -> None:
             )
         )
         with (
-            patch.object(asr, "_get_model", return_value=(fake_model, "faster-whisper:mock:int8")),
+            patch.object(asr.indic_asr, "is_available_local", return_value=False),
+            patch.object(asr, "_get_model", return_value=(fake_model, "faster-whisper:small:int8")),
             patch("engine.core.asr_engine.execute_gemini_generation", return_value=(mock_gem_halluc, "gemini-3.8-flash", False)),
         ):
             res = asr.transcribe_chunk(
@@ -406,7 +618,61 @@ def test_4_anti_hallucination_and_script_guard() -> None:
         m = res.segment_metrics["seg_te_01"]
         assert m["hallucination_warning"] is True and "script_mismatch" in m["warning_reason"]
 
-    print("      PASS: Script mismatch, silence boilerplate & rate loops rejected; Telugu+English loanwords accepted.")
+        # v2.4.1 Gate [4c]: Active speech (>-32 dBFS) NEVER silently dropped; rescue recovers & preserves 1:1 raw map
+        seg_r1 = SegmentRecord(
+            id="s_keep_1", job_id="jh", chunk_index=0, segment_index=0, speaker_label="SPEAKER_00",
+            start_sec=0.0, end_sec=1.0, chunk_start_sec=0.0, chunk_end_sec=1.0,
+            segment_type="dialogue", skip_dub=False,
+        )
+        seg_r2 = SegmentRecord(
+            id="s_keep_2", job_id="jh", chunk_index=0, segment_index=1, speaker_label="SPEAKER_00",
+            start_sec=1.15, end_sec=min(dur, 2.2), chunk_start_sec=1.15, chunk_end_sec=min(dur, 2.2),
+            segment_type="dialogue", skip_dub=False,
+        )
+        db.replace_chunk_segments("jh", 0, [seg_r1, seg_r2])
+        call_temps: list[Any] = []
+
+        def _primary_fail_rescue_pass(audio, **kw):
+            call_temps.append(kw.get("temperature"))
+            if len(call_temps) == 1:
+                # Primary fails with Telugu loop
+                bad = SimpleNamespace(
+                    text="ని ని ని ని ని ని",
+                    avg_logprob=-0.9,
+                    no_speech_prob=0.1,
+                    compression_ratio=2.8,
+                    words=[],
+                )
+                return [bad], SimpleNamespace(language="te", language_probability=0.95)
+            good = SimpleNamespace(
+                text="అందుకే ఈ లీవ్ లెటర్",
+                avg_logprob=-0.2,
+                no_speech_prob=0.04,
+                compression_ratio=1.1,
+                words=[SimpleNamespace(word="అందుకే", start=0.10, end=0.45, probability=0.94)],
+            )
+            return [good], SimpleNamespace(language="te", language_probability=0.97)
+
+        fake_rescue_model = SimpleNamespace(
+            detect_language=lambda audio: ("te", 0.96, None),
+            transcribe=_primary_fail_rescue_pass,
+        )
+        with (
+            patch.object(asr.indic_asr, "is_available_local", return_value=False),
+            patch.object(asr, "_get_model", return_value=(fake_rescue_model, "faster-whisper:small:int8")),
+        ):
+            res_1to1 = asr.transcribe_chunk(
+                job_id="jh", chunk=chunk, segments=[seg_r1, seg_r2], speakers=[],
+                source_language="te", target_language="hi", db=db, asr_mode="whisper_large_v3",
+            )
+        assert set(res_1to1.raw_segment_metrics.keys()) == {"s_keep_1", "s_keep_2"}, (
+            f"1:1 Stage 2->4 row map lost an active segment across <0.35s gap! {res_1to1.raw_segment_metrics}"
+        )
+        assert res_1to1.raw_segment_metrics["s_keep_1"]["source_text"] == "అందుకే ఈ లీవ్ లెటర్", (
+            f"Secondary rescue failed on active looping segment: {res_1to1.raw_segment_metrics['s_keep_1']}"
+        )
+
+    print("      PASS: Script/English-leak guards, active 1:1 preservation & secondary rescue all passed.")
 
 
 def test_5_all_languages_parameter_routing() -> None:
@@ -471,7 +737,10 @@ def test_5_all_languages_parameter_routing() -> None:
                 detect_language=lambda audio, _lc=lang_code: (_lc, 0.98, None),
                 transcribe=_fake_transcribe,
             )
-            with patch.object(asr, "_get_model", return_value=(fake_model, "faster-whisper:mock:int8")):
+            with (
+                patch.object(asr.indic_asr, "is_available_local", return_value=False),
+                patch.object(asr, "_get_model", return_value=(fake_model, "faster-whisper:mock:int8")),
+            ):
                 res = asr.transcribe_chunk(
                     job_id=f"j_{lang_code}", chunk=chunk, segments=[seg], speakers=[],
                     source_language=lang_code, target_language="en" if lang_code != "en" else "hi",
@@ -479,6 +748,10 @@ def test_5_all_languages_parameter_routing() -> None:
                 )
 
             assert seen_kwargs and seen_kwargs[0]["language"] == lang_code, f"Explicit language mismatch: {seen_kwargs}"
+            assert seen_kwargs[0]["task"] == "transcribe"
+            assert seen_kwargs[0]["repetition_penalty"] == 1.15
+            assert seen_kwargs[0]["no_repeat_ngram_size"] == 3
+            assert seen_kwargs[0]["compression_ratio_threshold"] == 2.0
             assert seen_kwargs[0]["condition_on_previous_text"] is False
             assert seen_kwargs[0]["word_timestamps"] is True
             assert res.segment_metrics[f"s_{lang_code}"]["language"] == lang_code
@@ -489,13 +762,13 @@ def test_5_all_languages_parameter_routing() -> None:
 
 
 def main() -> int:
-    print("=== DubForge v2.4 Stage-by-Stage Checkpoints, Stage 2 Timeline & Grounded Stage 4 Verification ===")
+    print("=== DubForge v2.4.1 Stage-by-Stage Checkpoints, Stage 2 Timeline & Grounded Stage 4 Verification ===")
     test_1_checkpoint_persistence_and_resume()
     test_2_impenetrable_singing_wall()
     test_3_zero_lag_onset_precision()
     test_4_anti_hallucination_and_script_guard()
     test_5_all_languages_parameter_routing()
-    print("\n=== ALL 5 V2.4 STAGE 2 & STAGE 4 GATES PASSED (EXIT CODE 0) ===")
+    print("\n=== ALL V2.4.1 STAGE 2 & STAGE 4 GATES PASSED (EXIT CODE 0) ===")
     return 0
 
 

@@ -581,21 +581,30 @@ class ThreeGateStemSeparator:
         dialogue_wav: Path,
         music_wav: Path,
         effects_wav: Path,
+        orig_audio_wav: Path | None = None,
+        video_path: Path | None = None,
     ) -> tuple[list[SegmentRecord], str]:
         """
-        Run Stage 2 neural Silero VAD + YAMNet/acoustic classifier strictly on clean
-        stage1 dialogue.wav with an impenetrable singing wall and millisecond onset snapping.
+        Run Stage 2 neural Silero VAD on clean `dialogue.wav`, YAMNet + dual-stem singing
+        detection on full `orig_48k.wav` + stems, truncate speeches cleanly at song boundaries,
+        split >4.0s speech blocks at hard video shot cuts, and snap onsets cleanly.
         """
         dlg_pcm, sr = read_wav_float32(dialogue_wav)
-        mus_pcm, _ = read_wav_float32(music_wav)
-        sfx_pcm, _ = read_wav_float32(effects_wav)
+        mus_pcm, mus_sr = read_wav_float32(music_wav)
+        sfx_pcm, sfx_sr = read_wav_float32(effects_wav)
 
         dlg_16k = resample_mono(to_mono(dlg_pcm), sr, 16000)
-        mus_16k = resample_mono(to_mono(mus_pcm), sr, 16000)
-        sfx_16k = resample_mono(to_mono(sfx_pcm), sr, 16000)
+        mus_16k = resample_mono(to_mono(mus_pcm), mus_sr, 16000)
+        sfx_16k = resample_mono(to_mono(sfx_pcm), sfx_sr, 16000)
+        if orig_audio_wav is not None and orig_audio_wav.exists():
+            orig_pcm, orig_sr = read_wav_float32(orig_audio_wav)
+            orig_16k = resample_mono(to_mono(orig_pcm), orig_sr, 16000)
+        else:
+            n_min = min(len(dlg_16k), len(mus_16k), len(sfx_16k))
+            orig_16k = np.clip(dlg_16k[:n_min] + mus_16k[:n_min] + sfx_16k[:n_min], -1.0, 1.0).astype(np.float32)
         total_dur = len(dlg_16k) / 16000.0
 
-        # Tight neural Silero VAD (fallback: multi-band spectral flux + adaptive RMS) on clean dialogue stem
+        # Tight neural Silero VAD (fallback: multi-band spectral flux + adaptive RMS) strictly on clean dialogue stem
         vad_intervals, vad_backend = detect_vad_intervals(
             dlg_16k,
             sample_rate=16000,
@@ -611,13 +620,14 @@ class ThreeGateStemSeparator:
         classifier_backend = f"{vad_backend}+yamnet_onnx" if use_yamnet else f"{vad_backend}+acoustic_classifier"
         eff_yamnet = yamnet_path if use_yamnet else None
 
-        # Classify sub-windows inside each active VAD interval so speech/singing transitions split cleanly
+        # Classify sub-windows inside each active VAD interval using orig_48k for YAMNet + dual-stem acoustics
         raw_labeled: list[tuple[float, float, str, float, str | None]] = []
         for iv in vad_intervals:
             sub_segments = self._classify_interval(
                 dlg_16k=dlg_16k,
                 mus_16k=mus_16k,
                 sfx_16k=sfx_16k,
+                orig_16k=orig_16k,
                 sr=16000,
                 start_sec=iv.start_sec,
                 end_sec=iv.end_sec,
@@ -626,20 +636,32 @@ class ThreeGateStemSeparator:
             )
             raw_labeled.extend(sub_segments)
 
+        # Dual-stem + orig_48k sustained singing detector catches songs fused onto trailing dialogue
+        sustained_songs = self._detect_sustained_song_zones(
+            dlg_16k=dlg_16k,
+            mus_16k=mus_16k,
+            orig_16k=orig_16k,
+            sr=16000,
+            total_dur=total_dur,
+            yamnet_path=eff_yamnet,
+        )
+        raw_labeled.extend(sustained_songs)
+
         # Also scan non-VAD gaps for dominant music/action-SFX events & singing choruses
         gap_events = self._detect_non_vocal_events(
-            dlg_16k, mus_16k, sfx_16k, 16000, vad_intervals, total_dur, yamnet_path=eff_yamnet
+            dlg_16k, mus_16k, sfx_16k, orig_16k, 16000, vad_intervals, total_dur, yamnet_path=eff_yamnet
         )
         raw_labeled.extend(gap_events)
         raw_labeled.sort(key=lambda x: x[0])
 
         # Build impenetrable interior singing zones BEFORE post-SFX recovery so chorus bursts never break songs
         raw_labeled, locked_singing_zones = self._consolidate_singing_zones(
-            raw_labeled, dlg_16k, mus_16k, 16000, eff_yamnet
+            raw_labeled, dlg_16k, mus_16k, orig_16k, 16000, eff_yamnet
         )
         raw_labeled = self._recover_post_sfx_dialogue(
             dlg_16k,
             sfx_16k,
+            orig_16k,
             16000,
             raw_labeled,
             locked_singing_zones=locked_singing_zones,
@@ -649,8 +671,12 @@ class ThreeGateStemSeparator:
         merged = self._merge_adjacent_segments(raw_labeled)
         merged = self._trim_singing_boundary_forward(merged, dlg_16k, 16000, max_trim_sec=0.60)
         merged = self._enforce_impenetrable_singing_wall(
-            merged, dlg_16k, mus_16k, 16000, eff_yamnet
+            merged, dlg_16k, mus_16k, orig_16k, 16000, eff_yamnet
         )
+        if video_path is not None and video_path.exists():
+            merged = self._split_long_speech_at_shot_cuts(
+                merged, dlg_16k, 16000, video_path=video_path, chunk_start_sec=chunk_start_sec
+            )
         merged = self._pad_dialogue_tails(merged, total_dur=total_dur, pad_sec=0.14)
         merged = self._snap_vocal_onsets(merged, dlg_16k, 16000)
 
@@ -683,6 +709,7 @@ class ThreeGateStemSeparator:
         dlg_16k: np.ndarray,
         mus_16k: np.ndarray,
         sfx_16k: np.ndarray,
+        orig_16k: np.ndarray,
         sr: int,
         start_sec: float,
         end_sec: float,
@@ -695,6 +722,7 @@ class ThreeGateStemSeparator:
                 slice_audio(dlg_16k, sr, start_sec, end_sec),
                 slice_audio(mus_16k, sr, start_sec, end_sec),
                 slice_audio(sfx_16k, sr, start_sec, end_sec),
+                slice_audio(orig_16k, sr, start_sec, end_sec),
                 sr,
                 vad_conf,
                 yamnet_path,
@@ -716,6 +744,7 @@ class ThreeGateStemSeparator:
                 slice_audio(dlg_16k, sr, t, w_end),
                 slice_audio(mus_16k, sr, t, w_end),
                 slice_audio(sfx_16k, sr, t, w_end),
+                slice_audio(orig_16k, sr, t, w_end),
                 sr,
                 vad_conf,
                 yamnet_path,
@@ -758,6 +787,7 @@ class ThreeGateStemSeparator:
         dlg: np.ndarray,
         mus: np.ndarray,
         sfx: np.ndarray,
+        orig: np.ndarray,
         sr: int,
         vad_conf: float,
         yamnet_path: Path | None,
@@ -765,13 +795,15 @@ class ThreeGateStemSeparator:
         yamnet_probs: dict[str, float] | None = None
         if yamnet_path is not None and ort is not None:
             try:
-                yamnet_probs = self._get_yamnet_probs(dlg, sr, yamnet_path)
+                yamnet_probs = self._get_yamnet_probs(orig if orig.size >= 160 else dlg, sr, yamnet_path)
             except Exception as exc:
                 logger.debug("YAMNet ONNX fallback triggered: %s", exc)
 
         dlg_rms = float(np.sqrt(np.mean(dlg * dlg) + 1e-12))
         mus_rms = float(np.sqrt(np.mean(mus * mus) + 1e-12))
         sfx_rms = float(np.sqrt(np.mean(sfx * sfx) + 1e-12))
+        dlg_db = 20.0 * math.log10(max(dlg_rms, 1e-5))
+        mus_db = 20.0 * math.log10(max(mus_rms, 1e-5))
 
         features = self._extract_vocal_acoustics(dlg, sr)
         singing_score = features["singing_score"]
@@ -782,13 +814,15 @@ class ThreeGateStemSeparator:
             singing_p = yamnet_probs["singing"]
             music_p = yamnet_probs["music"]
             sfx_p = yamnet_probs["sfx"]
-            if singing_p >= 0.20 and singing_p >= speech_p * 0.70:
-                return "singing", round(min(0.99, singing_p + 0.35), 3), "yamnet_singing"
-            if singing_score >= max(0.66, self.settings.singing_lock_threshold + 0.10) and singing_p >= 0.08:
+            if singing_p >= 0.35 or (singing_p >= 0.20 and singing_p >= speech_p * 0.70):
+                return "singing", round(min(0.99, max(singing_p + 0.35, singing_score)), 3), "yamnet_singing"
+            if singing_score >= 0.76 and (mus_db > -22.0 or music_p >= 0.25 or singing_p >= 0.08):
                 return "singing", round(min(0.99, max(singing_score, singing_p + 0.30)), 3), "singing_detected"
+            if music_p >= 0.55 and dlg_db > -26.0 and singing_score >= 0.50:
+                return "singing", round(min(0.98, 0.55 * music_p + 0.45 * singing_score + 0.15), 3), "dual_stem_singing"
             if sfx_p >= 0.26 and sfx_p > speech_p * 1.1:
                 return "sfx", round(min(0.99, sfx_p + 0.25), 3), "yamnet_action_sfx"
-            if music_p >= 0.30 and music_p > speech_p * 1.2:
+            if music_p >= 0.55 and dlg_db <= -26.0 and singing_score >= 0.44:
                 return "music", round(min(0.99, music_p + 0.25), 3), "yamnet_music"
             if speech_p >= 0.22 and speech_p >= max(singing_p, sfx_p):
                 if sfx_rms > dlg_rms * 1.25 and sfx_rms > 0.025:
@@ -799,13 +833,13 @@ class ThreeGateStemSeparator:
             return "sfx", 0.86, "action_sfx"
 
         # Music bleed dominance check
-        if mus_rms > dlg_rms * 1.35 and singing_score > 0.42:
+        if mus_rms > dlg_rms * 1.35 and singing_score > 0.48:
             return "music", round(min(0.98, 0.6 + 0.35 * singing_score), 3), "music_dominant"
 
         if sfx_score >= self.settings.sfx_lock_threshold and sfx_score > singing_score:
             return "sfx", round(sfx_score, 3), "action_sfx"
 
-        if singing_score >= self.settings.singing_lock_threshold:
+        if singing_score >= max(0.72, self.settings.singing_lock_threshold):
             return "singing", round(singing_score, 3), "singing_detected"
 
         dialogue_conf = max(0.55, min(0.98, 0.55 * vad_conf + 0.45 * (1.0 - singing_score)))
@@ -822,8 +856,8 @@ class ThreeGateStemSeparator:
         class_map_path = yamnet_path.parent / "yamnet_class_map.csv"
         indices: dict[str, list[int]] = {
             "speech": [0, 1, 2, 3],
-            "singing": [24, 25, 26, 27, 28, 29, 30, 31, 32],
-            "music": [132, 133],
+            "singing": [24, 25, 27, 29, 30, 249, 256, 257, 261],
+            "music": [132, 133, 211, 262, 263, 265],
             "sfx": [420, 421, 430, 460, 461, 498],
         }
         if class_map_path.exists():
@@ -834,12 +868,14 @@ class ThreeGateStemSeparator:
                     name = row["display_name"].lower()
                     if idx in (0, 1, 2, 3) or "narration" in name:
                         speech_i.append(idx)
-                    elif idx in (24, 25, 26, 27, 28, 29, 30, 31, 32) or (
-                        ("singing" in name or "chant" in name or "choir" in name)
-                        and "bowl" not in name
-                    ):
+                    elif (
+                        idx in (24, 25, 27, 29, 30, 31, 32, 249, 256, 257, 261)
+                        or any(kw in name for kw in ("singing", "choir", "chant", "vocal music", "song"))
+                    ) and "bowl" not in name and "bird" not in name and "whale" not in name:
                         singing_i.append(idx)
-                    elif idx in (132, 133) or "musical instrument" in name:
+                    elif idx in (132, 133, 211, 262, 263, 265) or any(
+                        kw in name for kw in ("musical instrument", "pop music", "soundtrack", "background music", "theme music", "music of ")
+                    ):
                         music_i.append(idx)
                     elif any(
                         kw in name
@@ -892,13 +928,18 @@ class ThreeGateStemSeparator:
         return None
 
     def _singing_or_music_vocal_prob(
-        self, audio_16k: np.ndarray, sr: int, yamnet_path: Path | None
+        self,
+        dlg_16k: np.ndarray,
+        sr: int,
+        yamnet_path: Path | None,
+        orig_16k: np.ndarray | None = None,
     ) -> float:
-        """Combined YAMNet + vocal harmonic probability that audio is singing/music-vocals."""
-        feat_score = self._extract_vocal_acoustics(audio_16k, sr)["singing_score"]
+        """Combined orig-audio YAMNet + stem vocal harmonic probability that audio is singing/music-vocals."""
+        feat_score = self._extract_vocal_acoustics(dlg_16k, sr)["singing_score"]
+        ym_audio = orig_16k if (orig_16k is not None and orig_16k.size >= 160) else dlg_16k
         if yamnet_path is not None and yamnet_path.exists() and ort is not None:
             try:
-                p = self._get_yamnet_probs(audio_16k, sr, yamnet_path)
+                p = self._get_yamnet_probs(ym_audio, sr, yamnet_path)
                 ym_prob = max(p["singing"], 0.85 * p["singing"] + 0.30 * p["music"])
                 return round(float(min(0.99, max(feat_score, ym_prob + 0.25 if ym_prob >= 0.15 else feat_score))), 3)
             except Exception:
@@ -1038,11 +1079,148 @@ class ThreeGateStemSeparator:
                 tonal_windows += 1
         return tonal_windows / max(total_windows, 1)
 
+    def _detect_sustained_song_zones(
+        self,
+        dlg_16k: np.ndarray,
+        mus_16k: np.ndarray,
+        orig_16k: np.ndarray,
+        sr: int,
+        total_dur: float,
+        yamnet_path: Path | None = None,
+    ) -> list[tuple[float, float, str, float, str | None]]:
+        """
+        Dual-Stem Sustained Singing Detector combining:
+        (a) full-mix orig_48k.wav YAMNet singing (>=0.35) or music (>=0.55 with >-26dBFS vocals >=2.2s), and
+        (b) clean stage1_dialogue.wav sustained pitch-plateau runs (>=2.2s) + stage1_music.wav energy.
+        Catches closing film songs even when attached directly after dialogue cues.
+        """
+        if total_dur < 2.2 or dlg_16k.size < int(2.0 * sr):
+            return []
+
+        win_sec = 0.90
+        hop_sec = 0.25
+        # Track (start, end, strong, soft, ac_sg, ym_sg, ym_mu, m_db)
+        records: list[tuple[float, float, float, float, float, float, float, float]] = []
+        t = 0.0
+        while t + 0.65 <= total_dur:
+            w_e = min(total_dur, t + win_sec)
+            d_sl = slice_audio(dlg_16k, sr, t, w_e)
+            m_sl = slice_audio(mus_16k, sr, t, w_e)
+            o_sl = slice_audio(orig_16k, sr, t, w_e)
+            d_rms = float(np.sqrt(np.mean(d_sl * d_sl) + 1e-12))
+            m_rms = float(np.sqrt(np.mean(m_sl * m_sl) + 1e-12))
+            d_db = 20.0 * math.log10(max(d_rms, 1e-5))
+            m_db = 20.0 * math.log10(max(m_rms, 1e-5))
+            ac_sg = self._extract_vocal_acoustics(d_sl, sr)["singing_score"] if d_db > -30.0 else 0.0
+            ym_sg, ym_mu = 0.0, 0.0
+            if yamnet_path is not None and ort is not None and (d_db > -28.0 or m_db > -26.0):
+                try:
+                    yp = self._get_yamnet_probs(o_sl, sr, yamnet_path)
+                    ym_sg = yp["singing"]
+                    ym_mu = yp["music"]
+                except Exception:
+                    pass
+
+            strong_hit = (
+                ym_sg >= 0.35
+                or (ym_mu >= 0.55 and d_db > -24.0 and ac_sg >= 0.50)
+                or (d_db > -26.0 and m_db > -22.0 and ac_sg >= 0.50)
+                or (d_db > -26.0 and ac_sg >= 0.50)
+            )
+            soft_hit = strong_hit or (d_db > -26.0 and (ac_sg >= 0.36 or (ym_mu >= 0.25 and ac_sg >= 0.32)))
+            records.append((t, w_e, 1.0 if strong_hit else 0.0, 1.0 if soft_hit else 0.0, ac_sg, ym_sg, ym_mu, m_db))
+            if w_e >= total_dur:
+                break
+            t += hop_sec
+
+        if len(records) < 4:
+            return []
+
+        # Merge contiguous runs allowing up to 2 soft chorus frames (<=0.75s) inside a sustained chorus
+        n = len(records)
+        in_run = [False] * n
+        for i in range(n):
+            if records[i][2] > 0.5:
+                in_run[i] = True
+            elif records[i][3] > 0.5:
+                has_left = any(records[k][2] > 0.5 for k in range(max(0, i - 2), i))
+                has_right = any(records[k][2] > 0.5 for k in range(i + 1, min(n, i + 3)))
+                if has_left and has_right:
+                    in_run[i] = True
+
+        # Phase 1: collect raw qualifying song runs
+        raw_zones: list[tuple[float, float, float, float, float]] = []
+        i = 0
+        while i < n:
+            if not in_run[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < n and (
+                in_run[j + 1]
+                or (j + 2 < n and records[j + 1][3] > 0.5 and in_run[j + 2])
+                or (j + 3 < n and records[j + 1][3] > 0.5 and records[j + 2][3] > 0.5 and in_run[j + 3])
+            ):
+                j += 1
+
+            # Include trailing chorus cadence (ym_mu >= 0.25 or ac_sg >= 0.36) before checking run gates
+            ext_idx = j
+            while ext_idx + 1 < n and records[ext_idx + 1][3] > 0.5 and (records[ext_idx + 1][0] - records[ext_idx][1]) <= 0.60:
+                ext_idx += 1
+
+            run = records[i : ext_idx + 1]
+            run_s = run[0][0]
+            run_e = run[-1][1]
+            run_dur = run_e - run_s
+            ac_vals = [r[4] for r in run]
+            mean_ac = float(np.mean(ac_vals))
+            peak_ac = float(np.max(ac_vals))
+            n_high_peaks = sum(1 for v in ac_vals if v >= 0.65)
+            max_ym_sg = float(np.max([r[5] for r in run]))
+            n_ym_mu_dual = sum(1 for r in run if r[6] >= 0.55 and r[4] >= 0.50)
+            n_m_db_dual = sum(1 for r in run if r[7] > -22.0 and r[4] >= 0.50)
+            strong_frac = float(np.mean([r[2] for r in run]))
+
+            qualifies = (
+                (run_dur >= 1.5 and max_ym_sg >= 0.35)
+                or (run_dur >= 2.2 and n_ym_mu_dual >= 3 and mean_ac >= 0.55 and strong_frac >= 0.65)
+                or (run_dur >= 2.2 and n_m_db_dual >= 3 and mean_ac >= 0.55 and strong_frac >= 0.65)
+                or (run_dur >= 2.4 and mean_ac >= 0.66 and peak_ac >= 0.72 and strong_frac >= 0.72)
+                or (run_dur >= 3.6 and mean_ac >= 0.54 and n_high_peaks >= 3)
+            )
+            if qualifies:
+                # Snap song start forward past low-singing dialogue tail so lawyer cue isn't clipped early
+                refined_s = run_s
+                probe = max(0.0, run_s - 0.10)
+                limit = min(run_e - 1.2, run_s + 0.60)
+                while probe + 0.45 <= limit:
+                    psl = slice_audio(dlg_16k, sr, probe, probe + 0.45)
+                    p_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(psl * psl) + 1e-12)), 1e-5))
+                    p_sg = self._extract_vocal_acoustics(psl, sr)["singing_score"] if p_db > -28.0 else 0.0
+                    if p_sg >= 0.48:
+                        refined_s = probe
+                        break
+                    probe += 0.10
+                conf = round(float(np.clip(max(mean_ac + 0.28, max_ym_sg + 0.35, 0.80), 0.70, 0.99)), 3)
+                raw_zones.append((round(refined_s, 3), round(run_e, 3), conf, mean_ac, max_ym_sg))
+            i = ext_idx + 1
+
+        # Fuse two song runs separated by <= 1.2s internal breath/cadence gap inside one song
+        zones: list[tuple[float, float, str, float, str | None]] = []
+        for zs, ze, zconf, _, _ in raw_zones:
+            if zones and (zs - zones[-1][1]) <= 1.25:
+                ps, pe, _, pconf, _ = zones[-1]
+                zones[-1] = (ps, max(pe, ze), "singing", max(pconf, zconf), "dual_stem_singing")
+            else:
+                zones.append((zs, ze, "singing", zconf, "dual_stem_singing"))
+        return zones
+
     def _detect_non_vocal_events(
         self,
         dlg_16k: np.ndarray,
         mus_16k: np.ndarray,
         sfx_16k: np.ndarray,
+        orig_16k: np.ndarray,
         sr: int,
         vad_intervals: list[Any],
         total_dur: float,
@@ -1077,8 +1255,9 @@ class ThreeGateStemSeparator:
                     sub_e = min(g_e, cur + 1.5)
                     sub_dlg = slice_audio(dlg_16k, sr, cur, sub_e)
                     sub_mus = slice_audio(mus_16k, sr, cur, sub_e)
+                    sub_orig = slice_audio(orig_16k, sr, cur, sub_e)
                     if float(np.sqrt(np.mean(sub_dlg * sub_dlg) + 1e-12)) > 0.045:
-                        s_prob = self._singing_or_music_vocal_prob(sub_dlg, sr, yamnet_path)
+                        s_prob = self._singing_or_music_vocal_prob(sub_dlg, sr, yamnet_path, orig_16k=sub_orig)
                         if s_prob >= self.settings.singing_lock_threshold:
                             events.append(
                                 (cur, sub_e, "singing", round(s_prob, 3), "singing_detected")
@@ -1097,13 +1276,35 @@ class ThreeGateStemSeparator:
         segments: list[tuple[float, float, str, float, str | None]],
         dlg_16k: np.ndarray,
         mus_16k: np.ndarray,
+        orig_16k: np.ndarray,
         sr: int,
         yamnet_path: Path | None,
     ) -> tuple[list[tuple[float, float, str, float, str | None]], list[tuple[float, float, float]]]:
         """
-        Fuse closely-spaced singing spans into impenetrable contiguous locked singing zones so
-        energetic chorus bursts/drums/vocals inside a song never split it into false dialogue pockets.
+        Build contiguous locked singing zones (`zones`) and truncate overlapping dialogue blocks
+        cleanly AT the song boundary (preserving pre-song dialogue >= 0.35s while locking songs).
         """
+        # Drop isolated short (<1.5s) singing slivers not validated by orig YAMNet or adjacent sustained zones
+        merged_sing_bounds: list[tuple[float, float]] = []
+        for s_t, e_t, stype, _, reason in sorted(segments, key=lambda x: x[0]):
+            if stype != "singing":
+                continue
+            if merged_sing_bounds and float(s_t) <= merged_sing_bounds[-1][1] + 0.85:
+                merged_sing_bounds[-1] = (merged_sing_bounds[-1][0], max(merged_sing_bounds[-1][1], float(e_t)))
+            else:
+                merged_sing_bounds.append((float(s_t), float(e_t)))
+        sustained_bounds = [(a, b) for a, b in merged_sing_bounds if (b - a) >= 1.6]
+
+        cleaned_segments: list[tuple[float, float, str, float, str | None]] = []
+        for s_t, e_t, stype, conf, reason in segments:
+            if stype == "singing":
+                in_sust = any(min(float(e_t), b) - max(float(s_t), a) > 0.0 for a, b in sustained_bounds)
+                if not in_sust and (float(e_t) - float(s_t)) < 1.5 and reason != "yamnet_singing":
+                    cleaned_segments.append((s_t, e_t, "dialogue", min(0.85, float(conf)), None))
+                    continue
+            cleaned_segments.append((s_t, e_t, stype, conf, reason))
+        segments = cleaned_segments
+
         sing_idxs = [i for i, item in enumerate(segments) if item[2] == "singing"]
         if not sing_idxs:
             return segments, []
@@ -1125,52 +1326,62 @@ class ThreeGateStemSeparator:
                 mid_types = {str(mutable[mid_i][2]) for mid_i in range(i0 + 1, i1)}
                 sl_dlg = slice_audio(dlg_16k, sr, span_start, span_end)
                 sl_mus = slice_audio(mus_16k, sr, span_start, span_end)
+                sl_orig = slice_audio(orig_16k, sr, span_start, span_end)
                 mus_rms = float(np.sqrt(np.mean(sl_mus * sl_mus) + 1e-12))
-                s_prob = self._singing_or_music_vocal_prob(sl_dlg, sr, yamnet_path)
+                s_prob = self._singing_or_music_vocal_prob(sl_dlg, sr, yamnet_path, orig_16k=sl_orig)
                 # Interior bursts (sfx/music or high-energy/music chorus segments) belong to the song wall
                 interior_non_dialogue = mid_types.issubset({"music", "sfx", "singing"})
-                if interior_non_dialogue or s_prob >= 0.40 or mus_rms >= 0.028:
+                if interior_non_dialogue or s_prob >= 0.36 or mus_rms >= 0.028:
                     for mid_i in range(i0 + 1, i1):
                         mutable[mid_i][2] = "singing"
                         mutable[mid_i][3] = round(max(float(mutable[mid_i][3]), s_prob, 0.72), 3)
                         mutable[mid_i][4] = "singing_detected"
 
-        # Merge contiguous singing segments into zone bounds [(start, end, max_prob)]
+        # Build sorted merged singing zone intervals [(start, end, max_prob)]
+        raw_zones = sorted(
+            [(float(x[0]), float(x[1]), float(x[3])) for x in mutable if x[2] == "singing"],
+            key=lambda z: z[0],
+        )
         zones: list[tuple[float, float, float]] = []
-        for s_t, e_t, stype, conf, _ in mutable:
-            if stype != "singing":
-                continue
-            if zones and (s_t - zones[-1][1]) <= 0.45:
-                zs, ze, zp = zones[-1]
-                zones[-1] = (zs, max(ze, e_t), max(zp, float(conf)))
+        for zs, ze, zp in raw_zones:
+            if zones and zs <= zones[-1][1] + 0.45:
+                pz_s, pz_e, pz_p = zones[-1]
+                zones[-1] = (pz_s, max(pz_e, ze), max(pz_p, zp))
             else:
-                zones.append((float(s_t), float(e_t), float(conf)))
+                zones.append((zs, ze, zp))
 
-        # Discard/convert any non-singing segment overlapping a sealed zone by >= 0.50
+        # Subtract sealed singing zones from overlapping segments: NEVER drop valid pre-song dialogue (>=0.35s)
         healed: list[tuple[float, float, str, float, str | None]] = []
+        for zs, ze, zp in zones:
+            healed.append((round(zs, 3), round(ze, 3), "singing", round(zp, 3), "singing_detected"))
+
         for s_t, e_t, stype, conf, reason in mutable:
-            s_f, e_f = float(s_t), float(e_t)
             if stype == "singing":
-                healed.append((s_f, e_f, stype, float(conf), reason or "singing_detected"))
                 continue
-            dur = max(0.05, e_f - s_f)
-            best_ov = 0.0
-            best_zp = 0.0
-            for zs, ze, zp in zones:
-                ov = min(e_f, ze) - max(s_f, zs)
-                if ov > best_ov:
-                    best_ov = ov
-                    best_zp = zp
-            if (best_ov / dur) >= 0.50:
-                healed.append((s_f, e_f, "singing", max(float(conf), best_zp), "singing_detected"))
-            else:
-                healed.append((s_f, e_f, stype, float(conf), reason))
+            rem_pieces: list[tuple[float, float]] = [(float(s_t), float(e_t))]
+            for zs, ze, _ in zones:
+                next_pieces: list[tuple[float, float]] = []
+                for ps, pe in rem_pieces:
+                    if pe <= zs or ps >= ze:
+                        next_pieces.append((ps, pe))
+                    else:
+                        if zs - ps >= 0.35:
+                            next_pieces.append((ps, zs))
+                        if pe - ze >= 0.35:
+                            next_pieces.append((ze, pe))
+                rem_pieces = next_pieces
+            for ps, pe in rem_pieces:
+                if pe - ps >= 0.22:
+                    healed.append((round(ps, 3), round(pe, 3), stype, float(conf), reason))
+
+        healed.sort(key=lambda x: (x[0], 0 if x[2] == "dialogue" else 1))
         return healed, zones
 
     def _recover_post_sfx_dialogue(
         self,
         dlg_16k: np.ndarray,
         sfx_16k: np.ndarray,
+        orig_16k: np.ndarray,
         sr: int,
         segments: list[tuple[float, float, str, float, str | None]],
         locked_singing_zones: list[tuple[float, float, float]] | None = None,
@@ -1198,10 +1409,11 @@ class ThreeGateStemSeparator:
             if stype in ("music",) and s_t <= sfx_end_limit and (e_t - s_t) >= 0.45:
                 sub_dlg = slice_audio(dlg_16k, sr, s_t, e_t)
                 sub_sfx = slice_audio(sfx_16k, sr, s_t, e_t)
+                sub_orig = slice_audio(orig_16k, sr, s_t, e_t)
                 d_rms = float(np.sqrt(np.mean(sub_dlg * sub_dlg) + 1e-12))
                 x_rms = float(np.sqrt(np.mean(sub_sfx * sub_sfx) + 1e-12))
                 if d_rms >= 0.016 and d_rms >= x_rms * 0.85:
-                    sing_prob_outer = self._singing_or_music_vocal_prob(sub_dlg, sr, yamnet_path)
+                    sing_prob_outer = self._singing_or_music_vocal_prob(sub_dlg, sr, yamnet_path, orig_16k=sub_orig)
                     if sing_prob_outer < self.settings.singing_lock_threshold:
                         # Localized lower-hysteresis DSP scan on isolated dialogue stem
                         sub_ivs, _ = detect_vad_intervals(
@@ -1229,7 +1441,8 @@ class ThreeGateStemSeparator:
                                     continue
                                 # Guard 2: reject if YAMNet singing/music-vocal probability >= 0.55
                                 cand_sl = slice_audio(dlg_16k, sr, ds, de)
-                                if self._singing_or_music_vocal_prob(cand_sl, sr, yamnet_path) >= 0.55:
+                                cand_orig = slice_audio(orig_16k, sr, ds, de)
+                                if self._singing_or_music_vocal_prob(cand_sl, sr, yamnet_path, orig_16k=cand_orig) >= 0.55:
                                     continue
                                 accepted_any = True
                                 if ds - cur >= 0.25:
@@ -1357,41 +1570,132 @@ class ThreeGateStemSeparator:
         segments: list[tuple[float, float, str, float, str | None]],
         dlg_16k: np.ndarray,
         mus_16k: np.ndarray,
+        orig_16k: np.ndarray,
         sr: int,
         yamnet_path: Path | None,
     ) -> list[tuple[float, float, str, float, str | None]]:
         """
-        Seal singing interiors unconditionally: any dialogue candidate with >= 0.50 overlap with a
-        locked singing zone is converted to locked singing; partial edge touches are clipped cleanly.
+        Seal singing interiors unconditionally while truncating any overlapping dialogue cleanly
+        right at the song boundary (`>= 0.35s` non-song dialogue outside the song stays SPEECH).
         """
-        sealed, zones = self._consolidate_singing_zones(segments, dlg_16k, mus_16k, sr, yamnet_path)
-        if not zones:
-            return sealed
-        clipped: list[tuple[float, float, str, float, str | None]] = []
-        for s_t, e_t, stype, conf, reason in sealed:
-            if stype != "dialogue":
-                clipped.append((s_t, e_t, stype, conf, reason))
-                continue
-            cur_s, cur_e = float(s_t), float(e_t)
-            drop_to_sing = False
-            for zs, ze, zp in zones:
-                ov = min(cur_e, ze) - max(cur_s, zs)
-                if ov <= 0.0:
+        sealed, zones = self._consolidate_singing_zones(segments, dlg_16k, mus_16k, orig_16k, sr, yamnet_path)
+        return self._merge_adjacent_segments(sealed) if zones else sealed
+
+    @staticmethod
+    def _split_long_speech_at_shot_cuts(
+        segments: list[tuple[float, float, str, float, str | None]],
+        dlg_16k: np.ndarray,
+        sr: int,
+        video_path: Path,
+        chunk_start_sec: float = 0.0,
+    ) -> list[tuple[float, float, str, float, str | None]]:
+        """
+        Split long (>4.0s) speech blocks at hard video shot cuts (HSV histogram correlation < 0.55)
+        aligned to the lowest 40ms RMS dip in stage1_dialogue.wav (+-0.35s, dip >= 8 dB below speech peaks).
+        """
+        if not video_path.exists():
+            return segments
+        try:
+            import cv2  # type: ignore
+        except ImportError:
+            return segments
+
+        long_indices = [
+            idx
+            for idx, (s_t, e_t, stype, _, _) in enumerate(segments)
+            if stype == "dialogue" and (float(e_t) - float(s_t)) > 4.0
+        ]
+        if not long_indices:
+            return segments
+
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return segments
+
+        hop_ms = int(round(0.020 * sr))
+        win_40ms = int(round(0.040 * sr))
+        out: list[tuple[float, float, str, float, str | None]] = []
+        try:
+            for s_t, e_t, stype, conf, reason in segments:
+                s_f, e_f = float(s_t), float(e_t)
+                if stype != "dialogue" or (e_f - s_f) <= 4.0:
+                    out.append((s_t, e_t, stype, conf, reason))
                     continue
-                if ov / max(0.05, cur_e - cur_s) >= 0.50:
-                    drop_to_sing = True
-                    conf = max(conf, zp)
-                    break
-                # Clip trailing overlap against song start or leading overlap against song end
-                if cur_s < zs < cur_e:
-                    cur_e = zs
-                elif cur_s < ze < cur_e:
-                    cur_s = ze
-            if drop_to_sing:
-                clipped.append((s_t, e_t, "singing", conf, "singing_detected"))
-            elif cur_e - cur_s >= 0.18:
-                clipped.append((round(cur_s, 3), round(cur_e, 3), "dialogue", conf, reason))
-        return self._merge_adjacent_segments(clipped)
+
+                scan_a = s_f + 0.50
+                scan_b = e_f - 0.50
+                if scan_b <= scan_a + 0.25:
+                    out.append((s_t, e_t, stype, conf, reason))
+                    continue
+
+                prev_hist = None
+                cut_candidates: list[tuple[float, float]] = []
+                t_sample = scan_a
+                while t_sample <= scan_b:
+                    abs_ms = max(0.0, (chunk_start_sec + t_sample) * 1000.0)
+                    cap.set(cv2.CAP_PROP_POS_MSEC, abs_ms)
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        t_sample += 0.12
+                        continue
+                    small = cv2.resize(frame, (160, 90))
+                    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                    hist = cv2.calcHist([hsv], [0, 1], None, [32, 32], [0, 180, 0, 256])
+                    cv2.normalize(hist, hist, 0.0, 1.0, cv2.NORM_MINMAX)
+                    if prev_hist is not None:
+                        corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
+                        if corr < 0.55:
+                            if not cut_candidates or (t_sample - cut_candidates[-1][0]) >= 1.0:
+                                cut_candidates.append((t_sample, corr))
+                            elif corr < cut_candidates[-1][1]:
+                                cut_candidates[-1] = (t_sample, corr)
+                    prev_hist = hist
+                    t_sample += 0.12
+
+                split_points: list[float] = [s_f]
+                for cut_t, _ in cut_candidates:
+                    w_a = max(split_points[-1] + 0.45, cut_t - 0.35)
+                    w_b = min(e_f - 0.45, cut_t + 0.35)
+                    if w_b <= w_a + 0.06:
+                        continue
+                    sl_win = slice_audio(dlg_16k, sr, w_a, w_b)
+                    if len(sl_win) < win_40ms:
+                        continue
+                    n_f = 1 + (len(sl_win) - win_40ms) // hop_ms
+                    frames = np.lib.stride_tricks.sliding_window_view(sl_win, win_40ms)[::hop_ms][:n_f]
+                    rms_db = 20.0 * np.log10(np.sqrt(np.mean(frames * frames, axis=1) + 1e-12) + 1e-9)
+                    best_i = int(np.argmin(rms_db))
+                    dip_db = float(rms_db[best_i])
+                    split_t = round(w_a + best_i * 0.020 + 0.020, 3)
+
+                    # Measure surrounding speech peaks on both sides of the cut
+                    l_sl = slice_audio(dlg_16k, sr, max(split_points[-1], cut_t - 1.2), max(split_points[-1] + 0.1, cut_t - 0.12))
+                    r_sl = slice_audio(dlg_16k, sr, min(e_f - 0.1, cut_t + 0.12), min(e_f, cut_t + 1.2))
+                    peaks_db: list[float] = []
+                    for side_sl in (l_sl, r_sl):
+                        if len(side_sl) >= win_40ms:
+                            nf_s = 1 + (len(side_sl) - win_40ms) // hop_ms
+                            fs = np.lib.stride_tricks.sliding_window_view(side_sl, win_40ms)[::hop_ms][:nf_s]
+                            rdb = 20.0 * np.log10(np.sqrt(np.mean(fs * fs, axis=1) + 1e-12) + 1e-9)
+                            peaks_db.append(float(np.percentile(rdb, 90)))
+                    if len(peaks_db) == 2 and (min(peaks_db) - dip_db) >= 8.0:
+                        if split_t - split_points[-1] >= 0.45 and (e_f - split_t) >= 0.45:
+                            split_points.append(split_t)
+
+                split_points.append(e_f)
+                if len(split_points) == 2:
+                    out.append((s_t, e_t, stype, conf, reason))
+                else:
+                    for idx in range(len(split_points) - 1):
+                        p0 = split_points[idx]
+                        p1 = split_points[idx + 1]
+                        sp_s = p0 if idx == 0 else min(p1 - 0.15, p0 + 0.02)
+                        sp_e = p1 if idx + 1 == len(split_points) - 1 else max(sp_s + 0.15, p1 - 0.02)
+                        if sp_e - sp_s >= 0.22:
+                            out.append((round(sp_s, 3), round(sp_e, 3), stype, conf, reason))
+        finally:
+            cap.release()
+        return out
 
     @staticmethod
     def _merge_adjacent_segments(
@@ -1559,6 +1863,8 @@ class ThreeGateStemSeparator:
             dialogue_wav=dlg_wav,
             music_wav=mus_wav,
             effects_wav=sfx_wav,
+            orig_audio_wav=audio_path,
+            video_path=Path(chunk.video_path) if chunk.video_path else None,
         )
 
         dialogue_sec = sum(
