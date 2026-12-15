@@ -498,6 +498,11 @@ def gate_5_kaggle_2xt4_notebook() -> None:
     for req in (
         "--no-deps",
         "IndicF5",
+        "protobuf>=5.29.0,<7.0.0",
+        "transformers==4.49.0",
+        "tokenizers>=0.21.0,<0.22.0",
+        "low_cpu_mem_usage=False",
+        "importlib.reload(t4_worker)",
         "cuda:1",
         "indic_f5_loaded",
         "indic_parler_loaded",
@@ -507,8 +512,8 @@ def gate_5_kaggle_2xt4_notebook() -> None:
         "Registered tunnel connection",
     ):
         assert req in full_src, f"Notebook missing required clause: {req}"
-    for banned in ("cv2.ellipse", "_synthesize_cpu_lipsync_crops", "_articulate_mouth_crop"):
-        assert banned not in full_src, f"Banned fake lip-sync code found in notebook: {banned}"
+    for banned in ("cv2.ellipse", "_synthesize_cpu_lipsync_crops", "_articulate_mouth_crop", 'device_map="auto"', "device_map='auto'"):
+        assert banned not in full_src, f"Banned fake/incompatible clause found in notebook: {banned}"
     print("  [PASS] Kaggle 2xT4 worker notebook verified.")
 
 
