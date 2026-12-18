@@ -12,6 +12,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import time
+
 import numpy as np
 from kokoro_onnx import Kokoro
 
@@ -1382,6 +1384,7 @@ class VoiceCloner:
         age_band: str = "young_adult",
         ref_wav_override: Path | None = None,
         ref_text_override: str | None = None,
+        remote_read_timeout_sec: float | None = None,
     ) -> VoiceSynthesisResult:
         """Synthesize one dialogue segment with auto/explicit routing, loanword translit, zero-lag silence strip & FFmpeg atempo."""
         if segment.skip_dub:
@@ -1525,29 +1528,26 @@ class VoiceCloner:
         if eff_mode in ("indic_f5", "indicf5_actor_clone", "dubbing_artist_bank", "artist_bank"):
             indic_text = prepare_tts_text(raw_text, target_language, "indic_f5")
             if self.remote_worker_url and is_indic:
-                try:
-                    t4_wav = output_dir / f"{segment.id}_t4_indicf5.wav"
-                    _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
-                        text=indic_text,
-                        target_language=target_language,
-                        output_wav=t4_wav,
-                        voice_engine="indicf5",
-                        emotion=segment.emotion,
-                        intensity=segment.intensity,
-                        exaggeration=exag,
-                        cfg_weight=cfg_w,
-                        description=parler_desc,
-                        speaker_ref_wav=prompt_wav,
-                        ref_text=ref_text,
-                    )
-                    pcm, t4_sr = read_wav_float32(t4_wav)
-                    samples = to_mono(pcm)
-                    sr = t4_sr
+                remote_res = self._call_remote_t4_tts(
+                    segment_id=segment.id,
+                    voice_engine="indicf5",
+                    text=indic_text,
+                    target_language=target_language,
+                    output_wav=output_dir / f"{segment.id}_t4_indicf5.wav",
+                    emotion=segment.emotion,
+                    intensity=segment.intensity,
+                    exaggeration=exag,
+                    cfg_weight=cfg_w,
+                    description=parler_desc,
+                    speaker_ref_wav=prompt_wav,
+                    ref_text=ref_text,
+                    read_timeout_sec=remote_read_timeout_sec,
+                )
+                if remote_res is not None:
+                    samples, sr, remote_backend = remote_res
                     engine_used = remote_backend or VoiceClonerEngine.INDIC_F5.value
                     voice_lock = f"indicf5:{bank_clip.artist_id if bank_clip else segment.speaker_label}"
                     voice_name = voice_lock
-                except Exception as exc:
-                    logger.debug("Remote T4 IndicF5 unavailable (%s); trying fallbacks.", exc)
 
             if samples is None and (short_tgt == "hi" or not is_indic):
                 cb_model = self._get_chatterbox_local()
@@ -1570,28 +1570,24 @@ class VoiceCloner:
                         logger.warning("Local Chatterbox fallback failed (%s).", exc)
 
             if samples is None and self.remote_worker_url and (short_tgt == "hi" or not is_indic):
-                try:
-                    t4_wav = output_dir / f"{segment.id}_t4.wav"
-                    _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
-                        text=text,
-                        target_language=target_language,
-                        output_wav=t4_wav,
-                        voice_engine="chatterbox_hi",
-                        emotion=segment.emotion,
-                        intensity=segment.intensity,
-                        exaggeration=exag,
-                        cfg_weight=cfg_w,
-                        description=parler_desc,
-                        speaker_ref_wav=prompt_wav,
-                        ref_text=ref_text,
-                    )
-                    pcm, t4_sr = read_wav_float32(t4_wav)
-                    samples = to_mono(pcm)
-                    sr = t4_sr
-                    engine_used = remote_backend
+                remote_res = self._call_remote_t4_tts(
+                    segment_id=segment.id,
+                    voice_engine="chatterbox_hi",
+                    text=text,
+                    target_language=target_language,
+                    output_wav=output_dir / f"{segment.id}_t4.wav",
+                    emotion=segment.emotion,
+                    intensity=segment.intensity,
+                    exaggeration=exag,
+                    cfg_weight=cfg_w,
+                    description=parler_desc,
+                    speaker_ref_wav=prompt_wav,
+                    ref_text=ref_text,
+                    read_timeout_sec=remote_read_timeout_sec,
+                )
+                if remote_res is not None:
+                    samples, sr, engine_used = remote_res
                     voice_lock = f"chatterbox:{segment.speaker_label}"
-                except Exception as exc:
-                    logger.debug("Remote T4 Chatterbox unavailable (%s); trying Indic fallbacks.", exc)
 
         # Route 1: Chatterbox-Multilingual (hi & global languages ONLY)
         elif eff_mode in ("chatterbox", "chatterbox_hi", "cloned"):
@@ -1615,28 +1611,24 @@ class VoiceCloner:
                     logger.warning("Local Chatterbox generation failed (%s); trying fallback.", exc)
 
             if samples is None and self.remote_worker_url:
-                try:
-                    t4_wav = output_dir / f"{segment.id}_t4.wav"
-                    _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
-                        text=text,
-                        target_language=target_language,
-                        output_wav=t4_wav,
-                        voice_engine="chatterbox_hi",
-                        emotion=segment.emotion,
-                        intensity=segment.intensity,
-                        exaggeration=exag,
-                        cfg_weight=cfg_w,
-                        description=parler_desc,
-                        speaker_ref_wav=prompt_wav,
-                        ref_text=ref_text,
-                    )
-                    pcm, t4_sr = read_wav_float32(t4_wav)
-                    samples = to_mono(pcm)
-                    sr = t4_sr
-                    engine_used = remote_backend
+                remote_res = self._call_remote_t4_tts(
+                    segment_id=segment.id,
+                    voice_engine="chatterbox_hi",
+                    text=text,
+                    target_language=target_language,
+                    output_wav=output_dir / f"{segment.id}_t4.wav",
+                    emotion=segment.emotion,
+                    intensity=segment.intensity,
+                    exaggeration=exag,
+                    cfg_weight=cfg_w,
+                    description=parler_desc,
+                    speaker_ref_wav=prompt_wav,
+                    ref_text=ref_text,
+                    read_timeout_sec=remote_read_timeout_sec,
+                )
+                if remote_res is not None:
+                    samples, sr, engine_used = remote_res
                     voice_lock = f"chatterbox:{segment.speaker_label}"
-                except Exception as exc:
-                    logger.debug("Remote T4 Chatterbox unavailable (%s); falling back.", exc)
 
         # Route 2: ai4bharat/indic-parler-tts (21 Indian Languages + Locked Character Persona)
         elif eff_mode == "indic_parler":
@@ -1658,28 +1650,25 @@ class VoiceCloner:
                     logger.warning("Local Indic-Parler generation failed (%s); trying fallback.", exc)
 
             if samples is None and self.remote_worker_url:
-                try:
-                    t4_wav = output_dir / f"{segment.id}_t4.wav"
-                    _, remote_backend = RemoteWorkerClient(self.remote_worker_url).synthesize_emotional(
-                        text=parler_text,
-                        target_language=target_language,
-                        output_wav=t4_wav,
-                        voice_engine="indic_parler",
-                        emotion=segment.emotion,
-                        intensity=segment.intensity,
-                        exaggeration=exag,
-                        cfg_weight=cfg_w,
-                        description=parler_desc,
-                        speaker_ref_wav=prompt_wav,
-                    )
-                    pcm, t4_sr = read_wav_float32(t4_wav)
-                    samples = to_mono(pcm)
-                    sr = t4_sr
-                    engine_used = remote_backend
+                remote_res = self._call_remote_t4_tts(
+                    segment_id=segment.id,
+                    voice_engine="indic_parler",
+                    text=parler_text,
+                    target_language=target_language,
+                    output_wav=output_dir / f"{segment.id}_t4.wav",
+                    emotion=segment.emotion,
+                    intensity=segment.intensity,
+                    exaggeration=exag,
+                    cfg_weight=cfg_w,
+                    description=parler_desc,
+                    speaker_ref_wav=prompt_wav,
+                    ref_text="",
+                    read_timeout_sec=remote_read_timeout_sec,
+                )
+                if remote_res is not None:
+                    samples, sr, engine_used = remote_res
                     voice_lock = f"parler:{segment.speaker_label}:{persona_prefix.split(' ', 1)[0]}"
                     voice_name = voice_lock
-                except Exception as exc:
-                    logger.debug("Remote T4 Indic-Parler unavailable (%s); falling back.", exc)
 
         # Tier 3: Native Neural Indic Fallback via edge-tts (strictly blocked under commercial_safe_only=True!)
         if (samples is None or len(samples) == 0) and is_indic:
@@ -1848,6 +1837,54 @@ class VoiceCloner:
             voice_lock=voice_lock,
             draft_cpu_fallback_warning=draft_warning,
         )
+
+    def _get_remote_client(self) -> RemoteWorkerClient:
+        cached: RemoteWorkerClient | None = getattr(self, "_remote_client_inst", None)
+        if cached is not None and cached.worker_url == (self.remote_worker_url or "").strip().rstrip("/"):
+            return cached
+        client = RemoteWorkerClient(self.remote_worker_url or "")
+        self._remote_client_inst = client
+        return client
+
+    def _call_remote_t4_tts(
+        self,
+        *,
+        segment_id: str,
+        voice_engine: str,
+        text: str,
+        target_language: str,
+        output_wav: Path,
+        emotion: str,
+        intensity: float,
+        exaggeration: float,
+        cfg_weight: float,
+        description: str,
+        speaker_ref_wav: Path | None,
+        ref_text: str,
+        read_timeout_sec: float | None = None,
+    ) -> tuple[np.ndarray, int, str] | None:
+        """Execute resilient remote T4 TTS call with clear exception logging before fallback."""
+        try:
+            _, remote_backend = self._get_remote_client().synthesize_emotional(
+                text=text,
+                target_language=target_language,
+                output_wav=output_wav,
+                voice_engine=voice_engine,
+                emotion=emotion,
+                intensity=intensity,
+                exaggeration=exaggeration,
+                cfg_weight=cfg_weight,
+                description=description,
+                speaker_ref_wav=speaker_ref_wav,
+                ref_text=ref_text,
+                read_timeout_sec=read_timeout_sec,
+            )
+            pcm, t4_sr = read_wav_float32(output_wav)
+            return to_mono(pcm), t4_sr, remote_backend
+        except Exception as exc:
+            logger.warning("Remote T4 %s failed on %s: %s", voice_engine, segment_id, exc)
+            print(f"[Stage 6] {segment_id} ({voice_engine}) remote error: {exc}", flush=True)
+            return None
 
     def _synthesize_edge_tts_indic(
         self,
@@ -2709,6 +2746,11 @@ class VoiceCloner:
             draft_warnings.add(str(route["draft_cpu_fallback_warning"]))
 
         n_turns = len(turns)
+        is_remote_route = bool(
+            self.remote_worker_url
+            and route["engine"] in ("indic_f5", "indicf5_actor_clone", "dubbing_artist_bank", "artist_bank", "indic_parler", "chatterbox", "chatterbox_hi", "cloned")
+        )
+        remote_call_idx = 0
         for idx, t in enumerate(turns):
             tid = str(t.get("turn_id") or f"turn_{idx + 1:03d}")
             sid = str(t.get("speaker_id") or "SPEAKER_00")
@@ -2754,6 +2796,16 @@ class VoiceCloner:
                 gender=gender,
             )
 
+            eff_read_timeout: float | None = None
+            if is_remote_route:
+                eff_read_timeout = 120.0 if remote_call_idx == 0 else 90.0
+                remote_call_idx += 1
+                print(
+                    f"[Stage 6] {tid}/{n_turns} ({sid}, {route['engine']}) sending...",
+                    flush=True,
+                )
+            t_seg0 = time.perf_counter()
+
             res = self.synthesize_segment(
                 segment=seg_rec,
                 speaker=spk_records.get(sid),
@@ -2767,9 +2819,15 @@ class VoiceCloner:
                 age_band=age_band,
                 ref_wav_override=ref_wav_p,
                 ref_text_override=ref_txt,
+                remote_read_timeout_sec=eff_read_timeout,
             )
             clip_pcm, clip_sr = read_wav_float32(res.tts_wav_path)
             clip_dur = round(len(to_mono(clip_pcm)) / float(max(1, clip_sr)), 3)
+            if is_remote_route:
+                print(
+                    f"[Stage 6] {tid}/{n_turns} ({sid}, {res.engine}) done in {time.perf_counter() - t_seg0:.1f}s (clip={clip_dur:.2f}s)",
+                    flush=True,
+                )
             vlock = res.voice_lock or f"{res.engine}:{sid}"
             voice_locks_by_speaker.setdefault(sid, set()).add(vlock)
             if res.draft_cpu_fallback_warning:

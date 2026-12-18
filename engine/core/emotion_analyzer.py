@@ -510,12 +510,31 @@ def estimate_semantic_text_emotion(source_text: str, target_text: str = "") -> s
     low = combined.lower()
     if not combined:
         return "neutral"
-    # Deadpan / rhetorical contrast / civic courtroom authority before generic politeness
+    # Apologies / sincere pleas take highest priority so they never escalate to angry
     if any(
         k in combined or k in low
         for k in (
-            "ప్రాంతానికో", "మతానికో", "పాన్ ఇండియా", "प्रॉब्लम", "पैन-इंडिया",
-            "ಪ್ಯಾನ್ ಇಂಡಿಯಾ", "ಪ್ರಾಬ್ಲಮ್", "समझ क्या रखा",
+            "దయచేసి", "క్షమించండి", "ఇంకెప్పుడూ", "ఒప్పుకోండి", "యాక్సెప్ట్", "పెట్టను",
+            "प्लीज़", "दया", "माफ़", "क्षमा", "मान जा", "कभी नहीं कर", "दोबारा कभी नहीं",
+            "ದಯವಿಟ್ಟು", "ಕ್ಷಮಿಸಿ", "ಒಪ್ಪಿಕೊ", "accept", "please", "sorry", "forgive",
+        )
+    ):
+        return "pleading"
+    # Playful / teasing banter exchanges
+    if any(
+        k in combined or k in low
+        for k in (
+            "లవ్ లెటరా", "లవ్ లెటర్", "ఛీ ", "లవ్ लेटर", "लव लेटर", "छी ",
+            "ಲವ್ ಲೆಟರ್", "ಛೀ ",
+        )
+    ):
+        return "playful"
+    # Deadpan courtroom / proverbs / civic sarcasm (checked outside high-strain shouting scenes)
+    if any(
+        k in combined or k in low
+        for k in (
+            "సామెత", "पावर", "कहावत", "ಗಾದೆ", "पैन-इंडिया", "పాన్ ఇండియా",
+            "ಪ್ಯಾನ್ ಇಂಡಿಯಾ", "प्रॉब्लम", "ప్రాబ్లమ్", "समझ क्या रखा",
         )
     ):
         return "sarcastic"
@@ -527,26 +546,15 @@ def estimate_semantic_text_emotion(source_text: str, target_text: str = "") -> s
         )
     ):
         return "authoritative"
-    if any(
-        k in combined or k in low
-        for k in ("లవ్ లెటరా", "లవ్ లెటర్", "लव लेटर", "ಲವ್ ಲೆಟರ್")
-    ):
-        return "playful"
-    if any(
-        k in combined or k in low
-        for k in (
-            "దయచేసి", "క్షమించండి", "పెట్టాలి", "ఇవ్వండి", "చేయండి", "అండి",
-            "प्लीज़", "दया", "माफ़", "ದಯವಿಟ್ಟು", "ಕ್ಷಮಿಸಿ", "please", "sorry",
-        )
-    ):
-        return "pleading"
     if "?!" in combined or "??" in combined:
         return "surprised"
     if combined.count("!") >= 2 or (
         "!" in combined
-        and any(k in combined or k in low for k in ("ఆపు", "వెళ్ళు", "रोक", "चुप", "stop", "shut"))
+        and any(k in combined or k in low for k in ("ఆపు", "వెళ్ళు", "रोक", "चुप", "बकवास", "stop", "shut"))
     ):
         return "angry"
+    if "?" in combined and len(combined.split()) <= 6:
+        return "surprised"
     return "neutral"
 
 
@@ -619,6 +627,7 @@ def infer_turn_emotion_from_audio(
         }
 
     mono = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    dur_s = len(mono) / float(max(1, sr))
     rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
     peak = float(np.max(np.abs(mono)) + 1e-12)
     rms_db = round(float(np.clip(20.0 * math.log10(max(rms, 1e-5)), -45.0, -2.0)), 2)
@@ -628,61 +637,75 @@ def infer_turn_emotion_from_audio(
     dyn_contrast_db = _compute_dynamic_contrast_db(mono, sr)
     rel_rms_db = (rms_db - float(baseline_rms_db)) if baseline_rms_db is not None else 0.0
 
-    # Acoustic-only classification gated on strain/dynamics (centroid, F0 span, contrast), NOT close-mic RMS alone
+    # Acoustic confrontation detector: requires genuine sustained vocal strain + F0/dynamic sweep (not short/close-mic RMS spikes)
     has_q = "?" in txt
     has_exc = "!" in txt
-    has_vocal_strain = centroid_hz >= 1450.0 or spec_tilt >= 0.48
+    has_vocal_strain = centroid_hz >= 1580.0 or spec_tilt >= 0.54
     has_high_f0_swing = f0_iqr >= 26.0
     has_dynamic_burst = dyn_contrast_db >= 7.0 or (baseline_rms_db is not None and rel_rms_db >= 3.5)
-    is_acoustically_hot = rms_db >= -16.8 or peak_db >= -5.5
+    is_acoustically_hot = rms_db >= -15.2 or peak_db >= -4.8
+    is_sustained_shout = bool(
+        (dur_s >= 0.85 or has_exc)
+        and is_acoustically_hot
+        and (
+            (has_vocal_strain and (has_high_f0_swing or has_dynamic_burst or has_exc))
+            or (has_high_f0_swing and has_dynamic_burst)
+        )
+    )
 
-    if (
-        (has_vocal_strain and is_acoustically_hot)
-        or (has_high_f0_swing and (has_vocal_strain or has_dynamic_burst or rms_db >= -16.5))
-        or (has_dynamic_burst and has_exc and is_acoustically_hot)
-    ):
+    if is_sustained_shout:
         ac_em = "angry"
-    elif has_q and f0_iqr >= 24.0:
-        ac_em = "surprised" if (centroid_hz >= 1250.0 or dyn_contrast_db >= 5.0) else "sarcastic"
+    elif has_q and (f0_iqr >= 22.0 or dyn_contrast_db >= 4.5):
+        ac_em = "surprised"
     elif has_exc and (has_high_f0_swing or dyn_contrast_db >= 5.5):
         ac_em = "surprised"
     else:
         ac_em = "neutral"
 
-    # Hybrid fusion: respect clear semantic intent, let verified shouting override neutral, protect deadpan courtroom
+    # Semantic-first fusion: Stage 5 semantic intent holds primary authority over raw loudness/centroid spikes
     explicit_sem = normalize_stage5_emotion_tag(semantic_emotion) or normalize_stage5_emotion_tag(hint_emotion)
-    if ac_em == "angry":
-        if sem_em in ("sarcastic", "authoritative") and not (centroid_hz >= 1750.0 and has_high_f0_swing):
-            em = sem_em
-        else:
-            em = "angry"
-    elif sem_em == "angry" and (is_acoustically_hot or has_vocal_strain or has_high_f0_swing or has_dynamic_burst or has_exc):
-        em = "angry"
-    elif sem_em in ("playful", "pleading", "sarcastic", "authoritative", "surprised"):
-        em = sem_em
-    elif explicit_sem:
-        em = explicit_sem
-    else:
-        em = ac_em
+    is_short_exchange = dur_s <= 1.65
 
-    # Intensity driven by dynamic contrast, spectral centroid & F0 span (ensuring shouting angry >= 0.75)
-    c_norm = float(np.clip((centroid_hz - 950.0) / 1100.0, 0.0, 1.0))
+    if sem_em == "pleading":
+        em = "pleading"
+    elif sem_em in ("playful", "surprised"):
+        em = sem_em
+    elif sem_em in ("sarcastic", "authoritative"):
+        extreme_confrontation = bool(
+            not explicit_sem
+            and centroid_hz >= 1780.0
+            and f0_iqr >= 32.0
+            and dyn_contrast_db >= 7.5
+            and is_acoustically_hot
+        )
+        em = "angry" if extreme_confrontation else sem_em
+    elif sem_em == "angry":
+        em = "angry"
+    elif is_short_exchange and (has_q or not has_exc):
+        em = "surprised" if has_q else "neutral"
+    elif ac_em == "angry":
+        em = "angry"
+    else:
+        em = explicit_sem or ac_em
+
+    # Calibrated intensity driven by centroid, F0 excursion, and dynamic contrast (never pinning short/neutral to 0.95)
+    c_norm = float(np.clip((centroid_hz - 950.0) / 1150.0, 0.0, 1.0))
     d_norm = float(np.clip(dyn_contrast_db / 12.0, 0.0, 1.0))
     f_norm = float(np.clip(f0_iqr / 50.0, 0.0, 1.0))
     e_norm = float(np.clip((rms_db + 26.0) / 18.0, 0.0, 1.0))
     rel_norm = float(np.clip((rel_rms_db + 2.0) / 8.0, 0.0, 1.0)) if baseline_rms_db is not None else e_norm
 
     if em in ("angry", "shouting"):
-        shout_drive = max(0.35 * c_norm + 0.35 * f_norm + 0.30 * max(d_norm, rel_norm), 0.55 * e_norm)
-        inten = max(0.75, 0.72 + 0.28 * shout_drive)
+        shout_drive = 0.40 * c_norm + 0.35 * f_norm + 0.25 * max(d_norm, rel_norm)
+        inten = max(0.75, 0.74 + 0.26 * shout_drive) if (is_sustained_shout or is_acoustically_hot or has_vocal_strain) else (0.68 + 0.20 * shout_drive)
     elif em in ("surprised", "playful"):
-        inten = 0.48 + 0.36 * (0.35 * f_norm + 0.25 * c_norm + 0.20 * d_norm + 0.20 * e_norm)
+        inten = 0.46 + 0.34 * (0.35 * f_norm + 0.25 * c_norm + 0.20 * d_norm + 0.20 * e_norm)
     elif em in ("sarcastic", "authoritative"):
-        inten = 0.46 + 0.24 * (0.5 * e_norm + 0.5 * min(0.8, c_norm))
+        inten = 0.44 + 0.24 * (0.5 * e_norm + 0.5 * min(0.75, c_norm))
     elif em == "pleading":
-        inten = 0.42 + 0.28 * max(f_norm, d_norm)
+        inten = 0.42 + 0.26 * max(f_norm, d_norm)
     else:
-        inten = 0.25 + 0.30 * (0.5 * d_norm + 0.5 * e_norm)
+        inten = 0.25 + 0.28 * (0.5 * d_norm + 0.5 * e_norm)
 
     return {
         "emotion": em,

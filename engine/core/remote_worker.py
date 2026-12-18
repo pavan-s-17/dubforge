@@ -37,7 +37,7 @@ class RemoteWorkerClient:
         self,
         worker_url: str,
         auth_token: str | None = None,
-        timeout_sec: float = 300.0,
+        timeout_sec: float = 120.0,
     ) -> None:
         clean = (worker_url or "").strip().rstrip("/")
         if not clean:
@@ -45,6 +45,7 @@ class RemoteWorkerClient:
         self.worker_url = clean
         self.auth_token = auth_token
         self.timeout_sec = timeout_sec
+        self._tts_warmed = False
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/octet-stream, application/json"}
@@ -190,41 +191,104 @@ class RemoteWorkerClient:
         description: str = "",
         speaker_ref_wav: Path | None = None,
         ref_text: str = "",
+        read_timeout_sec: float | None = None,
+        retry_delay_sec: float = 0.5,
     ) -> tuple[Path, str]:
-        """Offload IndicF5 / Chatterbox-Multilingual / Indic-Parler emotional synthesis to free T4 GPU."""
+        """
+        Offload IndicF5 / Chatterbox-Multilingual / Indic-Parler emotional synthesis to free T4 GPU.
+        Uses explicit connect=15s, read=120s warmup / 90s steady-state timeouts with 1 retry on
+        transient read-timeout or HTTP 502/504, logging exact HTTP status or exception details.
+        """
         output_wav.parent.mkdir(parents=True, exist_ok=True)
-        files: dict[str, Any] = {}
-        ref_fp = None
-        try:
-            if speaker_ref_wav is not None and speaker_ref_wav.exists():
-                ref_fp = open(speaker_ref_wav, "rb")
-                files["speaker_ref_wav"] = (speaker_ref_wav.name, ref_fp, "audio/wav")
+        ref_bytes: bytes | None = None
+        ref_name = "ref.wav"
+        if speaker_ref_wav is not None and speaker_ref_wav.exists():
+            ref_bytes = speaker_ref_wav.read_bytes()
+            ref_name = speaker_ref_wav.name
 
-            data = {
-                "text": text,
-                "target_language": target_language,
-                "voice_engine": voice_engine,
-                "emotion": emotion,
-                "intensity": str(intensity),
-                "exaggeration": str(exaggeration),
-                "cfg_weight": str(cfg_weight),
-                "description": description,
-                "ref_text": ref_text,
-            }
-            with httpx2.Client(
-                timeout=httpx2.Timeout(20.0, read=self.timeout_sec, write=60.0),
-                follow_redirects=True,
-            ) as client:
-                resp = client.post(
-                    f"{self.worker_url}/api/v1/tts/synthesize-emotional",
-                    headers=self._headers(),
-                    files=files or None,
-                    data=data,
+        data = {
+            "text": text,
+            "target_language": target_language,
+            "voice_engine": voice_engine,
+            "emotion": emotion,
+            "intensity": str(intensity),
+            "exaggeration": str(exaggeration),
+            "cfg_weight": str(cfg_weight),
+            "description": description,
+            "ref_text": ref_text,
+        }
+        eff_read = float(
+            read_timeout_sec
+            if read_timeout_sec is not None
+            else (90.0 if self._tts_warmed else max(120.0, min(self.timeout_sec, 180.0)))
+        )
+
+        last_exc: Exception | None = None
+        for attempt in range(1, 3):
+            files = (
+                {"speaker_ref_wav": (ref_name, ref_bytes, "audio/wav")}
+                if ref_bytes is not None
+                else None
+            )
+            try:
+                with httpx2.Client(
+                    timeout=httpx2.Timeout(15.0, read=eff_read, write=60.0),
+                    follow_redirects=True,
+                ) as client:
+                    resp = client.post(
+                        f"{self.worker_url}/api/v1/tts/synthesize-emotional",
+                        headers=self._headers(),
+                        files=files,
+                        data=data,
+                    )
+                    resp.raise_for_status()
+                    output_wav.write_bytes(resp.content)
+                    self._tts_warmed = True
+                    backend = resp.headers.get("X-DubForge-TTS-Backend", f"t4:{voice_engine}")
+                    return output_wav, backend
+            except httpx2.HTTPStatusError as exc:
+                last_exc = exc
+                code = exc.response.status_code if exc.response is not None else 0
+                body_snip = ""
+                if exc.response is not None:
+                    try:
+                        body_snip = (exc.response.text or "")[:200].replace("\n", " ")
+                    except Exception:
+                        body_snip = ""
+                detail_msg = f"HTTP {code}: {body_snip or exc}"
+                if code in (502, 504) and attempt == 1:
+                    logger.warning(
+                        "Remote T4 TTS (%s) transient %s on attempt 1/2; retrying cleanly...",
+                        voice_engine,
+                        detail_msg,
+                    )
+                    if retry_delay_sec > 0:
+                        time.sleep(retry_delay_sec)
+                    continue
+                logger.warning("Remote T4 TTS (%s) failed: %s", voice_engine, detail_msg)
+                raise RuntimeError(f"Remote T4 {detail_msg}") from exc
+            except (httpx2.TimeoutException, TimeoutError) as exc:
+                last_exc = exc
+                if attempt == 1:
+                    logger.warning(
+                        "Remote T4 TTS (%s) read/connect timeout after %.0fs (%s); retrying cleanly (attempt 2/2)...",
+                        voice_engine,
+                        eff_read,
+                        exc or type(exc).__name__,
+                    )
+                    if retry_delay_sec > 0:
+                        time.sleep(retry_delay_sec)
+                    continue
+                logger.warning(
+                    "Remote T4 TTS (%s) timed out twice (read=%.0fs): %s",
+                    voice_engine,
+                    eff_read,
+                    exc or type(exc).__name__,
                 )
-                resp.raise_for_status()
-                output_wav.write_bytes(resp.content)
-                backend = resp.headers.get("X-DubForge-TTS-Backend", f"t4:{voice_engine}")
-                return output_wav, backend
-        finally:
-            if ref_fp is not None:
-                ref_fp.close()
+                raise RuntimeError(f"Remote T4 timeout ({eff_read:.0f}s): {exc or type(exc).__name__}") from exc
+            except Exception as exc:
+                logger.warning("Remote T4 TTS (%s) error: %s: %s", voice_engine, type(exc).__name__, exc)
+                raise
+
+        assert last_exc is not None
+        raise last_exc

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -333,8 +335,21 @@ def gate_1_stage5_dual_lang_translator(tmp: Path) -> None:
     assert qf_model == "gemini-3.1-flash-lite", (qf_model, seen_q_models)
     assert "gemini-3.8-flash" in seen_q_models and "gemini-3.1-flash-lite" in seen_q_models, seen_q_models
     assert "लव लेटर" in seen_q_prompts[0] and "पैन-इंडिया" in seen_q_prompts[0]
+    assert "PRESERVE EXACT POLARITY" in seen_q_prompts[0] and "8.5–9.0 aksharas/sec" in seen_q_prompts[0]
     assert out_ems.get("qf_1") == "playful" and out_ems.get("qf_3") == "authoritative", out_ems
     assert "ली" in qf_map["qf_2"] and "काम बढ़ा रहे हो" in qf_map["qf_2"], qf_map
+
+    # Semantic-first emotion weighting against raw loudness/centroid spikes on short/plea/sarcastic lines
+    t_short = np.linspace(0.0, 1.1, int(1.1 * sr16), endpoint=False, dtype=np.float32)
+    loud_high_centroid = (0.36 * (0.4 * np.sin(2.0 * np.pi * 230.0 * t_short) + 0.6 * np.sin(2.0 * np.pi * 1850.0 * t_short))).astype(np.float32)
+    em_play = infer_turn_emotion_from_audio(loud_high_centroid, sr16, source_text="ఇది లవ్ లెటరా?", target_text="लव लेटर है क्या", semantic_emotion="playful", baseline_rms_db=-16.0)
+    assert em_play["emotion"] == "playful", em_play
+    em_plea = infer_turn_emotion_from_audio(loud_high_centroid, sr16, source_text="యాక్సెప్ట్ చెయ్యండి ప్లీజ్ ఇంకెప్పుడూ పెట్టను", target_text="प्लीज़ मान जाइए अब कभी नहीं करूँगा", semantic_emotion="pleading", baseline_rms_db=-16.0)
+    assert em_plea["emotion"] == "pleading", em_plea
+    em_sarc = infer_turn_emotion_from_audio(loud_high_centroid, sr16, source_text="ఒక సామెత చెప్పనా", target_text="एक कहावत सुनिए", semantic_emotion="sarcastic", baseline_rms_db=-16.0)
+    assert em_sarc["emotion"] == "sarcastic", em_sarc
+    em_short_q = infer_turn_emotion_from_audio(loud_high_centroid, sr16, source_text="లీవ్ లెటర్?", target_text="लीव लेटर?", baseline_rms_db=-16.0)
+    assert em_short_q["emotion"] in ("surprised", "playful", "neutral"), em_short_q
 
     # Source-relative Akshara budget & non-destructive sentence preservation (Stage 6 atempo handles speed)
     fast_te_turn = [
@@ -478,21 +493,70 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
             ]
         }
         cloner = VoiceCloner(settings, mode="auto", remote_worker_url=worker_url, commercial_safe_only=True)
-        st6 = cloner.synthesize_stage6_turns(
-            stage1_stems=st1,
-            stage2_timeline=st2,
-            stage3_cast=st3,
-            stage5_payload=st5,
-            ckpt_dir=tmp / "ckpt2",
-            target_language="hi",
-            requested_engine="auto",
-            commercial_safe_only=True,
-        )
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf):
+            st6 = cloner.synthesize_stage6_turns(
+                stage1_stems=st1,
+                stage2_timeline=st2,
+                stage3_cast=st3,
+                stage5_payload=st5,
+                ckpt_dir=tmp / "ckpt2",
+                target_language="hi",
+                requested_engine="auto",
+                commercial_safe_only=True,
+            )
+        prog_out = stdout_buf.getvalue()
+        assert "[Stage 6] turn_001/3 (SPEAKER_00, indic_f5) sending..." in prog_out, prog_out
+        assert "done in " in prog_out and "(clip=" in prog_out, prog_out
         assert st6["resolved_route"]["engine"] == "indic_f5"
         assert len(st6["clips"]) == 3
         assert len(st6["voice_locks_by_speaker"]["SPEAKER_00"]) == 1, st6["voice_locks_by_speaker"]
         assert len(st6["voice_locks_by_speaker"]["SPEAKER_01"]) == 1, st6["voice_locks_by_speaker"]
         assert all(c["leading_silence_ms"] < 20.0 for c in st6["clips"]), st6["clips"]
+
+        # 2e. RemoteWorkerClient split timeout (15s connect, 120s warmup -> 90s steady) & transient timeout/502 retry
+        import httpx2 as _httpx2
+        from engine.core.remote_worker import RemoteWorkerClient
+
+        rw_calls: list[tuple[float, float]] = []
+        rw_attempt_n = 0
+
+        class _FakeRemoteHttpxClient:
+            def __init__(self, timeout=None, follow_redirects=True):
+                if timeout is not None:
+                    rw_calls.append((float(timeout.connect), float(timeout.read)))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                nonlocal rw_attempt_n
+                rw_attempt_n += 1
+                if rw_attempt_n == 1:
+                    raise _httpx2.ReadTimeout("Simulated IndicF5 cold warmup timeout")
+                if rw_attempt_n == 3:
+                    req = _httpx2.Request("POST", url)
+                    resp502 = _httpx2.Response(502, request=req, text="Bad Gateway transient")
+                    raise _httpx2.HTTPStatusError("502 Bad Gateway", request=req, response=resp502)
+
+                class _OkResp:
+                    content = mock_wav_bytes
+                    headers = {"X-DubForge-TTS-Backend": "t4:ai4bharat-indicf5"}
+                    def raise_for_status(self):
+                        return None
+                return _OkResp()
+
+        rwc = RemoteWorkerClient("https://mock-t4-retry.example")
+        out_rw = tmp / "rw_retry.wav"
+        with mock.patch("engine.core.remote_worker.httpx2.Client", side_effect=lambda **kw: _FakeRemoteHttpxClient(**kw)):
+            _, rw_bk1 = rwc.synthesize_emotional("नमस्ते", "hi", out_rw, retry_delay_sec=0.0)
+            _, rw_bk2 = rwc.synthesize_emotional("ठीक है", "hi", out_rw, retry_delay_sec=0.0)
+        assert rw_bk1 == "t4:ai4bharat-indicf5" and rw_bk2 == "t4:ai4bharat-indicf5"
+        assert rw_calls[0] == (15.0, 120.0) and rw_calls[1] == (15.0, 120.0), rw_calls
+        assert rw_calls[2] == (15.0, 90.0) and rw_calls[3] == (15.0, 90.0), rw_calls
         assert all(0.88 <= c["atempo_factor"] <= 1.18 for c in st6["clips"]), st6["clips"]
         assert all(e == "indicf5" for e in captured_engines), captured_engines
 
@@ -706,6 +770,30 @@ def gate_5_kaggle_2xt4_notebook() -> None:
         "Registered tunnel connection",
         "Tunnelstore request failed",
         'pinggy.start_tunnel(forwardto="127.0.0.1:8765")',
+        "resemble-perth",
+        "conformer",
+        "s3tokenizer",
+        "omegaconf",
+        "pyloudnorm",
+        "PyWavelets",
+        "x-transformers==1.42.11",
+        "einx",
+        "beartype",
+        "hyper-connections",
+        "ema-pytorch",
+        "cached-path",
+        "jieba",
+        "hydra-core",
+        "antlr4-python3-runtime",
+        "pydub",
+        "unidecode",
+        "loguru",
+        "diffusers==0.32.2",
+        "google.colab",
+        "env=os.environ.copy()",
+        "is_single_t4",
+        "torch.cuda.empty_cache()",
+        "[T4 {eng}] lang={lang_short} dur={out_dur:.1f}s elapsed={elapsed:.1f}s",
     ):
         assert req in full_src, f"Notebook missing required clause: {req}"
     for banned in ("cv2.ellipse", "_synthesize_cpu_lipsync_crops", "_articulate_mouth_crop", 'device_map="auto"', "device_map='auto'"):
