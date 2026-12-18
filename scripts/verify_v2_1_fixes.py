@@ -37,8 +37,8 @@ if str(REPO_ROOT) not in sys.path:
 from engine.config import DubForgeSettings  # noqa: E402
 from engine.core.asr_engine import (  # noqa: E402
     ASREngine,
-    _GeminiCinemaChunkResponse,
-    _GeminiCinemaLine,
+    _GeminiTranscriptOnlyLine,
+    _GeminiTranscriptOnlyResponse,
     enforce_singing_locks,
     merge_contiguous_dialogue_segments,
 )
@@ -353,7 +353,7 @@ def test_singing_lock_and_segment_merge_with_gemini(settings: DubForgeSettings, 
         duration_sec=dur,
         video_path="",
         dialogue_stem_path=str(dlg_wav),
-        metadata={"singing_windows": [[5.4, 8.6]]},
+        metadata={"singing_windows": [[5.4, 7.3]]},
     )
     db.upsert_chunk(chunk)
 
@@ -404,10 +404,10 @@ def test_singing_lock_and_segment_merge_with_gemini(settings: DubForgeSettings, 
             chunk_index=0,
             segment_index=3,
             speaker_label="SPEAKER_00",
-            start_sec=7.6,
-            end_sec=9.0,
-            chunk_start_sec=7.6,
-            chunk_end_sec=9.0,
+            start_sec=7.5,
+            end_sec=8.4,
+            chunk_start_sec=7.5,
+            chunk_end_sec=8.4,
             segment_type="dialogue",
             skip_dub=False,
         ),
@@ -415,12 +415,11 @@ def test_singing_lock_and_segment_merge_with_gemini(settings: DubForgeSettings, 
     db.replace_chunk_segments("j21", 0, segs)
 
     mock_gemini = SimpleNamespace(
-        parsed=_GeminiCinemaChunkResponse(
+        parsed=_GeminiTranscriptOnlyResponse(
             segments=[
-                _GeminiCinemaLine(
+                _GeminiTranscriptOnlyLine(
                     segment_id="s_frag1",
-                    source_text="Nenu vachanu",
-                    translated_text="मैं आ गया हूँ",
+                    source_text="నేను వచ్చాను",
                     detected_lang="te",
                     speaker_id="SPEAKER_00",
                     gender="male",
@@ -428,10 +427,9 @@ def test_singing_lock_and_segment_merge_with_gemini(settings: DubForgeSettings, 
                     emotion="tense",
                     intensity=0.75,
                 ),
-                _GeminiCinemaLine(
+                _GeminiTranscriptOnlyLine(
                     segment_id="s_frag2",
-                    source_text="ekkadiki vellavu?",
-                    translated_text="तुम कहाँ जा रहे हो?",
+                    source_text="ఎక్కడికి వెళ్ళావు?",
                     detected_lang="te",
                     speaker_id="SPEAKER_00",
                     gender="male",
@@ -440,10 +438,9 @@ def test_singing_lock_and_segment_merge_with_gemini(settings: DubForgeSettings, 
                     intensity=0.80,
                 ),
                 # Simulate Gemini accidentally returning dialogue for a YAMNet singing window!
-                _GeminiCinemaLine(
+                _GeminiTranscriptOnlyLine(
                     segment_id="s_ov_sing",
-                    source_text="O priya priya",
-                    translated_text="ओ प्रिया प्रिया",
+                    source_text="ఓ ప్రియా ప్రియా",
                     detected_lang="te",
                     speaker_id="SPEAKER_00",
                     gender="male",
@@ -451,11 +448,10 @@ def test_singing_lock_and_segment_merge_with_gemini(settings: DubForgeSettings, 
                     emotion="romantic",
                     intensity=0.60,
                 ),
-                # And Gemini explicitly flagging a song verse with is_singing=True
-                _GeminiCinemaLine(
+                # And Gemini explicitly flagging a song verse outside YAMNet range with is_singing=True
+                _GeminiTranscriptOnlyLine(
                     segment_id="s_gem_sing",
-                    source_text="La la la title song",
-                    translated_text="",
+                    source_text="",
                     detected_lang="te",
                     speaker_id="SPEAKER_00",
                     gender="male",
@@ -490,13 +486,15 @@ def test_singing_lock_and_segment_merge_with_gemini(settings: DubForgeSettings, 
     dlg_after = [s for s in final_segs if not s.skip_dub]
     locked_after = [s for s in final_segs if s.skip_dub]
     assert len(dlg_after) == 1, f"Expected <0.35s fragments to merge into 1 segment, got {len(dlg_after)}"
-    assert "मैं आ गया हूँ" in dlg_after[0].translated_text and "कहाँ जा रहे हो" in dlg_after[0].translated_text
+    # Stage 4 is strictly decoupled from target translation: verified source_text merges cleanly & translated_text stays empty until Stage 5
+    assert dlg_after[0].translated_text == "", dlg_after[0].translated_text
+    assert "నేను వచ్చాను" in dlg_after[0].source_text and "ఎక్కడికి వెళ్ళావు?" in dlg_after[0].source_text, dlg_after[0].source_text
     assert len(locked_after) == 2, f"Expected both singing intervals strictly locked, got {len(locked_after)}"
     for ls in locked_after:
         assert ls.skip_dub is True
         assert ls.lock_reason == "singing_detected"
         assert ls.translated_text == ""
-    print(f"      Merged dialogue='{dlg_after[0].translated_text}' | Singing intervals locked={len(locked_after)}")
+    print(f"      Merged Stage 4 source='{dlg_after[0].source_text}' | Singing intervals locked={len(locked_after)}")
 
 
 def test_shouting_male_gender_and_no_midword_clipping(settings: DubForgeSettings, tmp: Path) -> None:

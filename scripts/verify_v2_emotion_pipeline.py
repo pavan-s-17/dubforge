@@ -158,8 +158,10 @@ def test_neural_stem_separation(settings: DubForgeSettings, tmp: Path) -> None:
     dlg_segs = [s for s in res.segments if not s.skip_dub]
     locked_segs = [s for s in res.segments if s.skip_dub]
     assert len(dlg_segs) >= 1 and len(locked_segs) >= 1
-    # Verify +180ms speech-tail padding extended start before 0.6s (around ~0.42s) or end after raw VAD
-    assert dlg_segs[0].start_sec <= 0.55, f"Expected pre-speech padding on dialogue start, got {dlg_segs[0].start_sec}"
+    # Verify tight Stage 2 vocal onset snapping aligns within <=80ms of 0.6s speech start
+    assert abs(dlg_segs[0].start_sec - 0.60) <= 0.08, (
+        f"Expected tight Stage 2 onset alignment within <=80ms of 0.60s, got {dlg_segs[0].start_sec}"
+    )
 
 
 def test_formant_gender_and_emotion(settings: DubForgeSettings) -> None:

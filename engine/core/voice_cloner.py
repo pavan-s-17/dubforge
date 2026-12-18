@@ -296,6 +296,7 @@ def prepare_tts_text(text: str, target_lang: str, backend: str = "indic_f5") -> 
     """
     Prepare TTS synthesis text per backend:
     - Strips leaked [SPEAKER_XX], stage directions, and synthetic 'In ' prefixes.
+    - Transliterates stray Perso-Arabic characters for non-Urdu targets.
     - Keep clean cinema English loanwords intact for subtitles / Chatterbox / Edge-TTS.
     - Transliterate embedded Latin/English loanwords cleanly into target Indic script
       immediately before `indic_f5` / `indic_parler` inference.
@@ -303,6 +304,12 @@ def prepare_tts_text(text: str, target_lang: str, backend: str = "indic_f5") -> 
     clean = sanitize_dubbing_tts_text(text, target_lang)
     clean = re.sub(r"[\(\[]\s*(?:angry|shouting|sad|happy|surprised|pleading|sarcastic|tense|pause|sighs?)\s*[\)\]]", " ", clean, flags=re.IGNORECASE)
     clean = re.sub(r"\s+", " ", clean).strip()
+
+    short_lang = (target_lang or "hi").strip().lower()[:2]
+    if short_lang not in _NON_URDU_ARABIC_EXCLUDED and _PERSO_ARABIC_TTS_RE.search(clean):
+        cleaned = _cleanup_target_script_for_tts("", clean, short_lang)
+        if cleaned:
+            clean = cleaned
 
     b_low = (backend or "").strip().lower()
     if b_low not in ("indic_f5", "indicf5", "indicf5_actor_clone", "dubbing_artist_bank", "artist_bank", "indic_parler"):
@@ -642,7 +649,16 @@ _EDGE_TTS_VOICE_POOLS: dict[str, dict[str, str]] = {
 }
 
 _INDIC_SCRIPT_RE = re.compile(r"[\u0900-\u0D7F]")
+_PERSO_ARABIC_TTS_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+_NON_URDU_ARABIC_EXCLUDED = frozenset({"ur", "ks", "sd", "ar", "fa", "ps"})
 _ESPEAK_LANG_TAG_RE = re.compile(r"\([a-z]{2,3}(?:-[a-z]{2,4})?\)")
+
+
+def _cleanup_target_script_for_tts(source_text: str, text: str, target_language: str) -> str:
+    """Clean/transliterate stray non-target scripts (e.g. Perso-Arabic) before Indic TTS."""
+    from engine.core.translator import fallback_transliterate_to_target_script
+
+    return fallback_transliterate_to_target_script(source_text, text, target_language)
 
 
 def _contains_indic_script(text: str) -> bool:
@@ -1622,7 +1638,12 @@ class VoiceCloner:
         # Tier 3: Native Neural Indic Fallback via edge-tts (strictly blocked under commercial_safe_only=True!)
         if (samples is None or len(samples) == 0) and is_indic:
             if not eff_comm_safe:
-                edge_text = prepare_tts_text(raw_text, target_language, "edge_tts")
+                edge_input = raw_text
+                if short_tgt not in _NON_URDU_ARABIC_EXCLUDED and _PERSO_ARABIC_TTS_RE.search(edge_input):
+                    cleaned_edge = _cleanup_target_script_for_tts(segment.source_text or "", edge_input, target_language)
+                    if cleaned_edge:
+                        edge_input = cleaned_edge
+                edge_text = prepare_tts_text(edge_input, target_language, "edge_tts")
                 edge_res = self._synthesize_edge_tts_indic(
                     text=edge_text,
                     target_language=short_tgt,
@@ -1634,6 +1655,22 @@ class VoiceCloner:
                     pitch_offset_hz=edge_pitch_off,
                     rate_offset_pct=edge_rate_off,
                 )
+                if edge_res is None:
+                    # Target-script transliteration/cleanup retry BEFORE falling back to Kokoro (preserves 1-voice lock)
+                    retry_seed = _cleanup_target_script_for_tts(segment.source_text or "", raw_text, target_language)
+                    retry_text = prepare_tts_text(retry_seed or raw_text, target_language, "indic_f5")
+                    if retry_text and retry_text != edge_text:
+                        edge_res = self._synthesize_edge_tts_indic(
+                            text=retry_text,
+                            target_language=short_tgt,
+                            gender=eff_gender,
+                            emotion=segment.emotion,
+                            intensity=segment.intensity,
+                            out_dir=output_dir,
+                            seg_id=segment.id,
+                            pitch_offset_hz=edge_pitch_off,
+                            rate_offset_pct=edge_rate_off,
+                        )
                 if edge_res is not None:
                     samples, sr, voice_name = edge_res
                     engine_used = f"{VoiceClonerEngine.EDGE_TTS_NEURAL.value}:{voice_name}"

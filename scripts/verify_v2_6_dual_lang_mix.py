@@ -51,7 +51,7 @@ def _synth_tone_wav(path: Path, dur_sec: float, freq_hz: float, amp: float = 0.2
 
 def gate_1_stage5_dual_lang_translator(tmp: Path) -> None:
     print("[1/6] Testing Stage 5 CTC normalizer, Telugu->Hindi & Telugu->Kannada direct translation, register & hallucination guard...")
-    settings = DubForgeSettings(workspace_dir=tmp / "ws1")
+    settings = DubForgeSettings(workspace_dir=tmp / "ws1", db_path=tmp / "ws1" / "test.sqlite")
     settings.ensure_directories()
     tr = IsochronousTranslator(settings)
 
@@ -201,12 +201,56 @@ def gate_1_stage5_dual_lang_translator(tmp: Path) -> None:
         )
     assert st5_bad["gemini_rejected"] is True, st5_bad
     assert "जान ले लूँगा" not in st5_bad["turns"][0]["target_text"]
+
+    # 1e. Regression test: reject Perso-Arabic ('لیو لیٹر؟', 'میدیم!') on non-Urdu target_lang='hi' even for <=2 words
+    for bad_pa in ("لیو لیٹر؟", "میدیم!"):
+        ok_pa, _, r_pa = validate_stage5_translation(
+            source_text="లీవ్ లెటర్",
+            candidate_text=bad_pa,
+            source_language="te",
+            target_language="hi",
+            duration_sec=1.0,
+        )
+        assert not ok_pa and r_pa == "unexpected_perso_arabic_script:hi", (bad_pa, ok_pa, r_pa)
+    # Urdu target still permits Urdu Perso-Arabic script cleanly
+    ok_ur, _, _ = validate_stage5_translation(
+        source_text="leave letter",
+        candidate_text="لیو لیٹر؟",
+        source_language="en",
+        target_language="ur",
+        duration_sec=1.0,
+    )
+    assert ok_ur is True
+
+    perso_turns = [
+        {"turn_id": "turn_pa_1", "speaker_id": "SPEAKER_00", "start_s": 1.0, "end_s": 1.9, "source_text": "లీవ్ లెటర్", "words": []},
+        {"turn_id": "turn_pa_2", "speaker_id": "SPEAKER_01", "start_s": 2.2, "end_s": 2.9, "source_text": "మేడం", "words": []},
+    ]
+    def _mock_iso_perso(src_txt, *a, **kw):
+        out_txt = "لیو لیٹر؟" if "లీవ్" in src_txt else "میدیم!"
+        return out_txt, 6, 4, 0.8, "indictrans2-ct2-pivot-en"
+
+    with mock.patch.object(tr, "translate_text_isochronous", side_effect=_mock_iso_perso):
+        st5_pa = tr.translate_stage5_turns(
+            perso_turns,
+            source_language="te",
+            target_language="hi",
+            dialogue_wav_path=dlg_wav,
+            polish=False,
+            commercial_safe_only=True,
+        )
+    pa_re = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+    for t_out in st5_pa["turns"]:
+        assert not pa_re.search(t_out["target_text"]), f"Perso-Arabic leaked in HI output: {t_out}"
+        assert any(0x0900 <= ord(c) <= 0x097F for c in t_out["target_text"]), t_out
+    assert "लीव लेटर" in st5_pa["turns"][0]["target_text"], st5_pa["turns"][0]
+    assert "मैडम" in st5_pa["turns"][1]["target_text"], st5_pa["turns"][1]
     print("  [PASS] Stage 5 direct dual-language, register & anti-hallucination verified.")
 
 
 def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
     print("[2/6] Testing Stage 6 Smart TTS Router, Transliterator, <20ms Silence Strip & 1-Character Lock...")
-    settings = DubForgeSettings(workspace_dir=tmp / "ws2")
+    settings = DubForgeSettings(workspace_dir=tmp / "ws2", db_path=tmp / "ws2" / "test.sqlite")
     settings.ensure_directories()
 
     # 2a. Deterministic Routing Table
@@ -336,6 +380,41 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
         assert all(c["leading_silence_ms"] < 20.0 for c in st6["clips"]), st6["clips"]
         assert all(0.88 <= c["atempo_factor"] <= 1.18 for c in st6["clips"]), st6["clips"]
         assert all(e == "indicf5" for e in captured_engines), captured_engines
+
+        # 2e. Verify CPU edge_tts target-script cleanup/retry preserves 1-voice lock on 'لیو لیٹر؟' / 'میدیم!' (no Kokoro fallback)
+        edge_calls: list[str] = []
+        edge_clip = np.zeros(int(0.8 * 24000), dtype=np.float32)
+        edge_clip += (0.25 * np.sin(2 * np.pi * 210.0 * np.linspace(0.0, 0.8, len(edge_clip), endpoint=False, dtype=np.float32))).astype(np.float32)
+
+        def _fake_edge_tts(*, text, target_language, gender, **kw):
+            edge_calls.append(text)
+            if re.search(r"[\u0600-\u06FF]", text):
+                return None
+            v_id = "hi-IN-SwaraNeural" if gender == "female" else "hi-IN-MadhurNeural"
+            return edge_clip.copy(), 24000, v_id
+
+        cloner_edge = VoiceCloner(settings, mode="fast_cpu", commercial_safe_only=False)
+        st5_edge_pa = {
+            "turns": [
+                {"turn_id": "t_pa1", "speaker_id": "SPEAKER_00", "gender": "female", "age_band": "young_adult", "start_s": 0.4, "end_s": 1.3, "source_text": "లీవ్ లెటర్", "target_text": "لیو لیٹر؟", "emotion": "neutral", "intensity": 0.4, "rms_db": -18.0},
+                {"turn_id": "t_pa2", "speaker_id": "SPEAKER_01", "gender": "male", "age_band": "young_adult", "start_s": 1.6, "end_s": 2.3, "source_text": "మేడం", "target_text": "میدیم!", "emotion": "neutral", "intensity": 0.4, "rms_db": -18.0},
+            ]
+        }
+        with mock.patch.object(cloner_edge, "_synthesize_edge_tts_indic", side_effect=_fake_edge_tts):
+            st6_edge = cloner_edge.synthesize_stage6_turns(
+                stage1_stems=st1,
+                stage2_timeline=st2,
+                stage3_cast=st3,
+                stage5_payload=st5_edge_pa,
+                ckpt_dir=tmp / "ckpt2_edge",
+                target_language="hi",
+                requested_engine="fast_cpu",
+                commercial_safe_only=False,
+            )
+        assert len(edge_calls) == 2 and all(not re.search(r"[\u0600-\u06FF]", txt) for txt in edge_calls), edge_calls
+        assert st6_edge["voice_locks_by_speaker"]["SPEAKER_00"] == ["edge:hi-IN-SwaraNeural:SPEAKER_00:+0Hz"]
+        assert st6_edge["voice_locks_by_speaker"]["SPEAKER_01"] == ["edge:hi-IN-MadhurNeural:SPEAKER_01:+2Hz"]
+        assert all("kokoro" not in c["engine"] for c in st6_edge["clips"]), st6_edge["clips"]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -522,7 +601,11 @@ def gate_6_fastapi_studio_endpoints(tmp: Path) -> None:
     from fastapi.testclient import TestClient
     from engine.main import create_app
 
-    settings = DubForgeSettings(workspace_dir=tmp / "ws6")
+    # Verify automatic db_path derivation + explicit temp db_path isolation
+    derived = DubForgeSettings(workspace_dir=tmp / "ws6_derived")
+    assert derived.db_path == (tmp / "ws6_derived" / "dubforge.sqlite"), derived.db_path
+
+    settings = DubForgeSettings(workspace_dir=tmp / "ws6", db_path=tmp / "ws6" / "test.sqlite")
     settings.ensure_directories()
     app = create_app(settings)
     with TestClient(app) as client:

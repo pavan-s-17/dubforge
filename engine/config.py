@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -72,6 +72,17 @@ class DubForgeSettings(BaseSettings):
 
     # Optional free GPU bridge (Google Colab / Kaggle T4) for Milestone 4 lip-sync
     remote_worker_url: str | None = None
+
+    @model_validator(mode="after")
+    def _derive_db_path_from_workspace(self) -> "DubForgeSettings":
+        """Derive default db_path inside workspace_dir unless explicitly overridden."""
+        if "db_path" not in self.model_fields_set:
+            env_db = os.environ.get("DUBFORGE_DB_PATH")
+            if env_db:
+                self.db_path = Path(env_db)
+            else:
+                self.db_path = self.workspace_dir / "dubforge.sqlite"
+        return self
 
     def ensure_directories(self) -> None:
         """Create required runtime directories safely."""

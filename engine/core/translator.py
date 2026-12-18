@@ -417,6 +417,226 @@ _TARGET_SCRIPT_RE: dict[str, re.Pattern[str]] = {
     "zh": re.compile(r"[\u4E00-\u9FFF]"),
 }
 
+_PERSO_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+_ARABIC_TARGET_LANGS: frozenset[str] = frozenset({"ur", "ks", "sd", "ar", "fa", "ps"})
+
+_CINEMA_SOURCE_TO_TARGET_PHRASES: dict[str, tuple[tuple[str, str], ...]] = {
+    "hi": (
+        ("లీవ్ లెటర్", "लीव लेटर"),
+        ("ఈలీవ లెటర్", "लीव लेटर"),
+        ("ఈవ్ లెటర్", "लीव लेटर"),
+        ("لیو لیٹر", "लीव लेटर"),
+        ("leave letter", "लीव लेटर"),
+        ("లవ్ లెటరా", "लव लेटर"),
+        ("లవ్ లెటర్", "लव लेटर"),
+        ("لو لیٹر", "लव लेटर"),
+        ("love letter", "लव लेटर"),
+        ("మేడం", "मैडम"),
+        ("మనడం", "मैडम"),
+        ("میدیم", "मैडम"),
+        ("میڈم", "मैडम"),
+        ("madam", "मैडम"),
+        ("సార్", "सर"),
+        ("సర్", "सर"),
+        ("سر", "सर"),
+        ("sir", "सर"),
+        ("ప్రాబ్లం", "प्रॉब्लम"),
+        ("پرابلم", "प्रॉब्लम"),
+        ("problem", "प्रॉब्लम"),
+        ("కేసు", "केस"),
+        ("case", "केस"),
+        ("మిస్టర్", "मिस्टर"),
+        ("mister", "मिस्टर"),
+        ("ప్లీజ్", "प्लीज़"),
+        ("please", "प्लीज़"),
+        ("సారీ", "सॉरी"),
+        ("sorry", "सॉरी"),
+        ("ఓకే", "ओके"),
+        ("okay", "ओके"),
+        ("థ్యాంక్స్", "थैंक्स"),
+        ("thanks", "थैंक्स"),
+    ),
+    "kn": (
+        ("లీవ్ లెటర్", "ಲೀವ್ ಲೆಟರ್"),
+        ("ఈలీవ లెటర్", "ಲೀವ್ ಲೆಟರ್"),
+        ("ఈవ్ లెటర్", "ಲೀವ್ ಲೆಟರ್"),
+        ("لیو لیٹر", "ಲೀವ್ ಲೆಟರ್"),
+        ("leave letter", "ಲೀವ್ ಲೆಟರ್"),
+        ("లవ్ లెటరా", "ಲವ್ ಲೆಟರಾ"),
+        ("లవ్ లెటర్", "ಲವ್ ಲೆಟರ್"),
+        ("لو لیٹر", "ಲವ್ ಲೆಟರ್"),
+        ("love letter", "ಲವ್ ಲೆಟರ್"),
+        ("మేడం", "ಮೇಡಂ"),
+        ("మనడం", "ಮೇಡಂ"),
+        ("میدیم", "ಮೇಡಂ"),
+        ("میڈم", "ಮೇಡಂ"),
+        ("madam", "ಮೇಡಂ"),
+        ("సార్", "ಸರ್"),
+        ("సర్", "ಸರ್"),
+        ("سر", "ಸರ್"),
+        ("sir", "ಸರ್"),
+        ("ప్రాబ్లం", "ಪ್ರಾಬ್ಲಮ್"),
+        ("پرابلم", "ಪ್ರಾಬ್ಲಮ್"),
+        ("problem", "ಪ್ರಾಬ್ಲಮ್"),
+        ("కేసు", "ಕೇಸ್"),
+        ("case", "ಕೇಸ್"),
+        ("మిస్టర్", "ಮಿಸ್ಟರ್"),
+        ("mister", "ಮಿಸ್ಟರ್"),
+        ("ప్లీజ్", "ಪ್ಲೀಸ್"),
+        ("please", "ಪ್ಲೀಸ್"),
+        ("సారీ", "ಸಾರಿ"),
+        ("sorry", "ಸಾರಿ"),
+        ("ఓకే", "ಓಕೆ"),
+        ("okay", "ಓಕೆ"),
+    ),
+}
+
+_PERSO_ARABIC_TO_DEVA_CHAR: dict[str, str] = {
+    "ا": "अ", "آ": "आ", "ب": "ब", "پ": "प", "ت": "त", "ٹ": "ट", "ث": "स",
+    "ج": "ज", "چ": "च", "ح": "ह", "خ": "ख", "د": "द", "ڈ": "ड", "ذ": "ज़",
+    "ر": "र", "ڑ": "ड़", "ز": "ज़", "ژ": "झ़", "س": "स", "ش": "श", "ص": "स",
+    "ض": "ज़", "ط": "त", "ظ": "ज़", "ع": "अ", "غ": "ग़", "ف": "फ़", "ق": "क़",
+    "ک": "क", "گ": "ग", "ل": "ल", "م": "म", "ن": "न", "ں": "ं", "و": "व",
+    "ہ": "ह", "ھ": "ह", "ء": "", "ی": "य", "ے": "े", "؟": "?", "،": ",", "۔": "।",
+    "ُ": "ु", "ِ": "ि", "َ": "",
+}
+
+
+def _deva_to_indic_block(deva_text: str, target_language: str) -> str:
+    """Transpose Devanagari Unicode characters into compatible Brahmic Indic block cleanly."""
+    flores = normalize_lang_tag(target_language)
+    block = flores.split("_", 1)[-1] if "_" in flores else ""
+    offset = _SCRIPT_OFFSET_MAP.get(block, 0)
+    if offset == 0:
+        return deva_text
+    out: list[str] = []
+    for ch in deva_text:
+        cp = ord(ch)
+        if block == "Taml" and cp in _TAMIL_DEVA_FALLBACK:
+            cp = _TAMIL_DEVA_FALLBACK[cp]
+        if 0x0901 <= cp <= 0x0963:
+            out.append(chr(cp + offset))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _indic_to_target_indic_translit(text: str, target_language: str) -> str:
+    """Transpose any source Brahmic Indic text (0x0980..0x0D7F) to target script via Devanagari."""
+    tgt_flores = normalize_lang_tag(target_language)
+    tgt_block = tgt_flores.split("_", 1)[-1] if "_" in tgt_flores else ""
+    if tgt_block == "Deva":
+        tgt_off = 0
+    elif tgt_block in _SCRIPT_OFFSET_MAP:
+        tgt_off = _SCRIPT_OFFSET_MAP[tgt_block]
+    else:
+        return text
+
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        deva_cp: int | None = None
+        if 0x0901 <= cp <= 0x0963:
+            deva_cp = cp
+        else:
+            for src_off in _SCRIPT_OFFSET_MAP.values():
+                cand = cp - src_off
+                if 0x0901 <= cand <= 0x0963:
+                    deva_cp = cand
+                    break
+        if deva_cp is not None:
+            if tgt_block == "Taml" and deva_cp in _TAMIL_DEVA_FALLBACK:
+                deva_cp = _TAMIL_DEVA_FALLBACK[deva_cp]
+            out.append(chr(deva_cp + tgt_off))
+        elif 0x0964 <= cp <= 0x0965 or any(src_off + 0x0900 <= cp <= src_off + 0x097F for src_off in _SCRIPT_OFFSET_MAP.values()):
+            continue
+        else:
+            out.append(ch)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
+
+
+def fallback_transliterate_to_target_script(
+    source_text: str,
+    candidate_text: str,
+    target_language: str,
+) -> str:
+    """
+    Deterministic target-script cleanup/transliteration fallback for non-Urdu targets:
+    - Maps known cinema loanwords / Perso-Arabic leaks (e.g. 'لیو لیٹر؟', 'میدیم!') into clean
+      Devanagari/Kannada/etc. before synthesis or validation.
+    - Never leaves Perso-Arabic characters (\\u0600-\\u06FF) inside non-Urdu outputs.
+    """
+    tgt = (target_language or "hi").strip().lower()[:2]
+    clean_cand = sanitize_stage5_text(candidate_text, tgt)
+    clean_src = sanitize_stage5_text(source_text, tgt)
+    if tgt in _ARABIC_TARGET_LANGS:
+        return clean_cand or clean_src
+
+    trailing_punct = ""
+    punct_src = clean_cand or clean_src
+    if punct_src:
+        tail_ch = punct_src[-1]
+        if tail_ch in ("؟", "?"):
+            trailing_punct = "?"
+        elif tail_ch in ("!", "।", "."):
+            trailing_punct = tail_ch
+
+    # 1. Replace known cinema phrases on candidate and check source cue map
+    phrase_map = _CINEMA_SOURCE_TO_TARGET_PHRASES.get(tgt, ())
+    work = clean_cand
+    for k, v in phrase_map:
+        if k.isascii():
+            work = re.sub(rf"(?<![A-Za-z]){re.escape(k)}(?![A-Za-z])", v, work, flags=re.IGNORECASE)
+        else:
+            work = work.replace(k, v)
+
+    # Check if cleaned candidate still has Perso-Arabic or zero target script
+    tgt_pat = _TARGET_SCRIPT_RE.get(tgt)
+    has_perso = bool(_PERSO_ARABIC_RE.search(work))
+    has_tgt = bool(tgt_pat.search(work)) if tgt_pat is not None else bool(work)
+
+    if (has_perso or not has_tgt) and clean_src:
+        src_mapped = clean_src
+        matched_src_phrase = False
+        for k, v in phrase_map:
+            if (k.isascii() and re.search(rf"(?<![A-Za-z]){re.escape(k)}(?![A-Za-z])", src_mapped, flags=re.IGNORECASE)) or (not k.isascii() and k in src_mapped):
+                matched_src_phrase = True
+                src_mapped = (
+                    re.sub(rf"(?<![A-Za-z]){re.escape(k)}(?![A-Za-z])", v, src_mapped, flags=re.IGNORECASE)
+                    if k.isascii()
+                    else src_mapped.replace(k, v)
+                )
+        if matched_src_phrase:
+            if _PERSO_ARABIC_RE.search(src_mapped):
+                src_mapped = "".join(_PERSO_ARABIC_TO_DEVA_CHAR.get(ch, ch) for ch in src_mapped)
+            if tgt != "hi":
+                src_mapped = _deva_to_indic_block(src_mapped, tgt)
+            if trailing_punct and not src_mapped.endswith(("?", "!", "।", ".")):
+                src_mapped = f"{src_mapped}{trailing_punct}"
+            work = src_mapped
+            has_perso = bool(_PERSO_ARABIC_RE.search(work))
+            has_tgt = bool(tgt_pat.search(work)) if tgt_pat is not None else bool(work)
+
+    # 2. Phonetic character map for any remaining Perso-Arabic glyphs (e.g. "لیو لیٹر؟" -> Devanagari/target)
+    if _PERSO_ARABIC_RE.search(work):
+        mapped_chars = "".join(_PERSO_ARABIC_TO_DEVA_CHAR.get(ch, ch) for ch in work)
+        mapped_chars = _PERSO_ARABIC_RE.sub("", mapped_chars)
+        if tgt != "hi":
+            mapped_chars = _deva_to_indic_block(mapped_chars, tgt)
+        work = re.sub(r"\s+", " ", mapped_chars).strip()
+        if trailing_punct and work and not work.endswith(("?", "!", "।", ".")):
+            work = f"{work}{trailing_punct}"
+
+    # 3. Last resort: transliterate Indic source text directly into target Brahmic script cleanly
+    if (not work or (tgt_pat is not None and not tgt_pat.search(work))) and clean_src:
+        tr_src = _indic_to_target_indic_translit(clean_src, tgt)
+        if tr_src and (tgt_pat is None or tgt_pat.search(tr_src)):
+            work = tr_src
+            if trailing_punct and not work.endswith(("?", "!", "।", ".")):
+                work = f"{work}{trailing_punct}"
+
+    return re.sub(r"\s+", " ", work).strip()
+
 _SOURCE_FOREIGN_INDIC_RE: dict[str, re.Pattern[str]] = {
     k: pat
     for k, pat in _TARGET_SCRIPT_RE.items()
@@ -489,18 +709,22 @@ def validate_stage5_translation(
 
     tgt = (target_language or "en").strip().lower()[:2]
     src = (source_language or "auto").strip().lower()[:2]
+    # Strictly reject Perso-Arabic characters (\u0600-\u06FF) for ALL non-Urdu targets (even <=2-word loanwords)
+    if tgt not in _ARABIC_TARGET_LANGS and _PERSO_ARABIC_RE.search(clean):
+        return False, clean, f"unexpected_perso_arabic_script:{tgt}"
+
     tgt_pat = _TARGET_SCRIPT_RE.get(tgt)
     if tgt_pat is not None:
         tgt_chars = len(tgt_pat.findall(clean))
         alpha_chars = len(re.findall(r"[^\W\d_]", clean, flags=re.UNICODE))
-        # Ensure real target script output (unless very short pure English exclamation like "Okay!" / "Sorry!")
-        is_short_loan = len(clean.split()) <= 2 and len(clean) <= 14
-        if alpha_chars > 0 and tgt_chars == 0 and not is_short_loan:
-            return False, clean, f"missing_target_script:{tgt}"
         # Reject leaked untranslated source Indic characters (e.g. Telugu glyphs left in Hindi/Kannada)
         src_pat = _SOURCE_FOREIGN_INDIC_RE.get(src)
-        if src != tgt and src_pat is not None and len(src_pat.findall(clean)) >= 3:
+        if src != tgt and src_pat is not None and len(src_pat.findall(clean)) >= 2 and tgt_chars == 0:
             return False, clean, f"untranslated_source_script_leak:{src}"
+        # Ensure real target script output (unless very short ASCII English exclamation like "Okay!" / "Sorry!")
+        is_short_ascii_loan = clean.isascii() and len(clean.split()) <= 2 and len(clean) <= 14
+        if alpha_chars > 0 and tgt_chars == 0 and not is_short_ascii_loan:
+            return False, clean, f"missing_target_script:{tgt}"
 
     # Anti-hallucination guard against out-of-context thriller tropes & runaway generation
     src_low = (source_text or "").lower()
@@ -1556,14 +1780,26 @@ class IsochronousTranslator:
                 # Fall back strictly to grounded local model if non-local text drifted
                 if is_indic_pair and (self.settings.indictrans_indic_en_dir / "model.bin").exists() and (self.settings.indictrans_en_indic_dir / "model.bin").exists():
                     fb_txt, _, _, _, _ = self.translate_text_isochronous(s_text, src_turn_lang, tgt_lang, dur)
-                    clean_cand = sanitize_stage5_text(fb_txt, tgt_lang)
-                    backend = f"{backend}:validated-fallback({reject_reason})"
+                    ok_fb, clean_fb, _ = validate_stage5_translation(
+                        source_text=s_text,
+                        candidate_text=fb_txt,
+                        source_language=src_turn_lang,
+                        target_language=tgt_lang,
+                        duration_sec=dur,
+                    )
+                    if ok_fb and clean_fb:
+                        clean_cand = clean_fb
+                        backend = f"{backend}:validated-fallback({reject_reason})"
+                    else:
+                        clean_cand = fallback_transliterate_to_target_script(s_text, clean_fb or clean_cand, tgt_lang)
+                        backend = f"{backend}:translit-fallback({reject_reason})"
                 elif used_gemini:
                     # Reject drifted Gemini candidate rather than passing ungrounded text through
-                    clean_cand = sanitize_stage5_text(s_text, tgt_lang)
+                    clean_cand = fallback_transliterate_to_target_script(s_text, s_text, tgt_lang)
                     backend = f"{backend}:rejected({reject_reason})"
                 else:
-                    clean_cand = sanitize_stage5_text(cand_text or s_text, tgt_lang)
+                    clean_cand = fallback_transliterate_to_target_script(s_text, clean_cand, tgt_lang)
+                    backend = f"{backend}:translit-fallback({reject_reason})"
 
             draft_results.append({"turn": t, "cue": cue, "text": clean_cand, "backend": backend})
 
