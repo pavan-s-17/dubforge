@@ -174,7 +174,8 @@ def gate_1_stage5_dual_lang_translator(tmp: Path) -> None:
     assert st5_hi["direct_indic_to_indic"] is True
     assert not st5_hi["gemini_rejected"]
     assert all(0x0900 <= ord(ch) <= 0x097F or not ch.isalpha() for t in st5_hi["turns"] for ch in t["target_text"])
-    assert all(t["aksharas_per_sec"] <= 6.55 for t in st5_hi["turns"])
+    assert all(t["aksharas_per_sec"] <= 8.25 for t in st5_hi["turns"]), st5_hi["turns"]
+    assert "सबको बराबर न्याय" in st5_hi["turns"][1]["target_text"], st5_hi["turns"][1]
 
     with mock.patch.object(tr, "translate_direct_with_gemini", side_effect=fake_gemini_kn):
         st5_kn = tr.translate_stage5_turns(
@@ -187,7 +188,7 @@ def gate_1_stage5_dual_lang_translator(tmp: Path) -> None:
             gemini_api_key="AIzaDummyTestKeyForMock1234567890",
         )
     assert st5_kn["direct_indic_to_indic"] is True
-    assert all(t["language"] == "kn" and t["aksharas_per_sec"] <= 6.55 for t in st5_kn["turns"])
+    assert all(t["language"] == "kn" and t["aksharas_per_sec"] <= 8.25 for t in st5_kn["turns"]), st5_kn["turns"]
 
     with mock.patch.object(tr, "translate_direct_with_gemini", side_effect=fake_gemini_drifted):
         st5_bad = tr.translate_stage5_turns(
@@ -245,6 +246,120 @@ def gate_1_stage5_dual_lang_translator(tmp: Path) -> None:
         assert any(0x0900 <= ord(c) <= 0x097F for c in t_out["target_text"]), t_out
     assert "लीव लेटर" in st5_pa["turns"][0]["target_text"], st5_pa["turns"][0]
     assert "मैडम" in st5_pa["turns"][1]["target_text"], st5_pa["turns"][1]
+
+    # 1f. v2.6.1 Regression: Gemini >=35% quality failover (e.g. -> gemini-3.1-flash-lite),
+    #     native script loanword prompts, source-relative Akshara preservation (zero word deletion),
+    #     Kannada young-man->woman 'అండి' -> 'ರೀ'/'ಮೇಡಂ', and fused semantic+acoustic emotions.
+    from types import SimpleNamespace
+    from engine.settings_store import clear_exhausted_model_cooldowns
+
+    clear_exhausted_model_cooldowns()
+    seen_q_models: list[str] = []
+    seen_q_prompts: list[str] = []
+
+    class _FakeQualityFailoverClient:
+        def __init__(self, **kwargs):
+            self.models = self
+
+        def list(self):
+            return [
+                SimpleNamespace(name="models/gemini-3.1-flash-lite", supported_actions=["generateContent"]),
+            ]
+
+        def generate_content(self, **kwargs):
+            m = kwargs.get("model", "")
+            cfg = kwargs.get("config")
+            seen_q_models.append(m)
+            seen_q_prompts.append(str(getattr(cfg, "system_instruction", "") or ""))
+            if m in ("gemini-3.8-flash", "gemini-3.5-flash-lite"):
+                # Return HTTP 200 but 2/3 (67% >= 35%) fail Stage 5 script/hallucination validation!
+                return SimpleNamespace(
+                    text=json.dumps({
+                        "lines": [
+                            {"segment_id": "qf_1", "polished_text": "لیو لیٹر؟", "emotion": "playful"},
+                            {"segment_id": "qf_2", "polished_text": "अब तुम बच नहीं पाओगे जान ले लूँगा", "emotion": "angry"},
+                            {"segment_id": "qf_3", "polished_text": "मैडम सबको समान न्याय चाहिए", "emotion": "authoritative"},
+                        ]
+                    })
+                )
+            # Failover candidate gemini-3.1-flash-lite succeeds with clean Devanagari loanwords + emotions!
+            return SimpleNamespace(
+                text=json.dumps({
+                    "lines": [
+                        {"segment_id": "qf_1", "polished_text": "ये तो लव लेटर निकला!", "emotion": "playful"},
+                        {"segment_id": "qf_2", "polished_text": "तुम रोज़ लीव लेटर लिख कर मेरा काम बढ़ा रहे हो", "emotion": "angry"},
+                        {"segment_id": "qf_3", "polished_text": "मैडम इस देश में सबको बराबर न्याय मिलना चाहिए", "emotion": "authoritative"},
+                    ]
+                })
+            )
+
+    # Synthetic courtroom close-mic loud flat RMS vs dynamic high-centroid shouting
+    sr16 = 16000
+    t_flat = np.linspace(0.0, 2.0, int(2.0 * sr16), endpoint=False, dtype=np.float32)
+    flat_courtroom = (0.38 * np.sin(2.0 * np.pi * 145.0 * t_flat)).astype(np.float32)  # high constant RMS (-11dB) low centroid/span
+    em_court = infer_turn_emotion_from_audio(
+        flat_courtroom, sr16, source_text="సమన్యాయం ఉండాలి మేడం", baseline_rms_db=-12.0
+    )
+    assert em_court["emotion"] in ("authoritative", "sarcastic"), em_court
+
+    t_sh = np.linspace(0.0, 2.0, int(2.0 * sr16), endpoint=False, dtype=np.float32)
+    f_sweep = 185.0 + 75.0 * np.sin(2.0 * np.pi * 3.0 * t_sh)
+    amp_env = 0.08 + 0.55 * (0.5 + 0.5 * np.sin(2.0 * np.pi * 2.5 * t_sh))
+    shout_wave = (amp_env * (0.4 * np.sin(2.0 * np.pi * np.cumsum(f_sweep) / sr16) + 0.6 * np.sin(2.0 * np.pi * 1950.0 * t_sh))).astype(np.float32)
+    em_shout = infer_turn_emotion_from_audio(
+        shout_wave, sr16, source_text="ఆపు! ఏంటిది!", baseline_rms_db=-16.0
+    )
+    assert em_shout["emotion"] == "angry" and em_shout["intensity"] >= 0.75, em_shout
+
+    qf_turns = [
+        {"turn_id": "qf_1", "speaker_id": "SPEAKER_01", "start_s": 0.2, "end_s": 2.2, "source_text": "ఇది లవ్ లెటరా?", "words": []},
+        {"turn_id": "qf_2", "speaker_id": "SPEAKER_00", "start_s": 2.5, "end_s": 5.0, "source_text": "నువ్వు రోజుకో లీవ్ లెటర్ పెట్టి నాకు తలనొప్పి తెప్పిస్తున్నావు", "words": []},
+        {"turn_id": "qf_3", "speaker_id": "SPEAKER_02", "start_s": 5.2, "end_s": 8.0, "source_text": "సమన్యాయం ఉండాలి మేడం", "words": []},
+    ]
+    out_ems: dict[str, str] = {}
+    with mock.patch("google.genai.Client", side_effect=lambda **kw: _FakeQualityFailoverClient(**kw)):
+        qf_cues = [
+            {"segment_id": t["turn_id"], "source_text": t["source_text"], "duration_sec": t["end_s"] - t["start_s"]}
+            for t in qf_turns
+        ]
+        qf_map, qf_model = tr.translate_direct_with_gemini(
+            qf_cues,
+            source_language="te",
+            target_language="hi",
+            api_key="AIzaDummyQualityTestKey123456",
+            model="gemini-3.8-flash",
+            out_emotions=out_ems,
+        )
+    assert qf_model == "gemini-3.1-flash-lite", (qf_model, seen_q_models)
+    assert "gemini-3.8-flash" in seen_q_models and "gemini-3.1-flash-lite" in seen_q_models, seen_q_models
+    assert "लव लेटर" in seen_q_prompts[0] and "पैन-इंडिया" in seen_q_prompts[0]
+    assert out_ems.get("qf_1") == "playful" and out_ems.get("qf_3") == "authoritative", out_ems
+    assert "ली" in qf_map["qf_2"] and "काम बढ़ा रहे हो" in qf_map["qf_2"], qf_map
+
+    # Source-relative Akshara budget & non-destructive sentence preservation (Stage 6 atempo handles speed)
+    fast_te_turn = [
+        {"turn_id": "src_ak_1", "speaker_id": "SPEAKER_00", "start_s": 0.0, "end_s": 2.0, "source_text": "నువ్వు రోజుకో లీవ్ లెటర్ రాసి మా ప్రాణం తియ్యకురా", "words": []},
+    ]
+    long_clean_hi = "तुम हर दिन नई लीव लेटर लिखकर मेरा दिमाग मत खाओ यार"
+    with mock.patch.object(tr, "translate_direct_with_gemini", return_value=({"src_ak_1": long_clean_hi}, "gemini-3.1-flash-lite")):
+        st5_ak = tr.translate_stage5_turns(
+            fast_te_turn,
+            source_language="te",
+            target_language="hi",
+            dialogue_wav_path=dlg_wav,
+            polish=True,
+            commercial_safe_only=True,
+            gemini_api_key="AIzaDummyQualityTestKey123456",
+        )
+    ak_turn = st5_ak["turns"][0]
+    assert 6.8 <= ak_turn["target_ak_budget_per_sec"] <= 8.2, ak_turn
+    assert "दिमाग मत खाओ" in ak_turn["target_text"], f"Unexpected mid-sentence deletion: {ak_turn['target_text']}"
+
+    # Kannada 'అండి' honorific replacement without breaking mother kinship
+    kn_andi = colloquialize_kannada("ಏನಮ್ಮಾ, ಯಾಕೆ ಹಿಂಗೆ ನೋಡ್ತಿದ್ದೀಯಾ?", source_text="ఏమండీ, ఎందుకు అలా చూస్తున్నారు?")
+    assert "ಅಮ್ಮ" not in kn_andi and ("ರೀ" in kn_andi or "ಮೇಡಂ" in kn_andi), kn_andi
+    kn_mom = colloquialize_kannada("ನನ್ನ ಅಮ್ಮ ಇವತ್ತು ಮನೆಗೆ ಬಂದರು", source_text="మా అమ్మ ఈరోజు ఇంటికి వచ్చింది")
+    assert "ಅಮ್ಮ" in kn_mom, kn_mom
     print("  [PASS] Stage 5 direct dual-language, register & anti-hallucination verified.")
 
 
@@ -589,6 +704,8 @@ def gate_5_kaggle_2xt4_notebook() -> None:
         "musetalk_loaded",
         "status_code=503",
         "Registered tunnel connection",
+        "Tunnelstore request failed",
+        'pinggy.start_tunnel(forwardto="127.0.0.1:8765")',
     ):
         assert req in full_src, f"Notebook missing required clause: {req}"
     for banned in ("cv2.ellipse", "_synthesize_cpu_lipsync_crops", "_articulate_mouth_crop", 'device_map="auto"', "device_map='auto'"):
@@ -663,6 +780,44 @@ def gate_6_fastapi_studio_endpoints(tmp: Path) -> None:
         assert job["config"]["voice_mode"] == "auto"
         assert job["config"]["remote_worker_url"] == "https://demo-tunnel-xyz.trycloudflare.com"
         assert job["config"]["commercial_safe_only"] is True
+
+    # Verify engine.settings_store load_settings/save_settings compatibility aliases & audit_stage --worker-url helper
+    from engine.settings_store import load_settings, save_settings
+    from scripts.audit_stage import resolve_audit_worker_url_and_health
+
+    ws_alias = DubForgeSettings(workspace_dir=tmp / "ws_alias", db_path=tmp / "ws_alias" / "alias.sqlite")
+    save_settings(ws_alias, worker_url="https://alias-worker.run.pinggy.link/|")
+    loaded_alias = load_settings(ws_alias)
+    assert loaded_alias.remote_worker_url == "https://alias-worker.run.pinggy.link", loaded_alias
+
+    class _MockAuditHealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                body = json.dumps({"status": "ok", "cuda_available": True, "gpu_name": "Tesla T4", "indic_f5_loaded": True, "indic_parler_loaded": True, "chatterbox_loaded": False, "musetalk_loaded": False, "whisper_loaded": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        def log_message(self, *args):
+            return
+
+    httpd = HTTPServer(("127.0.0.1", 0), _MockAuditHealthHandler)
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        mock_url = f"http://127.0.0.1:{httpd.server_port}/|"
+        clean_u, eff_use, h_info = resolve_audit_worker_url_and_health(
+            ws_alias, mock_url, use_t4_worker=False, probe_health=True
+        )
+        assert clean_u == f"http://127.0.0.1:{httpd.server_port}", clean_u
+        assert eff_use is True
+        assert h_info is not None and h_info.get("indic_f5_loaded") is True, h_info
+        assert load_settings(ws_alias).remote_worker_url == clean_u
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
     print("  [PASS] FastAPI /api/settings, /settings/tts-route, URL sanitize & DNS hint verified.")
 
 

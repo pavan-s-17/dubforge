@@ -41,6 +41,18 @@ def clean_gemini_api_key(api_key: str | None) -> str:
     return (api_key or "").strip().strip('"').strip("'")
 
 
+def sanitize_worker_url(raw_url: str | None) -> str:
+    """Strip whitespace, quotes, trailing slashes '/', and accidental pipes '|' from worker URLs."""
+    if not raw_url:
+        return ""
+    cleaned = str(raw_url).strip().strip('"').strip("'").strip()
+    while cleaned and cleaned[-1] in "|/ \t\r\n":
+        cleaned = cleaned[:-1]
+    while cleaned and cleaned[0] in "| \t\r\n":
+        cleaned = cleaned[1:]
+    return cleaned.strip()
+
+
 def _err_meta(exc: Exception) -> tuple[int | None, str, str]:
     code = getattr(exc, "code", None)
     if code is None:
@@ -300,7 +312,7 @@ def load_runtime_settings(settings: DubForgeSettings) -> RuntimeAISettings:
             return RuntimeAISettings(remote_worker_url=settings.remote_worker_url or "")
 
     model = str(raw.get("gemini_model") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
-    remote_url = str(raw.get("remote_worker_url") or settings.remote_worker_url or "").strip()
+    remote_url = sanitize_worker_url(str(raw.get("remote_worker_url") or settings.remote_worker_url or ""))
     return RuntimeAISettings(
         gemini_api_key=clean_gemini_api_key(str(raw.get("gemini_api_key") or "")),
         ai_studio_polish=bool(raw.get("ai_studio_polish", False)),
@@ -338,7 +350,7 @@ def save_runtime_settings(
     if gemini_model is not None and gemini_model.strip():
         current.gemini_model = gemini_model.strip()
     if remote_worker_url is not None:
-        current.remote_worker_url = remote_worker_url.strip()
+        current.remote_worker_url = sanitize_worker_url(remote_worker_url)
     if use_vertexai is not None:
         current.use_vertexai = bool(use_vertexai)
     if commercial_safe_only is not None:
@@ -348,6 +360,35 @@ def save_runtime_settings(
     with _SETTINGS_LOCK:
         path.write_text(json.dumps(asdict(current), indent=2), encoding="utf-8")
     return current
+
+
+def load_settings(settings: DubForgeSettings | None = None) -> RuntimeAISettings:
+    """Compatibility alias for `load_runtime_settings` defaulting to standard DubForgeSettings."""
+    return load_runtime_settings(settings or DubForgeSettings())
+
+
+def save_settings(
+    settings: DubForgeSettings | None = None,
+    *,
+    gemini_api_key: str | None = None,
+    ai_studio_polish: bool | None = None,
+    gemini_model: str | None = None,
+    remote_worker_url: str | None = None,
+    worker_url: str | None = None,
+    use_vertexai: bool | None = None,
+    commercial_safe_only: bool | None = None,
+) -> RuntimeAISettings:
+    """Compatibility alias for `save_runtime_settings` supporting `worker_url` and optional settings."""
+    eff_worker = remote_worker_url if remote_worker_url is not None else worker_url
+    return save_runtime_settings(
+        settings or DubForgeSettings(),
+        gemini_api_key=gemini_api_key,
+        ai_studio_polish=ai_studio_polish,
+        gemini_model=gemini_model,
+        remote_worker_url=eff_worker,
+        use_vertexai=use_vertexai,
+        commercial_safe_only=commercial_safe_only,
+    )
 
 
 def create_gemini_client(
@@ -439,6 +480,7 @@ def _iter_failover_models(
     primary_model: str,
     *,
     skip_cooldown: bool = True,
+    excluded_models: Sequence[str] | set[str] | None = None,
 ):
     """
     Yield failover candidates in strict latency-first order, skipping depleted 429 cooldown models:
@@ -449,6 +491,8 @@ def _iter_failover_models(
     Never includes deprecated 2.x models in static fallbacks.
     """
     seen: set[str] = {primary_model}
+    if excluded_models:
+        seen.update(str(m).strip() for m in excluded_models if str(m).strip())
     for m in FALLBACK_FLASH_MODELS:
         if m not in seen and (not skip_cooldown or not _is_model_in_cooldown(m)):
             seen.add(m)
@@ -471,12 +515,21 @@ def _iter_failover_models(
             yield m
 
 
-def _select_failover_models(client: Any, primary_model: str) -> list[str]:
+def _select_failover_models(
+    client: Any,
+    primary_model: str,
+    *,
+    excluded_models: Sequence[str] | set[str] | None = None,
+) -> list[str]:
     """
     Return the ordered list of failover candidates (fast active `3.x` Flash/Lite models first,
     followed by live Flash/Lite and other live models from `list_gemini_models_from_client`).
     """
-    return list(_iter_failover_models(client, primary_model))
+    return list(_iter_failover_models(client, primary_model, excluded_models=excluded_models))
+
+
+iter_gemini_failover_models = _iter_failover_models
+select_gemini_failover_models = _select_failover_models
 
 
 def execute_gemini_with_fallback(
@@ -566,6 +619,7 @@ def execute_gemini_generation(
     retry_attempts: int | None = None,
     backoff_seconds: Sequence[float] = DEFAULT_RETRY_BACKOFFS,
     enable_model_failover: bool = True,
+    excluded_models: Sequence[str] | set[str] | None = None,
 ) -> tuple[_T, str, bool]:
     """
     Execute a `generate_content` call with:
@@ -630,7 +684,12 @@ def execute_gemini_generation(
                         break
 
         if enable_model_failover:
-            for fb_model in _iter_failover_models(client, primary_model, skip_cooldown=True):
+            for fb_model in _iter_failover_models(
+                client,
+                primary_model,
+                skip_cooldown=True,
+                excluded_models=excluded_models,
+            ):
                 try:
                     logger.warning(
                         "Gemini failover trying %s (primary=%s).",

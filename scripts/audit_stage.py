@@ -19,12 +19,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from engine.config import DubForgeSettings  # noqa: E402
+from engine.core.remote_worker import RemoteWorkerClient  # noqa: E402
 from engine.core.stage_checkpoints import (  # noqa: E402
     StageCheckpointManager,
     compute_video_hash,
     find_uncovered_speech_gaps,
     get_checkpoint_dir,
 )
+from engine.settings_store import load_settings, sanitize_worker_url, save_settings  # noqa: E402
 
 
 def _fmt_time(sec: float) -> str:
@@ -272,8 +274,49 @@ def _print_stage7_summary(st7: dict[str, Any]) -> None:
     )
 
 
+def resolve_audit_worker_url_and_health(
+    settings: DubForgeSettings,
+    worker_url: str | None,
+    use_t4_worker: bool,
+    *,
+    probe_health: bool = True,
+) -> tuple[str, bool, dict[str, Any] | None]:
+    """
+    Sanitize & persist `--worker-url` if provided, enable `--use-t4-worker` when URL is given,
+    and optionally probe live `<worker_url>/health` capabilities for Stage 6/7 audit visibility.
+    """
+    if worker_url is not None:
+        clean_url = sanitize_worker_url(worker_url)
+        if not clean_url:
+            raise ValueError("--worker-url was empty after sanitization.")
+        save_settings(settings, remote_worker_url=clean_url)
+        eff_use = True
+    else:
+        rt = load_settings(settings)
+        clean_url = sanitize_worker_url(rt.remote_worker_url or settings.remote_worker_url)
+        eff_use = bool(use_t4_worker)
+
+    health: dict[str, Any] | None = None
+    if probe_health and eff_use and clean_url:
+        try:
+            health = RemoteWorkerClient(clean_url).health_check()
+            print(
+                f"[T4 WORKER /health] url={clean_url} | status={health.get('status')} | "
+                f"cuda={health.get('cuda_available')} | gpu={health.get('gpu_name')} | "
+                f"indic_f5={health.get('indic_f5_loaded')} | "
+                f"indic_parler={health.get('indic_parler_loaded')} | "
+                f"chatterbox={health.get('chatterbox_loaded')} | "
+                f"musetalk={health.get('musetalk_loaded')} | "
+                f"whisper={health.get('whisper_loaded')}"
+            )
+        except Exception as exc:
+            print(f"[T4 WORKER /health] UNREACHABLE at {clean_url} ({exc}) — falling back locally.")
+            health = None
+    return clean_url, eff_use, health
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="DubForge v2.6 Stage-by-Stage Checkpoint Audit CLI")
+    parser = argparse.ArgumentParser(description="DubForge v2.6.1 Stage-by-Stage Checkpoint Audit CLI")
     parser.add_argument("--video", required=True, help="Path to source video/audio file")
     parser.add_argument("--source-lang", default="auto", help="ISO source language code (te, hi, kn, ta, en, ja, auto)")
     parser.add_argument("--target-lang", default="hi", help="Target dubbing language code (default: hi)")
@@ -295,12 +338,19 @@ def main() -> int:
     parser.add_argument("--voice-engine", default="auto", help="auto | indic_f5 | dubbing_artist_bank | indic_parler | chatterbox | fast_cpu")
     parser.add_argument("--polish", action=argparse.BooleanOptionalAction, default=True, help="Enable/disable AI Studio Stage 5 polish")
     parser.add_argument("--use-t4-worker", action="store_true", help="Route Whisper/TTS to saved T4 Worker URL if healthy")
+    parser.add_argument("--worker-url", default=None, help="Kaggle/Colab T4 Worker HTTPS URL (sanitized, persisted, and activates --use-t4-worker)")
     parser.add_argument("--verify-with-gemini", action="store_true", help="Run grounded Gemini transcription-only cross-check")
     parser.add_argument("--commercial-safe-only", action="store_true", default=None, help="Enforce commercial_safe_only voice/model filter")
     args = parser.parse_args()
 
     settings = DubForgeSettings()
     settings.ensure_directories()
+    eff_worker_url, eff_use_t4, live_worker_health = resolve_audit_worker_url_and_health(
+        settings,
+        args.worker_url,
+        args.use_t4_worker,
+        probe_health=(args.stop_after_stage in (6, 7)),
+    )
     video_path = Path(args.video).resolve()
     vhash = compute_video_hash(video_path)
     ckpt_dir = get_checkpoint_dir(settings, video_path, vhash)
@@ -345,7 +395,7 @@ def main() -> int:
             target_language=args.target_lang,
             commercial_safe_only=args.commercial_safe_only,
             asr_mode=args.asr_mode,
-            use_t4_worker=args.use_t4_worker,
+            use_t4_worker=eff_use_t4,
             force=force_s3,
             force_stage4=force_s4,
             force_stage2=force_s2,
@@ -361,7 +411,7 @@ def main() -> int:
             ckpt_dir=ckpt_dir,
             source_language=args.source_lang,
             asr_mode=args.asr_mode,
-            use_t4_worker=args.use_t4_worker,
+            use_t4_worker=eff_use_t4,
             verify_with_gemini=args.verify_with_gemini,
             force=force_s4,
             force_stage2=force_s2,
@@ -380,7 +430,7 @@ def main() -> int:
             commercial_safe_only=args.commercial_safe_only,
             ckpt_dir=ckpt_dir,
             asr_mode=args.asr_mode,
-            use_t4_worker=args.use_t4_worker,
+            use_t4_worker=eff_use_t4,
             force=force_s5,
             force_stage3=force_s3,
             force_stage4=force_s4,
@@ -399,7 +449,9 @@ def main() -> int:
             voice_engine=args.voice_engine,
             polish=bool(args.polish),
             commercial_safe_only=args.commercial_safe_only,
-            use_t4_worker=args.use_t4_worker,
+            use_t4_worker=eff_use_t4,
+            remote_worker_url=eff_worker_url or None,
+            worker_health=live_worker_health,
             ckpt_dir=ckpt_dir,
             asr_mode=args.asr_mode,
             force=force_s6,
@@ -421,7 +473,9 @@ def main() -> int:
         voice_engine=args.voice_engine,
         polish=bool(args.polish),
         commercial_safe_only=args.commercial_safe_only,
-        use_t4_worker=args.use_t4_worker,
+        use_t4_worker=eff_use_t4,
+        remote_worker_url=eff_worker_url or None,
+        worker_health=live_worker_health,
         ckpt_dir=ckpt_dir,
         asr_mode=args.asr_mode,
         force=force_s7,

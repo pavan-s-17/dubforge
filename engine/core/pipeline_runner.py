@@ -67,6 +67,7 @@ class RollingPipelineRunner:
         self.asr = ASREngine(settings)
         self.translator = IsochronousTranslator(settings)
         self.actor_bank = ActorVoiceBank(settings)
+        self._cloner_cache: dict[tuple[str, str, str, bool], VoiceCloner] = {}
 
     def _casting_mode_for_job(self, job_config: dict[str, Any]) -> str:
         mode = str(job_config.get("voice_mode") or self.settings.default_voice_mode)
@@ -78,18 +79,25 @@ class RollingPipelineRunner:
     def _cloner_for_job(self, job_config: dict[str, Any]) -> VoiceCloner:
         mode = str(job_config.get("voice_mode") or self.settings.default_voice_mode)
         worker_url = job_config.get("remote_worker_url") or self.settings.remote_worker_url
+        casting_mode = self._casting_mode_for_job(job_config)
         comm_safe = bool(
             job_config["commercial_safe_only"]
             if "commercial_safe_only" in job_config and job_config["commercial_safe_only"] is not None
             else load_runtime_settings(self.settings).commercial_safe_only
         )
-        return VoiceCloner(
+        cache_key = (mode, str(worker_url or ""), casting_mode, comm_safe)
+        cached = self._cloner_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        cloner = VoiceCloner(
             self.settings,
             mode=mode,
             remote_worker_url=worker_url,
-            casting_mode=self._casting_mode_for_job(job_config),
+            casting_mode=casting_mode,
             commercial_safe_only=comm_safe,
         )
+        self._cloner_cache[cache_key] = cloner
+        return cloner
 
     def _compositor_for_job(self, job_config: dict[str, Any]) -> LipSyncCompositor:
         mode_raw = str(job_config.get("lipsync_mode") or self.settings.default_lipsync_mode)

@@ -574,6 +574,29 @@ def measure_leading_silence_ms(
     return round((int(active[0]) / float(sample_rate)) * 1000.0, 2)
 
 
+def _trim_pcm_silence_fast(
+    samples: np.ndarray,
+    sr: int,
+    *,
+    threshold_db: float = -40.0,
+) -> tuple[np.ndarray, float]:
+    """In-memory leading/trailing silence removal guaranteeing <20 ms leading lag without spawning FFmpeg."""
+    mono = to_mono(np.asarray(samples, dtype=np.float32))
+    if mono.size == 0 or sr <= 0:
+        return mono, 0.0
+    thr = float(10.0 ** (threshold_db / 20.0))
+    act = np.flatnonzero(np.abs(mono) >= thr)
+    if act.size == 0:
+        return mono, measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
+    start_samp = max(0, int(act[0]) - int(0.002 * sr))
+    end_samp = min(mono.size, int(act[-1]) + int(0.015 * sr))
+    trimmed = mono[start_samp:end_samp].copy()
+    fade_n = min(int(0.003 * sr), trimmed.size // 4)
+    if fade_n > 0:
+        trimmed[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+    return trimmed, measure_leading_silence_ms(trimmed, sr, threshold_db=threshold_db)
+
+
 def strip_leading_trailing_silence(
     ffmpeg_bin: str,
     in_wav: Path,
@@ -777,6 +800,27 @@ def build_atempo_filter_chain(factor: float) -> str:
     return f"atempo={clamped:.4f}"
 
 
+_EBUR128_CACHE: dict[tuple[str, int, int], tuple[float, float, float]] = {}
+
+
+def _parse_ebur128_stderr(stderr: str) -> tuple[float, float, float] | None:
+    """Parse EBU R128 Summary (I LUFS, LRA LU, Peak dBFS) from FFmpeg stderr."""
+    if not stderr:
+        return None
+    idx_sum = stderr.rfind("Summary:")
+    tail = stderr[idx_sum:] if idx_sum >= 0 else stderr[-1200:]
+    m_i = re.search(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", tail)
+    m_lra = re.search(r"LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", tail)
+    m_tp = re.search(r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", tail)
+    if m_i and m_lra:
+        return (
+            float(m_i.group(1)),
+            max(0.0, float(m_lra.group(1))),
+            float(m_tp.group(1)) if m_tp else -1.5,
+        )
+    return None
+
+
 def measure_ebur128_stats(ffmpeg_bin: str, media_path: Path) -> tuple[float, float, float]:
     """
     Measure (integrated_lufs, lra_lu, true_peak_dbfs) using FFmpeg EBU R128 `ebur128` filter.
@@ -784,6 +828,14 @@ def measure_ebur128_stats(ffmpeg_bin: str, media_path: Path) -> tuple[float, flo
     """
     if not media_path.exists():
         return -18.0, 5.0, -3.0
+    try:
+        st = media_path.stat()
+        cache_key = (str(media_path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _EBUR128_CACHE:
+        return _EBUR128_CACHE[cache_key]
+
     try:
         res = run_media_cmd(
             [
@@ -798,19 +850,13 @@ def measure_ebur128_stats(ffmpeg_bin: str, media_path: Path) -> tuple[float, flo
                 "-",
             ]
         )
-        stderr = res.stderr or ""
-        # Extract the final Summary block printed at EOF
-        idx_sum = stderr.rfind("Summary:")
-        tail = stderr[idx_sum:] if idx_sum >= 0 else stderr[-1200:]
-        m_i = re.search(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", tail)
-        m_lra = re.search(r"LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", tail)
-        m_tp = re.search(r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", tail)
-        if m_i and m_lra:
-            return (
-                float(m_i.group(1)),
-                max(0.0, float(m_lra.group(1))),
-                float(m_tp.group(1)) if m_tp else -1.5,
-            )
+        out_stats = _parse_ebur128_stderr(res.stderr or "")
+        if out_stats is not None:
+            if cache_key is not None:
+                if len(_EBUR128_CACHE) >= 64:
+                    _EBUR128_CACHE.clear()
+                _EBUR128_CACHE[cache_key] = out_stats
+            return out_stats
     except Exception as exc:
         logger.debug("FFmpeg ebur128 fallback to PCM estimate (%s)", exc)
 
@@ -1709,13 +1755,8 @@ class VoiceCloner:
 
         # Strip leading & trailing silence BEFORE duration measurement (< 20 ms leading lag!)
         samples = self._apply_dynamic_rms_match(samples, target_rms_db=target_rms_db)
-        write_wav_pcm16(raw_wav, samples, sr)
-        _, lead_ms = strip_leading_trailing_silence(
-            self.settings.ffmpeg_bin, raw_wav, trimmed_wav, threshold_db=-40.0
-        )
-        t_pcm, t_sr = read_wav_float32(trimmed_wav)
-        samples = to_mono(t_pcm)
-        sr = t_sr
+        samples, lead_ms = _trim_pcm_silence_fast(samples, sr, threshold_db=-40.0)
+        write_wav_pcm16(trimmed_wav, samples, sr)
         raw_dur = len(samples) / float(max(1, sr))
 
         target_dur = max(0.25, segment.chunk_end_sec - segment.chunk_start_sec)
@@ -1890,11 +1931,23 @@ class VoiceCloner:
                     last_exc = RuntimeError(f"Empty edge-tts output on attempt {attempt_idx + 1}")
                 except Exception as exc:
                     last_exc = exc
+                    msg_l = str(exc).lower()
+                    if "getaddrinfo" in msg_l or "name or service not known" in msg_l:
+                        break
                 if attempt_idx < 2:
                     _time.sleep(backoff_s)
 
             if last_exc is not None or not mp3_path.exists() or mp3_path.stat().st_size < 256:
                 raise last_exc or RuntimeError("Edge-TTS failed after 3 attempts")
+
+            try:
+                import soundfile as sf  # type: ignore
+
+                pcm, sr = sf.read(str(mp3_path), dtype="float32")
+                if len(pcm) >= 64:
+                    return to_mono(pcm), int(sr), voice_name
+            except Exception:
+                pass
 
             run_media_cmd(
                 [
@@ -2230,7 +2283,8 @@ class VoiceCloner:
             bgm_duck_env = _compute_bgm_duck_envelope(ordered_segs, n_mix, sr, duck_db=3.25)
             mixed_pcm = np.clip(d_pad + (bgm_duck_env * m_pad) + s_pad, -0.98, 0.98).astype(np.float32)
             mixed_sr = sr
-            write_wav_pcm16(ducked_wav, mixed_pcm, mixed_sr)
+            if not (chunk.audio_path and Path(chunk.audio_path).exists()):
+                write_wav_pcm16(ducked_wav, mixed_pcm, mixed_sr)
         else:
             use_loudnorm = chunk.duration_sec >= 2.0
             cmd = build_sidechain_duck_command(
@@ -2273,20 +2327,18 @@ class VoiceCloner:
                     cur_i, cur_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, pre_master_wav)
                     work_bus = final_bus.copy()
 
-                    # Tighten excessive dynamic range expansion before final integrated loudness match
+                    # Tighten excessive dynamic range expansion + measure post-comp EBU R128 in one FFmpeg pass
                     if orig_lra >= 0.3 and cur_lra > (orig_lra + 0.55):
                         comp_wav = mix_dir / f"chunk_{chunk.chunk_index:04d}_comp.wav"
-                        run_media_cmd(
+                        comp_res = run_media_cmd(
                             [
                                 self.settings.ffmpeg_bin,
                                 "-y",
                                 "-nostdin",
-                                "-v",
-                                "error",
                                 "-i",
                                 str(pre_master_wav),
                                 "-af",
-                                f"acompressor=threshold=-24dB:ratio=1.8:attack=25:release=250:makeup=1,alimiter=limit=0.95",
+                                "acompressor=threshold=-24dB:ratio=1.8:attack=25:release=250:makeup=1,alimiter=limit=0.95,ebur128=framelog=quiet",
                                 "-acodec",
                                 "pcm_s16le",
                                 "-ar",
@@ -2298,9 +2350,14 @@ class VoiceCloner:
                         )
                         work_pcm, _ = read_wav_float32(comp_wav)
                         work_bus = work_pcm[:, :2] if work_pcm.shape[1] >= 2 else np.repeat(work_pcm, 2, axis=1)
-                        cur_i, cur_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, comp_wav)
+                        parsed_stats = _parse_ebur128_stderr(comp_res.stderr or "")
+                        if parsed_stats is not None:
+                            cur_i, cur_lra, _ = parsed_stats
+                        else:
+                            cur_i, cur_lra, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, comp_wav)
                         comp_wav.unlink(missing_ok=True)
 
+                    soft_clipped = False
                     delta_db = float(np.clip(orig_i - cur_i, -9.0, 9.0))
                     if abs(delta_db) > 0.15:
                         gain_lin = float(10.0 ** (delta_db / 20.0))
@@ -2310,18 +2367,20 @@ class VoiceCloner:
                         work_bus[:n_g] = work_bus[:n_g] * seg_scale
                         max_pk = float(np.max(np.abs(work_bus))) if work_bus.size else 0.0
                         if max_pk > 0.95:
+                            soft_clipped = True
                             work_bus = np.tanh(work_bus * (0.95 / max_pk) * 1.12) * 0.95
 
                     write_wav_pcm16(master_wav, np.clip(work_bus, -0.98, 0.98), mixed_sr)
-                    # Second micro-verification pass if soft limiting shaved >0.35 LU
-                    fin_i, _, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, master_wav)
-                    rem_db = float(np.clip(orig_i - fin_i, -4.0, 4.0))
-                    if abs(rem_db) > 0.35:
-                        rem_gain = float(10.0 ** (rem_db / 20.0))
-                        n_g = min(work_bus.shape[0], orig_weight.shape[0])
-                        seg_scale2 = orig_weight[:n_g] + (1.0 - orig_weight[:n_g]) * rem_gain
-                        work_bus[:n_g] = np.clip(work_bus[:n_g] * seg_scale2, -0.97, 0.97)
-                        write_wav_pcm16(master_wav, work_bus, mixed_sr)
+                    # Second micro-verification pass only needed if soft limiting compressed dynamic headroom
+                    if soft_clipped:
+                        fin_i, _, _ = measure_ebur128_stats(self.settings.ffmpeg_bin, master_wav)
+                        rem_db = float(np.clip(orig_i - fin_i, -4.0, 4.0))
+                        if abs(rem_db) > 0.35:
+                            rem_gain = float(10.0 ** (rem_db / 20.0))
+                            n_g = min(work_bus.shape[0], orig_weight.shape[0])
+                            seg_scale2 = orig_weight[:n_g] + (1.0 - orig_weight[:n_g]) * rem_gain
+                            work_bus[:n_g] = np.clip(work_bus[:n_g] * seg_scale2, -0.97, 0.97)
+                            write_wav_pcm16(master_wav, work_bus, mixed_sr)
                 except Exception as exc:
                     logger.debug("EBU R128 broadcast calibration skipped (%s)", exc)
                     write_wav_pcm16(master_wav, np.clip(final_bus, -0.98, 0.98), mixed_sr)
@@ -2392,6 +2451,14 @@ class VoiceCloner:
         speaker_map = {s.speaker_label: s for s in speakers}
         spk = speaker_map.get(segment.speaker_label) or (speakers[0] if speakers else None)
 
+        ordered = sorted(all_chunk_segments, key=lambda s: s.chunk_start_sec)
+        allowed_end: float | None = None
+        for idx, s in enumerate(ordered):
+            if s.id == segment.id:
+                next_s = ordered[idx + 1].chunk_start_sec - 0.08 if idx + 1 < len(ordered) else (chunk.duration_sec or s.chunk_end_sec + 0.25)
+                allowed_end = max(s.chunk_end_sec, min(next_s, s.chunk_end_sec + 0.25))
+                break
+
         res = self.synthesize_segment(
             segment=segment,
             speaker=spk,
@@ -2399,6 +2466,7 @@ class VoiceCloner:
             output_dir=tts_dir,
             dialogue_wav_path=Path(chunk.dialogue_stem_path) if chunk.dialogue_stem_path else None,
             cinema_reverb=not chunk.bypass_stem_sep,
+            allowed_overflow_end_sec=allowed_end,
         )
         segment.tts_audio_path = str(res.tts_wav_path)
         segment.atempo_factor = res.atempo_factor

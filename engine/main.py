@@ -29,6 +29,7 @@ from engine.settings_store import (
     clean_gemini_api_key,
     fetch_live_gemini_models,
     load_runtime_settings,
+    sanitize_worker_url,
     save_runtime_settings,
     verify_gemini_api_key,
 )
@@ -41,18 +42,6 @@ def sanitize_local_path(raw_path: str | None) -> str:
     if not raw_path:
         return ""
     return raw_path.strip().strip('"').strip("'").strip()
-
-
-def sanitize_worker_url(raw_url: str | None) -> str:
-    """Strip whitespace, quotes, trailing slashes '/', and accidental pipes '|' from worker URLs."""
-    if not raw_url:
-        return ""
-    cleaned = raw_url.strip().strip('"').strip("'").strip()
-    while cleaned and cleaned[-1] in "|/ \t\r\n":
-        cleaned = cleaned[:-1]
-    while cleaned and cleaned[0] in "| \t\r\n":
-        cleaned = cleaned[1:]
-    return cleaned.strip()
 
 
 # ----------------------------------------------------------------------
