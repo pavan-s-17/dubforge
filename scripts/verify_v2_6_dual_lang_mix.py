@@ -719,9 +719,9 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
             )
         assert "hard-clipped" not in cap_ok.getvalue(), cap_ok.getvalue()
 
-    # 2g. v2.6.5 INF5Model.forward safety, speech-band anti-buzz, carrier extraction, >=15ms soft onset, >=0.97x atempo & emotion-matched same-actor refs
-    ext_ns: dict = {"np": np, "Path": Path, "tempfile": tempfile, "Optional": None, "sf": None, "inspect": inspect}
-    for fn_nm in ("_normalize_audio_to_float32", "detect_vocoder_buzz", "_trim_silence_preserve_onset", "_extract_carrier_second_utterance", "_call_indicf5_safe"):
+    # 2g. v2.6.6 Outer-edge trim guard, 1-word-only carrier, INF5Model.forward safety, speech-band anti-buzz & dynamic refs
+    ext_ns: dict = {"np": np, "Path": Path, "tempfile": tempfile, "Optional": None, "sf": None, "inspect": inspect, "re": re}
+    for fn_nm in ("_normalize_audio_to_float32", "detect_vocoder_buzz", "should_use_carrier_doubling", "_trim_silence_preserve_onset", "_extract_carrier_second_utterance", "_call_indicf5_safe"):
         fnode = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_nm)
         fsrc = ast.get_source_segment(worker_src_clean, fnode)
         assert fsrc, f"Missing {fn_nm} in t4_worker cell"
@@ -729,6 +729,46 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
     nb_buzz_fn = ext_ns["detect_vocoder_buzz"]
     nb_carrier_fn = ext_ns["_extract_carrier_second_utterance"]
     nb_call_f5_fn = ext_ns["_call_indicf5_safe"]
+    nb_use_carrier_fn = ext_ns["should_use_carrier_doubling"]
+
+    # v2.6.6 Carrier doubling applies strictly to 1-word utterances (not 2-word lines)
+    assert nb_use_carrier_fn("मैडम!") is True
+    assert nb_use_carrier_fn("ಮೇಡಂ!") is True
+    assert nb_use_carrier_fn("लीव लेटर?") is False
+    assert nb_use_carrier_fn("ಲವ್ ಲೆಟರಾ?") is False
+
+    # Soft-onset word (-30 dB opening + 80 ms pause + -10 dB main word) is preserved by outer-only trimmer
+    soft_w_head = np.zeros(int(0.18 * sr_t4), dtype=np.float32)
+    soft_word = (0.045 * np.sin(2.0 * np.pi * 200.0 * np.linspace(0.0, 0.24, int(0.24 * sr_t4), endpoint=False))).astype(np.float32)
+    mid_gap_80ms = np.zeros(int(0.08 * sr_t4), dtype=np.float32)
+    loud_word = (0.31 * np.sin(2.0 * np.pi * 190.0 * np.linspace(0.0, 0.55, int(0.55 * sr_t4), endpoint=False))).astype(np.float32)
+    soft_w_tail = np.zeros(int(0.18 * sr_t4), dtype=np.float32)
+    soft_phrase = np.concatenate([soft_w_head, soft_word, mid_gap_80ms, loud_word, soft_w_tail]).astype(np.float32)
+    kept_phrase, kept_lead = _trim_pcm_silence_fast(soft_phrase, sr_t4, threshold_db=-40.0, word_count=2)
+    assert len(kept_phrase) / float(sr_t4) >= 0.85, f"Soft-onset word clipped! dur={len(kept_phrase)/sr_t4:.3f}s"
+    assert float(np.sqrt(np.mean(kept_phrase[int(0.03 * sr_t4) : int(0.20 * sr_t4)] ** 2))) >= 0.015
+    assert kept_lead < 20.0
+
+    # Offline verification on real saved v2.6.5 checkpoint clips if present on disk
+    ckpt_v265 = ROOT / "workspace" / "checkpoints" / "672167048ea48cf7"
+    kn_006 = ckpt_v265 / "stage6_clips_kn" / "turn_006_t4_indicf5.wav"
+    if kn_006.exists():
+        k_pcm, k_sr = read_wav_float32(kn_006)
+        k_trim, _ = _trim_pcm_silence_fast(to_mono(k_pcm), k_sr, threshold_db=-40.0, word_count=4)
+        assert len(k_trim) / float(k_sr) >= 0.50, f"KN turn_006 over-trimmed: {len(k_trim)/k_sr:.3f}s"
+        k_ff = tmp / "kn_006_ff.wav"
+        strip_leading_trailing_silence(settings.ffmpeg_bin, kn_006, k_ff, threshold_db=-40.0, word_count=4)
+        k_ff_pcm, k_ff_sr = read_wav_float32(k_ff)
+        assert len(to_mono(k_ff_pcm)) / float(k_ff_sr) >= 0.50
+    hi_009 = ckpt_v265 / "stage6_clips_hi" / "turn_009_t4_indicf5.wav"
+    if hi_009.exists():
+        h_pcm, h_sr = read_wav_float32(hi_009)
+        h_trim, _ = _trim_pcm_silence_fast(to_mono(h_pcm), h_sr, threshold_db=-40.0, word_count=6)
+        assert len(h_trim) / float(h_sr) >= 0.85, f"HI turn_009 over-trimmed: {len(h_trim)/h_sr:.3f}s"
+        h_ff = tmp / "hi_009_ff.wav"
+        strip_leading_trailing_silence(settings.ffmpeg_bin, hi_009, h_ff, threshold_db=-40.0, word_count=6)
+        h_ff_pcm, h_ff_sr = read_wav_float32(h_ff)
+        assert len(to_mono(h_ff_pcm)) / float(h_ff_sr) >= 0.85
 
     # v2.6.5 INF5Model nn.Module wrapper test: __call__(*args, **kwargs) must inspect .forward() and NOT pass cfg_strength/speed
     seen_f5_kwargs: list[dict] = []
@@ -1063,8 +1103,9 @@ def gate_5_kaggle_2xt4_notebook() -> None:
         "env=os.environ.copy()",
         "is_single_t4",
         "torch.cuda.empty_cache()",
-        "DubForge v2.6.5",
-        '"version": "2.6.5"',
+        "DubForge v2.6.6",
+        '"version": "2.6.6"',
+        "should_use_carrier_doubling",
         "_normalize_audio_to_float32",
         "detect_vocoder_buzz",
         "_extract_carrier_second_utterance",

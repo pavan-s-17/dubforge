@@ -712,30 +712,73 @@ def _trim_pcm_silence_fast(
     sr: int,
     *,
     threshold_db: float = -40.0,
+    word_count: int = 0,
 ) -> tuple[np.ndarray, float]:
     """
-    In-memory leading/trailing silence removal preserving 19 ms leading pre-roll
-    and 35 ms trailing release with 5 ms micro-fades so soft leading vowels stay intact
-    while guaranteeing <20 ms leading lag.
+    Strictly outer-edge-only leading/trailing silence removal using 10 ms frame RMS,
+    adaptive <= -38 dBFS floor (min(-40.0, peak_db - 32.0)), 25 ms leading pre-roll
+    (clamped to 19 ms when needed to keep lead_sil < 20 ms), 50 ms trailing release,
+    smooth 6 ms cosine fades, and an anti-chop trim-safety fallback.
     """
     mono = to_mono(np.asarray(samples, dtype=np.float32))
     if mono.size == 0 or sr <= 0:
         return mono, 0.0
-    thr = float(10.0 ** (threshold_db / 20.0))
-    act = np.flatnonzero(np.abs(mono) >= thr)
-    if act.size == 0:
+    peak_val = float(np.max(np.abs(mono)))
+    if peak_val < 1e-5:
         return mono, measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
-    pre_roll = int(0.019 * sr)
-    post_roll = int(0.035 * sr)
-    start_samp = max(0, int(act[0]) - pre_roll)
-    end_samp = min(mono.size, int(act[-1]) + post_roll)
+
+    peak_db = 20.0 * float(np.log10(peak_val + 1e-12))
+    eff_thr_db = min(float(threshold_db), -38.0, peak_db - 32.0)
+    rms_thr = float(10.0 ** (eff_thr_db / 20.0))
+
+    frame_len = max(1, int(0.010 * sr))
+    n_frames = mono.size // frame_len
+    if n_frames < 1:
+        return mono, measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
+
+    frames = mono[: n_frames * frame_len].reshape(n_frames, frame_len).astype(np.float64)
+    frm_rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    active_frames = np.flatnonzero(frm_rms >= rms_thr)
+    if active_frames.size == 0:
+        return mono, measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
+
+    first_frame = int(active_frames[0])
+    last_frame = int(active_frames[-1])
+    raw_start = max(0, first_frame * frame_len - int(0.025 * sr))
+
+    # Clamp leading pre-roll to 19 ms only when needed to keep measure_leading_silence_ms < 20 ms
+    sample_thr = float(10.0 ** (threshold_db / 20.0))
+    search_end = min(mono.size, (first_frame + 2) * frame_len)
+    above = np.flatnonzero(np.abs(mono[raw_start:search_end]) >= sample_thr)
+    if above.size > 0 and int(above[0]) > int(0.019 * sr):
+        start_samp = max(0, raw_start + int(above[0]) - int(0.019 * sr))
+    else:
+        start_samp = raw_start
+
+    end_samp = min(mono.size, (last_frame + 1) * frame_len + int(0.050 * sr))
     trimmed = mono[start_samp:end_samp].copy()
-    fade_in = min(int(0.005 * sr), trimmed.size // 4)
+
+    raw_dur = mono.size / float(sr)
+    trimmed_dur = trimmed.size / float(sr)
+    too_short_rel = (trimmed_dur < 0.55 * raw_dur) and (trimmed_dur < 0.85)
+    too_short_words = (word_count >= 2) and (trimmed_dur < max(0.30, 0.14 * float(word_count)))
+    if too_short_rel or too_short_words:
+        msg = (
+            f"[Stage 6] Trim guard: keeping conservative outer-trimmed WAV "
+            f"(raw={raw_dur:.2f}s, candidate={trimmed_dur:.2f}s, words={word_count})"
+        )
+        logger.warning(msg)
+        print(msg, flush=True)
+        trimmed = mono.copy()
+
+    fade_in = min(int(0.006 * sr), trimmed.size // 4)
+    fade_out = min(int(0.006 * sr), trimmed.size // 4)
     if fade_in > 0:
-        trimmed[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
-    fade_out = min(int(0.005 * sr), trimmed.size // 4)
+        t_in = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fade_in, dtype=np.float32)))
+        trimmed[:fade_in] *= t_in.astype(np.float32, copy=False)
     if fade_out > 0:
-        trimmed[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+        t_out = 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, fade_out, dtype=np.float32)))
+        trimmed[-fade_out:] *= t_out.astype(np.float32, copy=False)
     return trimmed, measure_leading_silence_ms(trimmed, sr, threshold_db=threshold_db)
 
 
@@ -923,59 +966,24 @@ def strip_leading_trailing_silence(
     out_wav: Path,
     *,
     threshold_db: float = -40.0,
+    word_count: int = 0,
 ) -> tuple[Path, float]:
     """
-    Strip leading & trailing silence via FFmpeg `silenceremove` + reverse trim and verify
-    post-trim leading silence sits strictly `< 20 ms`. Returns `(out_wav, leading_silence_ms)`.
+    Strictly outer-edge-only leading/trailing silence removal with 10 ms RMS threshold
+    (min(-40, peak-32) capped <= -38 dBFS), 25/19 ms leading pre-roll, 50 ms trailing
+    release, 6 ms cosine fades, and trim-safety fallback.
     """
+    del ffmpeg_bin  # outer-edge NumPy trimmer prevents FFmpeg silenceremove word-edge clipping
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    thr_int = int(round(threshold_db))
-    af_trim = (
-        f"silenceremove=start_periods=1:start_duration=0:start_threshold={thr_int}dB,"
-        f"areverse,"
-        f"silenceremove=start_periods=1:start_duration=0:start_threshold={thr_int}dB,"
-        f"areverse"
-    )
-    run_media_cmd(
-        [
-            ffmpeg_bin,
-            "-y",
-            "-nostdin",
-            "-v",
-            "error",
-            "-i",
-            str(in_wav),
-            "-af",
-            af_trim,
-            "-acodec",
-            "pcm_s16le",
-            str(out_wav),
-        ]
-    )
-    pcm, sr = read_wav_float32(out_wav)
+    pcm, sr = read_wav_float32(in_wav)
     mono = to_mono(pcm)
     if mono.size == 0:
-        # Never erase entire whisper-soft clip accidentally: keep trimmed original
-        pcm_orig, sr_orig = read_wav_float32(in_wav)
-        mono = to_mono(pcm_orig)
-        sr = sr_orig
         write_wav_pcm16(out_wav, mono, sr)
-
-    lead_ms = measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
-    if lead_ms >= 20.0 and mono.size > int(0.05 * sr):
-        thr = float(10.0 ** (threshold_db / 20.0))
-        act = np.flatnonzero(np.abs(mono) >= thr)
-        if act.size > 0:
-            start_samp = max(0, int(act[0]) - int(0.002 * sr))
-            end_samp = min(mono.size, int(act[-1]) + int(0.015 * sr))
-            trimmed = mono[start_samp:end_samp].copy()
-            fade_n = min(int(0.003 * sr), trimmed.size // 4)
-            if fade_n > 0:
-                trimmed[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
-            mono = trimmed
-            write_wav_pcm16(out_wav, mono, sr)
-            lead_ms = measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
-
+        return out_wav, 0.0
+    trimmed, lead_ms = _trim_pcm_silence_fast(
+        mono, sr, threshold_db=threshold_db, word_count=word_count
+    )
+    write_wav_pcm16(out_wav, trimmed, sr)
     return out_wav, lead_ms
 
 _EDGE_TTS_VOICE_POOLS: dict[str, dict[str, str]] = {
@@ -2065,9 +2073,10 @@ class VoiceCloner:
             else:
                 engine_used = VoiceClonerEngine.KOKORO_82M_ONNX.value
 
-        # Strip leading & trailing silence BEFORE duration measurement (< 20 ms leading lag!)
+        # Strip leading & trailing outer silence BEFORE duration measurement (< 20 ms leading lag!)
+        word_count = len((text or "").split())
         samples = self._apply_dynamic_rms_match(samples, target_rms_db=target_rms_db)
-        samples, lead_ms = _trim_pcm_silence_fast(samples, sr, threshold_db=-40.0)
+        samples, lead_ms = _trim_pcm_silence_fast(samples, sr, threshold_db=-40.0, word_count=word_count)
         write_wav_pcm16(trimmed_wav, samples, sr)
         raw_dur = len(samples) / float(max(1, sr))
 
@@ -2141,7 +2150,7 @@ class VoiceCloner:
                 ]
             )
             _, lead_ms = strip_leading_trailing_silence(
-                self.settings.ffmpeg_bin, fitted_pre_wav, fitted_wav, threshold_db=-40.0
+                self.settings.ffmpeg_bin, fitted_pre_wav, fitted_wav, threshold_db=-40.0, word_count=word_count
             )
             fitted_pre_wav.unlink(missing_ok=True)
             filt_pcm, filt_sr = read_wav_float32(fitted_wav)
