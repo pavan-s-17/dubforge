@@ -41,6 +41,53 @@ from engine.settings_store import load_runtime_settings
 logger = logging.getLogger(__name__)
 
 
+def inspect_remote_audio_clip(samples: np.ndarray, sr: int) -> dict[str, Any]:
+    """Inspect a remote TTS waveform for hard clipping or collapsed dynamic range."""
+    mono = to_mono(np.asarray(samples, dtype=np.float32))
+    safe_sr = max(1, int(sr))
+    dur = float(len(mono)) / float(safe_sr)
+    if mono.size == 0:
+        return {
+            "duration_s": 0.0,
+            "p10_db": -99.0,
+            "p50_db": -99.0,
+            "p90_db": -99.0,
+            "spread_db": 0.0,
+            "clip_ratio": 0.0,
+            "is_hard_clipped": False,
+        }
+    clip_ratio = float(np.mean(np.abs(mono) >= 0.985))
+    hop = max(1, int(0.05 * safe_sr))
+    n_frames = len(mono) // hop
+    if n_frames >= 1:
+        frames = mono[: n_frames * hop].reshape(n_frames, hop).astype(np.float64)
+        rms = 20.0 * np.log10(np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-12)
+        act = rms[rms > -50.0]
+    else:
+        rms_val = 20.0 * float(np.log10(np.sqrt(np.mean(mono.astype(np.float64) ** 2)) + 1e-12))
+        act = np.array([rms_val], dtype=np.float64) if rms_val > -50.0 else np.empty(0, dtype=np.float64)
+
+    if act.size > 0:
+        p10, p50, p90 = [float(v) for v in np.percentile(act, [10, 50, 90])]
+        spread = float(p90 - p10)
+    else:
+        p10 = p50 = p90 = -99.0
+        spread = 0.0
+
+    is_hard_clipped = bool(
+        clip_ratio > 0.15 or (dur >= 0.5 and act.size > 0 and spread < 1.2 and p50 > -1.5)
+    )
+    return {
+        "duration_s": dur,
+        "p10_db": p10,
+        "p50_db": p50,
+        "p90_db": p90,
+        "spread_db": spread,
+        "clip_ratio": clip_ratio,
+        "is_hard_clipped": is_hard_clipped,
+    }
+
+
 class VoiceClonerEngine(str, Enum):
     """Zero-cost permissive-license local & T4 emotional TTS engines."""
 
@@ -1880,7 +1927,17 @@ class VoiceCloner:
                 read_timeout_sec=read_timeout_sec,
             )
             pcm, t4_sr = read_wav_float32(output_wav)
-            return to_mono(pcm), t4_sr, remote_backend
+            mono = to_mono(pcm)
+            health = inspect_remote_audio_clip(mono, t4_sr)
+            if health["is_hard_clipped"]:
+                msg = (
+                    f"[Stage 6] ERROR: Remote T4 WAV hard-clipped "
+                    f"(clip={health['clip_ratio']:.2%}, p50={health['p50_db']:.1f}dBFS, "
+                    f"spread={health['spread_db']:.1f}dB, seg={segment_id}, engine={voice_engine})"
+                )
+                logger.warning(msg)
+                print(msg, flush=True)
+            return mono, t4_sr, remote_backend
         except Exception as exc:
             logger.warning("Remote T4 %s failed on %s: %s", voice_engine, segment_id, exc)
             print(f"[Stage 6] {segment_id} ({voice_engine}) remote error: {exc}", flush=True)

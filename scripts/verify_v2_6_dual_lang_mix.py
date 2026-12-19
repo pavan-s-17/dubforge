@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -35,6 +36,7 @@ from engine.core.translator import (
 )
 from engine.core.voice_cloner import (
     VoiceCloner,
+    inspect_remote_audio_clip,
     measure_leading_silence_ms,
     prepare_tts_text,
     resolve_tts_engine,
@@ -597,6 +599,121 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+    # 2f. v2.6.3 T4 _normalize_audio_to_float32 PCM scaling & Stage 6 hard-clip guard
+    nb_data = json.loads((ROOT / "notebooks" / "dubforge_t4_worker.ipynb").read_text(encoding="utf-8"))
+    worker_src = "\n".join(
+        "".join(c.get("source", []))
+        for c in nb_data["cells"]
+        if "def _normalize_audio_to_float32" in "".join(c.get("source", []))
+    )
+    worker_src_clean = "\n".join(
+        line for line in worker_src.splitlines() if not line.lstrip().startswith("%%")
+    )
+    tree = ast.parse(worker_src_clean)
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_normalize_audio_to_float32"
+    )
+    fn_src = ast.get_source_segment(worker_src_clean, fn_node)
+    assert fn_src, "Could not extract _normalize_audio_to_float32 from notebook"
+    ns: dict = {"np": np}
+    exec(compile(fn_src, "<t4_worker>", "exec"), ns)
+    norm_fn = ns["_normalize_audio_to_float32"]
+
+    sr_t4 = 24000
+    seg_n = int(0.45 * sr_t4)
+    tt = np.linspace(0.0, 0.45, seg_n, endpoint=False, dtype=np.float64)
+    carrier = np.sin(2.0 * np.pi * 190.0 * tt)
+    dyn_f = np.concatenate([
+        0.80 * carrier,
+        0.04 * carrier,
+        0.65 * carrier,
+        0.03 * carrier,
+        0.75 * carrier,
+    ])
+    # Case 1: int16 [-20000, 20000] with quiet pauses
+    sig_i16 = np.round(dyn_f * 25000.0).astype(np.int16)
+    assert int(np.max(np.abs(sig_i16))) == 20000
+    out_i16 = norm_fn(sig_i16)
+    assert out_i16.dtype == np.float32 and float(np.max(np.abs(out_i16))) < 0.99, out_i16.dtype
+    hl_i16 = inspect_remote_audio_clip(out_i16, sr_t4)
+    assert not hl_i16["is_hard_clipped"] and hl_i16["spread_db"] >= 10.0, hl_i16
+
+    # Case 2: pre-cast float32 still in [-32768.0, 32767.0]
+    sig_f32_large = (dyn_f * (32767.0 / 0.80)).astype(np.float32)
+    out_f32_large = norm_fn(sig_f32_large)
+    assert out_f32_large.dtype == np.float32 and float(np.max(np.abs(out_f32_large))) < 0.99
+    hl_f32_large = inspect_remote_audio_clip(out_f32_large, sr_t4)
+    assert not hl_f32_large["is_hard_clipped"] and hl_f32_large["spread_db"] >= 10.0, hl_f32_large
+
+    # Case 3: normal float32 in [-0.8, 0.8]
+    sig_f32_ok = dyn_f.astype(np.float32)
+    out_norm = norm_fn(sig_f32_ok)
+    assert float(np.max(np.abs(out_norm))) < 0.99
+    hl_norm = inspect_remote_audio_clip(out_norm, sr_t4)
+    assert not hl_norm["is_hard_clipped"] and hl_norm["spread_db"] >= 10.0, hl_norm
+
+    # Case 4: Stage 6 hard-clip detector triggers on 0.0 dBFS square wave and stays silent on normal speech
+    sq_wave = np.where(
+        np.sin(2.0 * np.pi * 180.0 * np.linspace(0.0, 1.0, sr_t4, endpoint=False)) >= 0.0,
+        1.0,
+        -1.0,
+    ).astype(np.float32)
+    hl_sq = inspect_remote_audio_clip(sq_wave, sr_t4)
+    assert hl_sq["is_hard_clipped"] is True and hl_sq["clip_ratio"] > 0.95, hl_sq
+
+    clipped_wav = tmp / "t4_clipped.wav"
+    clean_wav = tmp / "t4_clean.wav"
+    write_wav_pcm16(clipped_wav, sq_wave, sr_t4)
+    write_wav_pcm16(clean_wav, out_norm, sr_t4)
+    cloner_guard = VoiceCloner(settings, mode="auto", remote_worker_url="https://mock-t4-clip.example")
+
+    class _MockClipClient:
+        def __init__(self, src_path: Path):
+            self.src_path = src_path
+
+        def synthesize_emotional(self, **kw):
+            out_p = Path(kw["output_wav"])
+            out_p.write_bytes(self.src_path.read_bytes())
+            return out_p, "t4:ai4bharat-indicf5"
+
+    with mock.patch.object(cloner_guard, "_get_remote_client", return_value=_MockClipClient(clipped_wav)):
+        cap_bad = io.StringIO()
+        with contextlib.redirect_stdout(cap_bad):
+            cloner_guard._call_remote_t4_tts(
+                segment_id="turn_bad",
+                voice_engine="indicf5",
+                text="नमस्ते",
+                target_language="hi",
+                output_wav=tmp / "guard_bad.wav",
+                emotion="neutral",
+                intensity=0.5,
+                exaggeration=0.5,
+                cfg_weight=0.5,
+                description="",
+                speaker_ref_wav=None,
+                ref_text="",
+            )
+        assert "[Stage 6] ERROR: Remote T4 WAV hard-clipped" in cap_bad.getvalue(), cap_bad.getvalue()
+
+    with mock.patch.object(cloner_guard, "_get_remote_client", return_value=_MockClipClient(clean_wav)):
+        cap_ok = io.StringIO()
+        with contextlib.redirect_stdout(cap_ok):
+            cloner_guard._call_remote_t4_tts(
+                segment_id="turn_ok",
+                voice_engine="indicf5",
+                text="नमस्ते",
+                target_language="hi",
+                output_wav=tmp / "guard_ok.wav",
+                emotion="neutral",
+                intensity=0.5,
+                exaggeration=0.5,
+                cfg_weight=0.5,
+                description="",
+                speaker_ref_wav=None,
+                ref_text="",
+            )
+        assert "hard-clipped" not in cap_ok.getvalue(), cap_ok.getvalue()
     print("  [PASS] Stage 6 smart router, transliterator, zero-lag trim & 1-character lock verified.")
 
 
@@ -793,7 +910,9 @@ def gate_5_kaggle_2xt4_notebook() -> None:
         "env=os.environ.copy()",
         "is_single_t4",
         "torch.cuda.empty_cache()",
-        "[T4 {eng}] lang={lang_short} dur={out_dur:.1f}s elapsed={elapsed:.1f}s",
+        "DubForge v2.6.3",
+        "_normalize_audio_to_float32",
+        "peak={peak_db:.1f}dB rms={rms_db:.1f}dB",
     ):
         assert req in full_src, f"Notebook missing required clause: {req}"
     for banned in ("cv2.ellipse", "_synthesize_cpu_lipsync_crops", "_articulate_mouth_crop", 'device_map="auto"', "device_map='auto'"):
