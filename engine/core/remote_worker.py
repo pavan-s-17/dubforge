@@ -292,3 +292,99 @@ class RemoteWorkerClient:
 
         assert last_exc is not None
         raise last_exc
+
+    def call_remote_lipsync_segment(
+        self,
+        *,
+        turn_id: str,
+        video_file: Path,
+        audio_file: Path,
+        output_mp4: Path,
+        bboxes: list[dict[str, Any]] | None = None,
+        target_fps: float = 25.0,
+        read_timeout_sec: float = 240.0,
+        retry_delay_sec: float = 1.0,
+    ) -> dict[str, Any]:
+        """
+        Dispatch one eligible on-camera dialogue segment (MP4 slice + 16 kHz dubbed WAV +
+        smoothed Stage 3 bboxes) to the T4 MuseTalk 1.5 endpoint `/api/v1/lipsync/segment`.
+        Uses split connect=15s / read=240s timeouts with 1 transient retry.
+        """
+        if not video_file.exists():
+            raise FileNotFoundError(f"Missing video segment for lip-sync: {video_file}")
+        if not audio_file.exists():
+            raise FileNotFoundError(f"Missing audio segment for lip-sync: {audio_file}")
+
+        output_mp4.parent.mkdir(parents=True, exist_ok=True)
+        bboxes_payload = json.dumps(bboxes or [])
+        t0 = time.perf_counter()
+        print(f"[Stage 8] Lip-syncing {turn_id} (fps={target_fps:.2f})...", flush=True)
+
+        last_exc: Exception | None = None
+        for attempt in range(1, 3):
+            try:
+                with (
+                    open(video_file, "rb") as fp_vid,
+                    open(audio_file, "rb") as fp_aud,
+                    httpx2.Client(
+                        timeout=httpx2.Timeout(15.0, read=float(read_timeout_sec), write=120.0),
+                        follow_redirects=True,
+                    ) as client,
+                ):
+                    files = {
+                        "video_file": (video_file.name, fp_vid, "video/mp4"),
+                        "audio_file": (audio_file.name, fp_aud, "audio/wav"),
+                    }
+                    data = {
+                        "bboxes_json": bboxes_payload,
+                        "target_fps": f"{float(target_fps):.6f}",
+                    }
+                    resp = client.post(
+                        f"{self.worker_url}/api/v1/lipsync/segment",
+                        headers=self._headers(),
+                        files=files,
+                        data=data,
+                    )
+                    resp.raise_for_status()
+                    output_mp4.write_bytes(resp.content)
+                    elapsed = round(time.perf_counter() - t0, 3)
+                    backend = resp.headers.get("X-DubForge-Worker-Backend", "t4:musetalk-1.5")
+                    frames_hdr = resp.headers.get("X-DubForge-Frames-Out")
+                    print(
+                        f"[Stage 8] Lip-sync {turn_id} done in {elapsed:.1f}s ({backend})",
+                        flush=True,
+                    )
+                    return {
+                        "output_mp4": output_mp4,
+                        "backend": backend,
+                        "elapsed_sec": elapsed,
+                        "frames_out": int(frames_hdr) if frames_hdr and frames_hdr.isdigit() else None,
+                    }
+            except httpx2.HTTPStatusError as exc:
+                last_exc = exc
+                code = exc.response.status_code if exc.response is not None else 0
+                if code in (502, 504) and attempt == 1:
+                    logger.warning(
+                        "Remote T4 lip-sync (%s) transient HTTP %s; retrying once...",
+                        turn_id,
+                        code,
+                    )
+                    if retry_delay_sec > 0:
+                        time.sleep(retry_delay_sec)
+                    continue
+                raise RuntimeError(f"Remote T4 lip-sync HTTP {code}: {exc}") from exc
+            except (httpx2.TimeoutException, httpx2.ConnectError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt == 1:
+                    logger.warning(
+                        "Remote T4 lip-sync (%s) transient transport error (%s); retrying once...",
+                        turn_id,
+                        exc,
+                    )
+                    if retry_delay_sec > 0:
+                        time.sleep(retry_delay_sec)
+                    continue
+                raise RuntimeError(f"Remote T4 lip-sync transport failure ({turn_id}): {exc}") from exc
+
+        assert last_exc is not None
+        raise last_exc

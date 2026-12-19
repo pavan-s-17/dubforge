@@ -620,6 +620,31 @@ export function App() {
                     {voiceMode === "auto" ? `Auto → ${ttsRoute.label}` : ttsRoute.label}
                   </Badge>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setLipsyncMode((m) => (m === "remote_t4" ? "off" : "remote_t4"))}
+                  title={
+                    ttsRoute?.worker_health?.musetalk_error
+                      ? `MuseTalk 1.5 T4: ${String(ttsRoute.worker_health.musetalk_error)}`
+                      : "Toggle Stage 8 Selective Lip-Sync (MuseTalk 1.5 T4)"
+                  }
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-[2px] border px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.04em] transition-colors cursor-pointer",
+                    lipsyncMode !== "off" && ttsRoute?.worker_health?.musetalk_loaded
+                      ? "border-[#10B981]/60 bg-[#10B981]/15 text-[#4EDEA3]"
+                      : lipsyncMode !== "off"
+                        ? "border-[#FFB95F]/60 bg-[#FFB95F]/15 text-[#FFB95F]"
+                        : "border-[#242933] bg-[#0B0D10] text-[#94A3B8] hover:text-[#E1E2EB]"
+                  )}
+                >
+                  <span>
+                    {ttsRoute?.worker_health?.musetalk_loaded
+                      ? `MuseTalk 1.5 T4 (${ttsRoute.worker_health.musetalk_device || "GPU"})`
+                      : lipsyncMode !== "off"
+                        ? "MuseTalk 1.5 T4: Standby"
+                        : "Lip-Sync (MuseTalk 1.5 T4): Off"}
+                  </span>
+                </button>
               </div>
             </div>
 
@@ -812,7 +837,7 @@ export function App() {
                   <TabsTrigger value="master_latentsync">Master 512</TabsTrigger>
                   <TabsTrigger value="remote_t4">
                     <Cloud className="mr-1 h-3 w-3" />
-                    T4 Worker
+                    MuseTalk 1.5 T4
                   </TabsTrigger>
                 </TabsList>
               </Tabs>

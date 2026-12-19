@@ -274,6 +274,32 @@ def _print_stage7_summary(st7: dict[str, Any]) -> None:
     )
 
 
+def _print_stage8_summary(st8: dict[str, Any]) -> None:
+    turns = st8.get("turns") or []
+    f_in = int(st8.get("frames_in", 0))
+    f_out = int(st8.get("frames_out", 0))
+    print(
+        f"[STAGE 8] status={st8.get('status')} (skip_reason={st8.get('skip_reason')}) | "
+        f"eligible={st8.get('eligible_turns')} skipped={st8.get('skipped_turns')} | "
+        f"device={st8.get('device') or '-'} | elapsed={float(st8.get('elapsed_sec', 0.0)):.2f}s | "
+        f"frames={f_in}=={f_out} ({f_in == f_out}) | audio_stream_preserved={st8.get('audio_stream_preserved')}"
+    )
+    print(f"  Master : {st8.get('master_mp4_path')}")
+    print("-" * 116)
+    for t in turns:
+        tid = str(t.get("turn_id", "-"))
+        sid = str(t.get("speaker_id", "-"))
+        elig = bool(t.get("eligible", False))
+        rsn = str(t.get("skip_reason") or "eligible")
+        cov = float(t.get("face_coverage", 0.0))
+        exp_f = int(t.get("expected_frames", 0))
+        print(
+            f"S8 {tid:<9} | {sid:<10} | eligible={str(elig):<5} | cov={cov:4.2f} | "
+            f"frames={exp_f:<4d} | reason={rsn}"
+        )
+    print("-" * 116)
+
+
 def resolve_audit_worker_url_and_health(
     settings: DubForgeSettings,
     worker_url: str | None,
@@ -324,19 +350,21 @@ def main() -> int:
         "--stop-after-stage",
         type=int,
         default=4,
-        choices=[1, 2, 3, 4, 5, 6, 7],
-        help="Stop cleanly after Stage 1, 2, 3, 4, 5, 6, or 7",
+        choices=[1, 2, 3, 4, 5, 6, 7, 8],
+        help="Stop cleanly after Stage 1, 2, 3, 4, 5, 6, 7, or 8",
     )
     parser.add_argument(
         "--resume-from-stage",
         type=int,
         default=None,
-        choices=[1, 2, 3, 4, 5, 6, 7],
-        help="Optional stage to force re-run from (pipeline order: 1 -> 2 -> 4 -> 3 -> 5 -> 6 -> 7)",
+        choices=[1, 2, 3, 4, 5, 6, 7, 8],
+        help="Optional stage to force re-run from (pipeline order: 1 -> 2 -> 4 -> 3 -> 5 -> 6 -> 7 -> 8)",
     )
     parser.add_argument("--asr-mode", default="whisper_large_v3", help="whisper_large_v3 | gemini_cinema | fast_small")
     parser.add_argument("--voice-engine", default="auto", help="auto | indic_f5 | dubbing_artist_bank | indic_parler | chatterbox | fast_cpu")
     parser.add_argument("--polish", action=argparse.BooleanOptionalAction, default=True, help="Enable/disable AI Studio Stage 5 polish")
+    parser.add_argument("--enable-lipsync", dest="enable_lipsync", action="store_true", default=None, help="Enable Stage 8 Selective GPU Lip-Sync (MuseTalk 1.5)")
+    parser.add_argument("--skip-lipsync", dest="enable_lipsync", action="store_false", help="Skip Stage 8 GPU Lip-Sync and copy Stage 7 master")
     parser.add_argument("--use-t4-worker", action="store_true", help="Route Whisper/TTS to saved T4 Worker URL if healthy")
     parser.add_argument("--worker-url", default=None, help="Kaggle/Colab T4 Worker HTTPS URL (sanitized, persisted, and activates --use-t4-worker)")
     parser.add_argument("--verify-with-gemini", action="store_true", help="Run grounded Gemini transcription-only cross-check")
@@ -349,14 +377,14 @@ def main() -> int:
         settings,
         args.worker_url,
         args.use_t4_worker,
-        probe_health=(args.stop_after_stage in (6, 7)),
+        probe_health=(args.stop_after_stage in (6, 7, 8)),
     )
     video_path = Path(args.video).resolve()
     vhash = compute_video_hash(video_path)
     ckpt_dir = get_checkpoint_dir(settings, video_path, vhash)
     mgr = StageCheckpointManager(settings)
 
-    stage_order = {1: 1, 2: 2, 4: 3, 3: 4, 5: 5, 6: 6, 7: 7}
+    stage_order = {1: 1, 2: 2, 4: 3, 3: 4, 5: 5, 6: 6, 7: 7, 8: 8}
     if args.resume_from_stage is not None:
         r_ord = stage_order[args.resume_from_stage]
         force_s1 = r_ord <= 1
@@ -366,6 +394,7 @@ def main() -> int:
         force_s5 = r_ord <= 5
         force_s6 = r_ord <= 6
         force_s7 = r_ord <= 7
+        force_s8 = r_ord <= 8
     else:
         force_s1 = args.stop_after_stage == 1
         force_s2 = args.stop_after_stage == 2
@@ -374,6 +403,7 @@ def main() -> int:
         force_s5 = False
         force_s6 = False
         force_s7 = False
+        force_s8 = args.stop_after_stage == 8
 
     if args.stop_after_stage == 1:
         st1 = mgr.run_stage1(video_path, ckpt_dir=ckpt_dir, force=force_s1)
@@ -466,7 +496,35 @@ def main() -> int:
         _print_stage6_summary(st6)
         return 0
 
-    st7 = mgr.run_stage7(
+    if args.stop_after_stage == 7:
+        st7 = mgr.run_stage7(
+            video_path=video_path,
+            target_lang=args.target_lang,
+            source_lang=args.source_lang,
+            voice_engine=args.voice_engine,
+            polish=bool(args.polish),
+            commercial_safe_only=args.commercial_safe_only,
+            use_t4_worker=eff_use_t4,
+            remote_worker_url=eff_worker_url or None,
+            worker_health=live_worker_health,
+            ckpt_dir=ckpt_dir,
+            asr_mode=args.asr_mode,
+            force=force_s7,
+            force_stage6=force_s6,
+            force_stage5=force_s5,
+            force_stage3=force_s3,
+            force_stage4=force_s4,
+            force_stage2=force_s2,
+            force_stage1=force_s1,
+        )
+        _print_stage1_summary(st7["stage1"], ckpt_dir)
+        _print_stage5_summary(st7["stage5"])
+        _print_stage6_summary(st7["stage6"])
+        _print_stage7_summary(st7)
+        return 0
+
+    eff_enable_ls = True if args.enable_lipsync is None else bool(args.enable_lipsync)
+    st8 = mgr.run_stage8(
         video_path=video_path,
         target_lang=args.target_lang,
         source_lang=args.source_lang,
@@ -474,11 +532,13 @@ def main() -> int:
         polish=bool(args.polish),
         commercial_safe_only=args.commercial_safe_only,
         use_t4_worker=eff_use_t4,
+        enable_lipsync=eff_enable_ls,
         remote_worker_url=eff_worker_url or None,
         worker_health=live_worker_health,
         ckpt_dir=ckpt_dir,
         asr_mode=args.asr_mode,
-        force=force_s7,
+        force=force_s8,
+        force_stage7=force_s7,
         force_stage6=force_s6,
         force_stage5=force_s5,
         force_stage3=force_s3,
@@ -486,10 +546,11 @@ def main() -> int:
         force_stage2=force_s2,
         force_stage1=force_s1,
     )
-    _print_stage1_summary(st7["stage1"], ckpt_dir)
-    _print_stage5_summary(st7["stage5"])
-    _print_stage6_summary(st7["stage6"])
-    _print_stage7_summary(st7)
+    _print_stage1_summary(st8["stage1"], ckpt_dir)
+    _print_stage5_summary(st8["stage5"])
+    _print_stage6_summary(st8["stage6"])
+    _print_stage7_summary(st8["stage7"])
+    _print_stage8_summary(st8)
     return 0
 
 

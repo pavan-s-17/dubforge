@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import shutil
+import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -14,10 +17,13 @@ import numpy as np
 
 from engine.config import DubForgeSettings
 from engine.core.media_utils import (
+    probe_media,
     read_wav_float32,
     resample_mono,
     run_media_cmd,
+    slice_audio,
     to_mono,
+    write_wav_pcm16,
 )
 from engine.core.remote_worker import RemoteWorkerClient
 from engine.db.database import ChunkRecord, SegmentRecord
@@ -140,15 +146,73 @@ def crop_size_for_mode(mode: LipSyncMode) -> int:
     return 512
 
 
-def build_jawline_mask(
+def smooth_bbox_sequence(
+    bboxes: Sequence[Sequence[float | int] | None],
+    *,
+    alpha: float = 0.35,
+    max_gap: int = 3,
+    frame_size: tuple[int, int] | None = None,
+) -> list[list[int] | None]:
+    """
+    Apply EMA temporal smoothing over per-frame face bounding boxes `[x1, y1, x2, y2]`
+    to suppress frame-to-frame crop jitter while bridging tiny <=max_gap dropouts.
+    """
+    n = len(bboxes)
+    if n == 0:
+        return []
+    filled: list[np.ndarray | None] = [
+        np.asarray(b[:4], dtype=np.float32) if (b is not None and len(b) >= 4) else None
+        for b in bboxes
+    ]
+    # Forward/nearest bridge for short gaps <= max_gap frames
+    last_idx: int | None = None
+    for i in range(n):
+        if filled[i] is not None:
+            if last_idx is not None and 1 < (i - last_idx) <= (max_gap + 1):
+                span = float(i - last_idx)
+                for g in range(last_idx + 1, i):
+                    frac = float(g - last_idx) / span
+                    filled[g] = (1.0 - frac) * filled[last_idx] + frac * filled[i]  # type: ignore[operator]
+            last_idx = i
+
+    eff_alpha = float(np.clip(alpha, 0.05, 1.0))
+    smoothed: list[list[int] | None] = []
+    ema_box: np.ndarray | None = None
+    gap_run = 0
+    max_w = int(frame_size[0]) if frame_size else None
+    max_h = int(frame_size[1]) if frame_size else None
+
+    for box in filled:
+        if box is None:
+            gap_run += 1
+            if gap_run > max_gap:
+                ema_box = None
+            smoothed.append(None)
+            continue
+        gap_run = 0
+        if ema_box is None:
+            ema_box = box.copy()
+        else:
+            ema_box = eff_alpha * box + (1.0 - eff_alpha) * ema_box
+        x1, y1, x2, y2 = [int(round(float(v))) for v in ema_box]
+        if max_w is not None and max_h is not None:
+            x1 = max(0, min(max_w - 2, x1))
+            y1 = max(0, min(max_h - 2, y1))
+            x2 = max(x1 + 2, min(max_w, x2))
+            y2 = max(y1 + 2, min(max_h, y2))
+        smoothed.append([x1, y1, x2, y2])
+    return smoothed
+
+
+def build_lower_face_blend_mask(
     crop_size: int,
     jawline_pts: Sequence[tuple[int, int]] | None = None,
     bisent_onnx_path: Path | None = None,
     orig_crop: np.ndarray | None = None,
 ) -> np.ndarray:
     """
-    Build a Brahma-style lower-face + chin + jawline feathered mask in [0.0, 1.0].
-    Protects eyes, eyebrows, hair, and background from modification.
+    Build a lower-face / mouth-to-chin feathered mask in [0.0, 1.0].
+    Strictly enforces alpha == 0.0 over eyes, eyebrows, forehead, and upper hair (y < 42%).
     """
     if (
         bisent_onnx_path is not None
@@ -159,7 +223,8 @@ def build_jawline_mask(
         try:
             mask = _run_bisent_jaw_mask(orig_crop, crop_size, bisent_onnx_path)
             if mask is not None:
-                return mask
+                mask[: int(0.42 * crop_size), :] = 0.0
+                return np.clip(mask, 0.0, 1.0).astype(np.float32)
         except Exception as exc:
             logger.debug("BiSeNet ONNX mask fallback triggered: %s", exc)
 
@@ -168,27 +233,31 @@ def build_jawline_mask(
         poly = np.asarray(jawline_pts, dtype=np.int32).reshape(-1, 1, 2)
         cv2.fillPoly(mask, [poly], 1.0)
     else:
-        # Lower-face chin/jawline polygon cutting cleanly below nose bridge
-        pts = np.array(
-            [
-                [int(0.20 * crop_size), int(0.48 * crop_size)],
-                [int(0.50 * crop_size), int(0.45 * crop_size)],
-                [int(0.80 * crop_size), int(0.48 * crop_size)],
-                [int(0.83 * crop_size), int(0.68 * crop_size)],
-                [int(0.72 * crop_size), int(0.87 * crop_size)],
-                [int(0.50 * crop_size), int(0.95 * crop_size)],
-                [int(0.28 * crop_size), int(0.87 * crop_size)],
-                [int(0.17 * crop_size), int(0.68 * crop_size)],
-            ],
-            dtype=np.int32,
-        )
-        cv2.fillPoly(mask, [pts], 1.0)
+        # Elliptical lower-face chin/jawline region sitting below nose bridge / upper eye line
+        center = (int(0.50 * crop_size), int(0.69 * crop_size))
+        axes = (max(4, int(0.30 * crop_size)), max(4, int(0.24 * crop_size)))
+        cv2.ellipse(mask, center, axes, 0.0, 0.0, 360.0, 1.0, thickness=-1)
 
     k = max(9, (crop_size // 7) | 1)
     feathered = cv2.GaussianBlur(mask, (k, k), sigmaX=crop_size * 0.045)
-    # Guarantee upper 38% (eyes/forehead) stays strictly 0.0
-    feathered[: int(0.38 * crop_size), :] = 0.0
+    # Guarantee upper 42% (eyes/brows/forehead/hair) stays strictly 0.0
+    feathered[: int(0.42 * crop_size), :] = 0.0
     return np.clip(feathered, 0.0, 1.0).astype(np.float32)
+
+
+def build_jawline_mask(
+    crop_size: int,
+    jawline_pts: Sequence[tuple[int, int]] | None = None,
+    bisent_onnx_path: Path | None = None,
+    orig_crop: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compatibility alias delegating to `build_lower_face_blend_mask`."""
+    return build_lower_face_blend_mask(
+        crop_size=crop_size,
+        jawline_pts=jawline_pts,
+        bisent_onnx_path=bisent_onnx_path,
+        orig_crop=orig_crop,
+    )
 
 
 def _run_bisent_jaw_mask(
@@ -211,6 +280,37 @@ def _run_bisent_jaw_mask(
     return np.clip(cv2.GaussianBlur(lower_resized, (k, k), 0), 0.0, 1.0).astype(np.float32)
 
 
+def match_patch_color_tone(
+    orig_crop: np.ndarray,
+    synced_crop: np.ndarray,
+    mask: np.ndarray,
+) -> np.ndarray:
+    """
+    Reinhard LAB color/luminance transfer anchored to the original skin border ring
+    so spliced mouth patches match surrounding skin lighting without box seams.
+    """
+    if synced_crop.shape[:2] != orig_crop.shape[:2]:
+        synced_crop = cv2.resize(
+            synced_crop,
+            (orig_crop.shape[1], orig_crop.shape[0]),
+            interpolation=cv2.INTER_CUBIC,
+        )
+    orig_lab = cv2.cvtColor(orig_crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+    sync_lab = cv2.cvtColor(synced_crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+    ring = (mask > 0.05) & (mask < 0.90)
+    if np.count_nonzero(ring) < 32:
+        ring = mask <= 0.25
+    if np.count_nonzero(ring) >= 32:
+        for ch in range(3):
+            o_vals = orig_lab[:, :, ch][ring]
+            s_vals = sync_lab[:, :, ch][ring]
+            o_mean, o_std = float(np.mean(o_vals)), max(1.0, float(np.std(o_vals)))
+            s_mean, s_std = float(np.mean(s_vals)), max(1.0, float(np.std(s_vals)))
+            gain = np.clip(o_std / s_std, 0.75, 1.35)
+            sync_lab[:, :, ch] = np.clip((sync_lab[:, :, ch] - s_mean) * gain + o_mean, 0.0, 255.0)
+    return cv2.cvtColor(sync_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
 def laplacian_blend_and_color_match(
     orig_crop: np.ndarray,
     synced_crop: np.ndarray,
@@ -220,29 +320,10 @@ def laplacian_blend_and_color_match(
     2-Band Laplacian high-pass frequency blend + LAB skin color transfer.
     Preserves original 4K skin pores, film grain, and lighting along the jawline.
     """
-    if synced_crop.shape[:2] != orig_crop.shape[:2]:
-        synced_crop = cv2.resize(
-            synced_crop,
-            (orig_crop.shape[1], orig_crop.shape[0]),
-            interpolation=cv2.INTER_CUBIC,
-        )
-
-    # 1. Reinhard LAB color transfer anchored to lower-face skin ring
-    orig_lab = cv2.cvtColor(orig_crop, cv2.COLOR_BGR2LAB).astype(np.float32)
-    sync_lab = cv2.cvtColor(synced_crop, cv2.COLOR_BGR2LAB).astype(np.float32)
-    ring = (mask > 0.08) & (mask < 0.90)
-    if np.count_nonzero(ring) >= 32:
-        for ch in range(3):
-            o_vals = orig_lab[:, :, ch][ring]
-            s_vals = sync_lab[:, :, ch][ring]
-            o_mean, o_std = float(np.mean(o_vals)), max(1.0, float(np.std(o_vals)))
-            s_mean, s_std = float(np.mean(s_vals)), max(1.0, float(np.std(s_vals)))
-            gain = np.clip(o_std / s_std, 0.75, 1.35)
-            sync_lab[:, :, ch] = np.clip((sync_lab[:, :, ch] - s_mean) * gain + o_mean, 0.0, 255.0)
-    matched_sync = cv2.cvtColor(sync_lab.astype(np.uint8), cv2.COLOR_LAB2BGR).astype(np.float32)
+    matched_sync = match_patch_color_tone(orig_crop, synced_crop, mask).astype(np.float32)
 
     orig_f = orig_crop.astype(np.float32)
-    # 2. Two-band Laplacian decomposition: low illumination + high skin pores/grain
+    # Two-band Laplacian decomposition: low illumination + high skin pores/grain
     k = max(9, (orig_crop.shape[0] // 14) | 1)
     low_orig = cv2.GaussianBlur(orig_f, (k, k), 0)
     low_sync = cv2.GaussianBlur(matched_sync, (k, k), 0)
@@ -254,6 +335,57 @@ def laplacian_blend_and_color_match(
     high_blend = (0.72 * m) * high_sync + (1.0 - 0.72 * m) * high_orig
 
     out = np.clip(low_blend + high_blend, 0.0, 255.0).astype(np.uint8)
+    return out
+
+
+def compute_25fps_frame_mapping(
+    orig_frame_count: int,
+    src_fps: float,
+    work_fps: float = 25.0,
+) -> dict[str, Any]:
+    """
+    Compute deterministic nearest-time frame indices for normalizing arbitrary/VFR FPS
+    slices to 25 FPS CFR and conforming rendered frames back to exact `orig_frame_count`.
+    """
+    n_in = max(1, int(orig_frame_count))
+    fps_in = max(1.0, float(src_fps or 25.0))
+    fps_work = max(1.0, float(work_fps or 25.0))
+    n_work = max(1, int(round(float(n_in) * fps_work / fps_in)))
+    if abs(fps_in - fps_work) < 0.05:
+        n_work = n_in
+    to_work_indices = [
+        min(n_in - 1, int(round(float(i) * (n_in - 1) / max(1, n_work - 1)))) if n_work > 1 else 0
+        for i in range(n_work)
+    ]
+    back_to_orig_indices = [
+        min(n_work - 1, int(round(float(i) * (n_work - 1) / max(1, n_in - 1)))) if n_in > 1 else 0
+        for i in range(n_in)
+    ]
+    return {
+        "orig_frame_count": n_in,
+        "work_frame_count": n_work,
+        "src_fps": round(fps_in, 4),
+        "work_fps": round(fps_work, 4),
+        "to_work_indices": to_work_indices,
+        "back_to_orig_indices": back_to_orig_indices,
+    }
+
+
+def resample_frames_exact_count(
+    frames: Sequence[np.ndarray],
+    target_count: int,
+) -> list[np.ndarray]:
+    """Conform rendered frame list back to exact `target_count` (`frames_out == frames_in`)."""
+    n_tgt = max(1, int(target_count))
+    if not frames:
+        return []
+    if len(frames) == n_tgt:
+        return list(frames)
+    src_n = len(frames)
+    out: list[np.ndarray] = []
+    for i in range(n_tgt):
+        idx = min(src_n - 1, int(round(float(i) * (src_n - 1) / max(1, n_tgt - 1)))) if n_tgt > 1 else 0
+        out.append(frames[idx])
     return out
 
 
@@ -878,3 +1010,654 @@ class LipSyncCompositor:
             detector_backend=manifest.detector_backend,
             compositor_backend=compositor_backend,
         )
+
+
+def _count_exact_video_frames(video_path: Path) -> tuple[int, float, int, int]:
+    """Return `(frame_count, fps, width, height)` cleanly via OpenCV + ffprobe fallback."""
+    cap = cv2.VideoCapture(str(video_path))
+    if cap.isOpened():
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        if fps <= 0.0 or fps > 240.0:
+            fps = 25.0
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        n = 0
+        while True:
+            ok, _ = cap.read()
+            if not ok:
+                break
+            n += 1
+        cap.release()
+        if n > 0 and w > 0 and h > 0:
+            return n, fps, w, h
+    info = probe_media(video_path, ffprobe_bin="ffprobe")
+    fps = float(getattr(info, "fps", 25.0) or 25.0)
+    w = int(getattr(info, "width", 1280) or 1280)
+    h = int(getattr(info, "height", 720) or 720)
+    dur = float(getattr(info, "duration_sec", 0.0) or 0.0)
+    return max(1, int(round(dur * fps))), fps, w, h
+
+
+def _default_opencv_face_detector(settings: DubForgeSettings | None = None):
+    """Build a commercial-safe Python 3.13 OpenCV YuNet (or Haar fallback) face detector."""
+    yunet_det = None
+    if settings is not None and hasattr(cv2, "FaceDetectorYN"):
+        yunet_path = settings.models_dir / "face_cast" / "face_detection_yunet_2023mar.onnx"
+        if yunet_path.exists() and yunet_path.stat().st_size > 10_000:
+            try:
+                yunet_det = cv2.FaceDetectorYN.create(
+                    str(yunet_path), "", (640, 360), score_threshold=0.55, nms_threshold=0.30, top_k=8
+                )
+            except Exception:
+                yunet_det = None
+
+    xml_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    cascade = cv2.CascadeClassifier(str(xml_path))
+
+    def _detect(frame_bgr: np.ndarray, _turn: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        fh, fw = frame_bgr.shape[:2]
+        out: list[dict[str, Any]] = []
+        if yunet_det is not None:
+            try:
+                yunet_det.setInputSize((fw, fh))
+                _, faces = yunet_det.detect(frame_bgr)
+                if faces is not None:
+                    for row in faces:
+                        x, y, bw, bh = [float(v) for v in row[:4]]
+                        yaw_asym = 0.0
+                        if len(row) >= 10:
+                            re_x, le_x, nose_x = float(row[4]), float(row[6]), float(row[8])
+                            inter = abs(le_x - re_x)
+                            if inter > 2.0:
+                                yaw_asym = abs(abs(nose_x - re_x) - abs(le_x - nose_x)) / inter
+                        out.append(
+                            {
+                                "bbox": [int(round(x)), int(round(y)), int(round(x + bw)), int(round(y + bh))],
+                                "confidence": float(row[14]) if len(row) > 14 else 0.9,
+                                "yaw_asymmetry": float(yaw_asym),
+                                "face_id": None,
+                                "mouth_motion": 0.5,
+                            }
+                        )
+                    return out
+            except Exception:
+                pass
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        rects = cascade.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=4, minSize=(40, 40))
+        for rx, ry, rw, rh in rects:
+            out.append(
+                {
+                    "bbox": [int(rx), int(ry), int(rx + rw), int(ry + rh)],
+                    "confidence": 0.75,
+                    "yaw_asymmetry": 0.15,
+                    "face_id": None,
+                    "mouth_motion": 0.5,
+                }
+            )
+        return out
+
+    return _detect
+
+
+def plan_selective_lipsync_segments(
+    *,
+    video_path: Path,
+    stage2_timeline: dict[str, Any] | None = None,
+    stage3_cast: dict[str, Any] | None = None,
+    stage5_payload: dict[str, Any] | None = None,
+    stage6_payload: dict[str, Any] | None = None,
+    settings: DubForgeSettings | None = None,
+    detector: Any | None = None,
+    min_face_height_px: int = 64,
+    min_face_coverage: float = 0.40,
+    max_yaw_asymmetry: float = 0.62,
+    sample_max_frames: int = 16,
+) -> dict[str, Any]:
+    """
+    Video-agnostic Stage 8 selective lip-sync router.
+    Inspects turns against LOCKED_SONG zones, BGM/SFX gaps, dubbed clip energy,
+    minimum face height (>=64px), yaw/aspect bounds, and speaker face disambiguation,
+    producing EMA-smoothed per-frame bounding boxes for eligible turns only.
+    """
+    src = Path(video_path)
+    total_frames, fps, width, height = _count_exact_video_frames(src)
+
+    raw_turns: list[dict[str, Any]] = []
+    if stage5_payload and stage5_payload.get("turns"):
+        raw_turns = list(stage5_payload["turns"])
+    elif stage3_cast and stage3_cast.get("turns"):
+        raw_turns = list(stage3_cast["turns"])
+    elif stage2_timeline and stage2_timeline.get("speech_segments"):
+        raw_turns = list(stage2_timeline["speech_segments"])
+
+    chars_by_id = {
+        str(c.get("speaker_id") or ""): c
+        for c in ((stage3_cast or {}).get("characters") or [])
+    }
+    sing_zones = list((stage2_timeline or {}).get("locked_singing_zones") or [])
+    clips_by_id = {
+        str(c.get("turn_id") or ""): c
+        for c in ((stage6_payload or {}).get("clips") or [])
+    }
+
+    det_fn = detector if detector is not None else _default_opencv_face_detector(settings)
+    cap = cv2.VideoCapture(str(src))
+    planned_turns: list[dict[str, Any]] = []
+
+    try:
+        for idx, t in enumerate(raw_turns):
+            tid = str(t.get("turn_id") or t.get("id") or f"turn_{idx + 1:03d}")
+            sid = str(t.get("speaker_id") or "SPEAKER_00")
+            s_sec = max(0.0, float(t.get("start_s", t.get("start_sec", 0.0))))
+            e_sec = max(s_sec, float(t.get("end_s", t.get("end_sec", s_sec + 0.5))))
+            seg_type = str(t.get("segment_type") or "dialogue").strip().lower()
+            s_frame = max(0, min(total_frames - 1, int(round(s_sec * fps))))
+            e_frame = max(s_frame + 1, min(total_frames, int(round(e_sec * fps))))
+            expected_frames = max(1, e_frame - s_frame)
+
+            base_entry: dict[str, Any] = {
+                "turn_id": tid,
+                "speaker_id": sid,
+                "start_sec": round(s_sec, 3),
+                "end_sec": round(e_sec, 3),
+                "start_frame": s_frame,
+                "end_frame": e_frame,
+                "expected_frames": expected_frames,
+                "fps": round(fps, 4),
+                "eligible": False,
+                "skip_reason": None,
+                "face_coverage": 0.0,
+                "frame_boxes": [],
+            }
+
+            # 1. Skip LOCKED_SONG overlaps
+            song_overlap = any(
+                max(0.0, min(e_sec, float(z["end_s"])) - max(s_sec, float(z["start_s"])))
+                >= min(0.25, 0.25 * max(0.1, e_sec - s_sec))
+                for z in sing_zones
+            )
+            if seg_type == "singing" or song_overlap:
+                base_entry["skip_reason"] = "locked_song_overlap"
+                planned_turns.append(base_entry)
+                continue
+
+            # 2. Skip pure BGM/SFX or locked segments
+            if seg_type in ("music", "sfx", "silence") or bool(t.get("skip_dub", False)):
+                base_entry["skip_reason"] = "bgm_or_locked_gap"
+                planned_turns.append(base_entry)
+                continue
+
+            # 3. Skip missing or silent Stage 6 dubbed clips when Stage 6 metadata is present
+            if clips_by_id:
+                c_meta = clips_by_id.get(tid)
+                c_wav = Path(str(c_meta.get("wav_path") or "")) if c_meta else None
+                if c_meta is None or c_wav is None or not c_wav.exists():
+                    base_entry["skip_reason"] = "missing_or_silent_dub_clip"
+                    planned_turns.append(base_entry)
+                    continue
+                try:
+                    cpcm, csr = read_wav_float32(c_wav)
+                    cm = to_mono(cpcm)
+                    if cm.size < int(0.08 * csr) or float(np.max(np.abs(cm))) < 1e-4:
+                        base_entry["skip_reason"] = "missing_or_silent_dub_clip"
+                        planned_turns.append(base_entry)
+                        continue
+                except Exception:
+                    base_entry["skip_reason"] = "missing_or_silent_dub_clip"
+                    planned_turns.append(base_entry)
+                    continue
+
+            # 4. Sample frames across [s_frame, e_frame) for face visibility, size, yaw & speaker match
+            if expected_frames <= sample_max_frames:
+                sample_indices = list(range(s_frame, e_frame))
+            else:
+                sample_indices = sorted(
+                    set(
+                        int(round(v))
+                        for v in np.linspace(s_frame, e_frame - 1, num=sample_max_frames)
+                    )
+                )
+
+            char_meta = chars_by_id.get(sid) or {}
+            expected_face_id = t.get("visual_face_id") or char_meta.get("visual_face_cluster_id")
+            is_vo_hint = bool(t.get("is_voiceover", False))
+
+            sampled_boxes: dict[int, list[int] | None] = {}
+            reject_counts: dict[str, int] = {}
+            matched_n = 0
+
+            for f_idx in sample_indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                ok, frame_bgr = cap.read()
+                if not ok or frame_bgr is None:
+                    sampled_boxes[f_idx] = None
+                    continue
+
+                dets = list(det_fn(frame_bgr, t) or [])
+                usable: list[dict[str, Any]] = []
+                for d in dets:
+                    raw_b = d.get("bbox")
+                    if not raw_b or len(raw_b) < 4:
+                        continue
+                    x1, y1, x2, y2 = [int(round(float(v))) for v in raw_b[:4]]
+                    bw = max(0, x2 - x1)
+                    bh = max(0, y2 - y1)
+                    if bh < int(min_face_height_px):
+                        reject_counts["face_too_small"] = reject_counts.get("face_too_small", 0) + 1
+                        continue
+                    aspect = float(bw) / float(max(1, bh))
+                    yaw = float(d.get("yaw_asymmetry", 0.0))
+                    if aspect < 0.45 or aspect > 1.80 or yaw > float(max_yaw_asymmetry):
+                        reject_counts["extreme_yaw"] = reject_counts.get("extreme_yaw", 0) + 1
+                        continue
+                    usable.append({**d, "bbox": [x1, y1, x2, y2]})
+
+                if not usable:
+                    sampled_boxes[f_idx] = None
+                    continue
+
+                chosen_box: list[int] | None = None
+                if expected_face_id is not None:
+                    exact = [u for u in usable if u.get("face_id") == expected_face_id]
+                    if exact:
+                        exact.sort(key=lambda u: (float(u.get("mouth_motion", 0.0)), float(u.get("confidence", 0.0))), reverse=True)
+                        chosen_box = exact[0]["bbox"]
+                    elif any(u.get("face_id") is not None for u in usable):
+                        reject_counts["wrong_speaker_on_camera"] = reject_counts.get("wrong_speaker_on_camera", 0) + 1
+                    elif is_vo_hint:
+                        reject_counts["off_camera_voiceover"] = reject_counts.get("off_camera_voiceover", 0) + 1
+                    elif len(usable) == 1:
+                        chosen_box = usable[0]["bbox"]
+                    else:
+                        usable.sort(key=lambda u: float(u.get("mouth_motion", 0.0)), reverse=True)
+                        if (float(usable[0].get("mouth_motion", 0.0)) - float(usable[1].get("mouth_motion", 0.0))) >= 0.12:
+                            chosen_box = usable[0]["bbox"]
+                        else:
+                            reject_counts["ambiguous_multi_face"] = reject_counts.get("ambiguous_multi_face", 0) + 1
+                else:
+                    if len(usable) == 1:
+                        chosen_box = None if is_vo_hint else usable[0]["bbox"]
+                        if is_vo_hint:
+                            reject_counts["off_camera_voiceover"] = reject_counts.get("off_camera_voiceover", 0) + 1
+                    else:
+                        usable.sort(key=lambda u: float(u.get("mouth_motion", 0.0)), reverse=True)
+                        if (float(usable[0].get("mouth_motion", 0.0)) - float(usable[1].get("mouth_motion", 0.0))) >= 0.12:
+                            chosen_box = usable[0]["bbox"]
+                        else:
+                            reject_counts["ambiguous_multi_face"] = reject_counts.get("ambiguous_multi_face", 0) + 1
+
+                sampled_boxes[f_idx] = chosen_box
+                if chosen_box is not None:
+                    matched_n += 1
+
+            coverage = float(matched_n) / float(max(1, len(sample_indices)))
+            base_entry["face_coverage"] = round(coverage, 3)
+
+            if coverage < float(min_face_coverage):
+                if reject_counts:
+                    base_entry["skip_reason"] = max(reject_counts.items(), key=lambda kv: kv[1])[0]
+                else:
+                    base_entry["skip_reason"] = "off_camera_voiceover"
+                planned_turns.append(base_entry)
+                continue
+
+            # Expand & EMA-smooth per-frame bboxes across [s_frame, e_frame)
+            known_pts = [(fi, bx) for fi, bx in sorted(sampled_boxes.items()) if bx is not None]
+            dense_boxes: list[list[int] | None] = []
+            for fi in range(s_frame, e_frame):
+                if fi in sampled_boxes and sampled_boxes[fi] is not None:
+                    dense_boxes.append(sampled_boxes[fi])
+                else:
+                    # Linear interpolation between nearest known keyframes
+                    prev_p = max((p for p in known_pts if p[0] <= fi), default=known_pts[0])
+                    next_p = min((p for p in known_pts if p[0] >= fi), default=known_pts[-1])
+                    if next_p[0] == prev_p[0]:
+                        dense_boxes.append(list(prev_p[1]))
+                    else:
+                        w_t = float(fi - prev_p[0]) / float(next_p[0] - prev_p[0])
+                        dense_boxes.append(
+                            [
+                                int(round((1.0 - w_t) * prev_p[1][k] + w_t * next_p[1][k]))
+                                for k in range(4)
+                            ]
+                        )
+
+            smoothed_boxes = smooth_bbox_sequence(
+                dense_boxes,
+                alpha=0.35,
+                max_gap=3,
+                frame_size=(width, height),
+            )
+            base_entry["eligible"] = True
+            base_entry["skip_reason"] = None
+            base_entry["frame_boxes"] = [
+                {"frame_offset": off, "bbox": bx}
+                for off, bx in enumerate(smoothed_boxes)
+                if bx is not None
+            ]
+            planned_turns.append(base_entry)
+    finally:
+        cap.release()
+
+    eligible_n = sum(1 for x in planned_turns if x["eligible"])
+    return {
+        "video_path": str(src),
+        "width": width,
+        "height": height,
+        "fps": round(fps, 4),
+        "total_frames": total_frames,
+        "eligible_count": eligible_n,
+        "skipped_count": len(planned_turns) - eligible_n,
+        "turns": planned_turns,
+    }
+
+
+def _extract_16k_audio_wav(ffmpeg_bin: str, media_path: Path, out_wav: Path) -> Path:
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    run_media_cmd(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(media_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-acodec",
+            "pcm_s16le",
+            str(out_wav),
+        ]
+    )
+    return out_wav
+
+
+def compose_stage8_selective_lipsync(
+    *,
+    settings: DubForgeSettings,
+    stage7_master_mp4: Path,
+    ckpt_dir: Path,
+    target_language: str,
+    stage2_timeline: dict[str, Any] | None = None,
+    stage3_cast: dict[str, Any] | None = None,
+    stage5_payload: dict[str, Any] | None = None,
+    stage6_payload: dict[str, Any] | None = None,
+    enable_lipsync: bool = False,
+    remote_worker_url: str | None = None,
+    worker_health: dict[str, Any] | None = None,
+    detector: Any | None = None,
+    min_face_height_px: int = 64,
+    min_face_coverage: float = 0.40,
+) -> dict[str, Any]:
+    """
+    Execute Stage 8 Selective GPU Lip-Sync (MuseTalk 1.5) over eligible on-camera turns,
+    per-turn caching rendered clips and preserving Stage 7's exact frame count, audio stream,
+    and soft subtitles. Gracefully copies Stage 7 master with status='skipped' when disabled
+    or when no GPU lip-sync worker is loaded.
+    """
+    t0 = time.perf_counter()
+    tgt = (target_language or "hi").strip().lower()[:2]
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    clips_dir = ckpt_dir / f"stage8_lipsync_clips_{tgt}"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    plan_path = ckpt_dir / f"stage8_lipsync_plan_{tgt}.json"
+    master_out = ckpt_dir / f"stage8_lipsync_master_{tgt}.mp4"
+
+    plan = plan_selective_lipsync_segments(
+        video_path=stage7_master_mp4,
+        stage2_timeline=stage2_timeline,
+        stage3_cast=stage3_cast,
+        stage5_payload=stage5_payload,
+        stage6_payload=stage6_payload,
+        settings=settings,
+        detector=detector,
+        min_face_height_px=min_face_height_px,
+        min_face_coverage=min_face_coverage,
+    )
+    plan_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    frames_in = int(plan["total_frames"])
+    fps = float(plan["fps"] or 25.0)
+    width = int(plan["width"])
+    height = int(plan["height"])
+
+    def _finish_passthrough(skip_reason: str, device_str: str | None = None) -> dict[str, Any]:
+        if stage7_master_mp4.resolve() != master_out.resolve():
+            shutil.copy2(str(stage7_master_mp4), str(master_out))
+        out_frames, _, _, _ = _count_exact_video_frames(master_out)
+        p_out = probe_media(master_out, ffprobe_bin=settings.ffprobe_bin)
+        return {
+            "status": "skipped",
+            "skip_reason": skip_reason,
+            "target_language": tgt,
+            "master_mp4_path": str(master_out),
+            "plan_path": str(plan_path),
+            "clips_dir": str(clips_dir),
+            "device": device_str,
+            "backend": "passthrough_copy",
+            "eligible_turns": int(plan["eligible_count"]),
+            "skipped_turns": int(plan["skipped_count"]) + int(plan["eligible_count"]),
+            "rendered_turns": 0,
+            "cache_hits": 0,
+            "frames_in": frames_in,
+            "frames_out": out_frames,
+            "audio_stream_preserved": bool(getattr(p_out, "has_audio", True)),
+            "elapsed_sec": round(time.perf_counter() - t0, 3),
+            "turns": plan["turns"],
+        }
+
+    if not enable_lipsync:
+        return _finish_passthrough("lipsync_disabled")
+
+    clean_url = (remote_worker_url or "").strip().rstrip("/")
+    if not clean_url:
+        logger.warning("Stage 8 lip-sync skipped (worker_not_configured) — preserving Stage 7 master.")
+        return _finish_passthrough("worker_not_configured")
+
+    eff_health = worker_health
+    rw_client = RemoteWorkerClient(clean_url)
+    if eff_health is None:
+        try:
+            eff_health = rw_client.health_check()
+        except Exception as exc:
+            logger.warning("Stage 8 remote T4 worker unreachable (%s); preserving Stage 7 master.", exc)
+            return _finish_passthrough("worker_offline")
+
+    if not bool((eff_health or {}).get("musetalk_loaded")):
+        logger.warning("Stage 8 lip-sync skipped (musetalk_not_loaded on T4 worker) — preserving Stage 7 master.")
+        return _finish_passthrough("musetalk_not_loaded", device_str=(eff_health or {}).get("musetalk_device"))
+
+    eligible_turns = [t for t in plan["turns"] if t.get("eligible")]
+    if not eligible_turns:
+        return _finish_passthrough("no_eligible_on_camera_turns", device_str=(eff_health or {}).get("musetalk_device"))
+
+    audio_16k_wav = clips_dir / "_stage7_audio_16k.wav"
+    _extract_16k_audio_wav(settings.ffmpeg_bin, stage7_master_mp4, audio_16k_wav)
+    a_pcm, a_sr = read_wav_float32(audio_16k_wav)
+    a_mono = to_mono(a_pcm)
+
+    # Render or reuse per-turn MuseTalk 1.5 clips
+    frame_overrides: dict[int, tuple[np.ndarray, list[int]]] = {}
+    rendered_n = 0
+    cache_hits = 0
+    backend_used = "t4:musetalk-1.5"
+
+    cap_src = cv2.VideoCapture(str(stage7_master_mp4))
+    try:
+        for turn in eligible_turns:
+            tid = str(turn["turn_id"])
+            sf = int(turn["start_frame"])
+            ef = int(turn["end_frame"])
+            expected_n = int(turn["expected_frames"])
+            s_sec = float(turn["start_sec"])
+            e_sec = float(turn["end_sec"])
+            fboxes = list(turn.get("frame_boxes") or [])
+            box_map = {int(b["frame_offset"]): b["bbox"] for b in fboxes if b.get("bbox")}
+
+            seg_audio = slice_audio(a_mono, a_sr, s_sec, e_sec)
+            if seg_audio.size < int(0.08 * a_sr):
+                continue
+            seg_wav = clips_dir / f"{tid}_16k.wav"
+            write_wav_pcm16(seg_wav, seg_audio, a_sr)
+
+            key_hash = hashlib.sha256(
+                seg_wav.read_bytes() + json.dumps(fboxes, sort_keys=True).encode("utf-8") + f"{sf}:{ef}".encode("utf-8")
+            ).hexdigest()[:16]
+            cached_mp4 = clips_dir / f"{tid}.mp4"
+            meta_p = clips_dir / f"{tid}.meta.json"
+
+            use_cached = False
+            if cached_mp4.exists() and meta_p.exists():
+                try:
+                    m_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if m_obj.get("cache_hash") == key_hash and int(m_obj.get("expected_frames", -1)) == expected_n:
+                        use_cached = True
+                except Exception:
+                    use_cached = False
+
+            if not use_cached:
+                seg_src_mp4 = clips_dir / f"{tid}_src.mp4"
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                vw = cv2.VideoWriter(str(seg_src_mp4), fourcc, fps, (width, height))
+                cap_src.set(cv2.CAP_PROP_POS_FRAMES, sf)
+                for _ in range(expected_n):
+                    ok_f, fr = cap_src.read()
+                    if not ok_f or fr is None:
+                        break
+                    vw.write(fr)
+                vw.release()
+
+                res_t4 = rw_client.call_remote_lipsync_segment(
+                    turn_id=tid,
+                    video_file=seg_src_mp4,
+                    audio_file=seg_wav,
+                    output_mp4=cached_mp4,
+                    bboxes=fboxes,
+                    target_fps=fps,
+                )
+                backend_used = str(res_t4.get("backend") or backend_used)
+                meta_p.write_text(
+                    json.dumps({"cache_hash": key_hash, "expected_frames": expected_n, "backend": backend_used}),
+                    encoding="utf-8",
+                )
+                seg_src_mp4.unlink(missing_ok=True)
+            else:
+                cache_hits += 1
+
+            # Load rendered clip frames & conform strictly to expected_n (frames_out == frames_in)
+            cap_clip = cv2.VideoCapture(str(cached_mp4))
+            clip_frames: list[np.ndarray] = []
+            while True:
+                ok_c, fr_c = cap_clip.read()
+                if not ok_c or fr_c is None:
+                    break
+                clip_frames.append(fr_c)
+            cap_clip.release()
+            conformed = resample_frames_exact_count(clip_frames, expected_n)
+            if conformed:
+                rendered_n += 1
+                for off, fr_c in enumerate(conformed):
+                    bx = box_map.get(off) or (box_map.get(min(box_map.keys())) if box_map else None)
+                    if bx is not None:
+                        frame_overrides[sf + off] = (fr_c, bx)
+    finally:
+        cap_src.release()
+
+    if not frame_overrides:
+        return _finish_passthrough("no_synced_frames_produced", device_str=(eff_health or {}).get("musetalk_device"))
+
+    # Seamless lower-face splice back into Stage 7 master (eyes/background untouched)
+    bisent_path = settings.model_path("face_parse_bisent.onnx")
+    bisent_arg = bisent_path if bisent_path.exists() else None
+    temp_vid = ckpt_dir / f"_stage8_splice_{tgt}.mp4"
+    cap_master = cv2.VideoCapture(str(stage7_master_mp4))
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(temp_vid), fourcc, fps, (width, height))
+    try:
+        f_idx = 0
+        while True:
+            ok_m, frame_m = cap_master.read()
+            if not ok_m or frame_m is None:
+                break
+            ov_item = frame_overrides.get(f_idx)
+            if ov_item is not None:
+                sync_fr, bx = ov_item
+                x1 = max(0, min(width - 2, int(bx[0])))
+                y1 = max(0, min(height - 2, int(bx[1])))
+                x2 = max(x1 + 2, min(width, int(bx[2])))
+                y2 = max(y1 + 2, min(height, int(bx[3])))
+                orig_roi = frame_m[y1:y2, x1:x2]
+                sync_roi = sync_fr[y1:y2, x1:x2]
+                if orig_roi.size > 0 and sync_roi.size > 0:
+                    orig_256 = cv2.resize(orig_roi, (256, 256), interpolation=cv2.INTER_AREA)
+                    sync_256 = cv2.resize(sync_roi, (256, 256), interpolation=cv2.INTER_CUBIC)
+                    mask_256 = build_lower_face_blend_mask(256, bisent_onnx_path=bisent_arg, orig_crop=orig_256)
+                    blended_256 = laplacian_blend_and_color_match(orig_256, sync_256, mask_256)
+                    frame_m[y1:y2, x1:x2] = cv2.resize(
+                        blended_256, (x2 - x1, y2 - y1), interpolation=cv2.INTER_CUBIC
+                    )
+            writer.write(frame_m)
+            f_idx += 1
+    finally:
+        cap_master.release()
+        writer.release()
+
+    run_media_cmd(
+        [
+            settings.ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(temp_vid),
+            "-i",
+            str(stage7_master_mp4),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "1:s:0?",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            "-c:s",
+            "copy",
+            str(master_out),
+        ]
+    )
+    temp_vid.unlink(missing_ok=True)
+    frames_out, _, _, _ = _count_exact_video_frames(master_out)
+    p_out = probe_media(master_out, ffprobe_bin=settings.ffprobe_bin)
+
+    return {
+        "status": "completed",
+        "skip_reason": None,
+        "target_language": tgt,
+        "master_mp4_path": str(master_out),
+        "plan_path": str(plan_path),
+        "clips_dir": str(clips_dir),
+        "device": (eff_health or {}).get("musetalk_device"),
+        "backend": backend_used,
+        "eligible_turns": len(eligible_turns),
+        "skipped_turns": int(plan["skipped_count"]),
+        "rendered_turns": rendered_n,
+        "cache_hits": cache_hits,
+        "frames_in": frames_in,
+        "frames_out": frames_out,
+        "audio_stream_preserved": bool(getattr(p_out, "has_audio", True)),
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "turns": plan["turns"],
+    }

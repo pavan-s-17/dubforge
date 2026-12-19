@@ -31,6 +31,7 @@ from engine.core.media_utils import (
     slice_audio,
     to_mono,
 )
+from engine.core.lipsync_compositor import compose_stage8_selective_lipsync
 from engine.core.remote_worker import RemoteWorkerClient
 from engine.core.stage3_diarizer import Stage3NeuralDiarizer
 from engine.core.stem_separator import ThreeGateStemSeparator
@@ -931,3 +932,137 @@ class StageCheckpointManager:
         )
         self.save_stage7_mix(cdir, tgt, res)
         return {**res, "stage1": st1, "stage2": st2, "stage3": st3, "stage4": st4, "stage5": st5, "stage6": st6}
+
+    def load_stage8_lipsync(self, ckpt_dir: Path, target_lang: str) -> dict[str, Any] | None:
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        data = _read_json_if_valid(ckpt_dir / f"stage8_lipsync_{tgt}.json")
+        if data is None:
+            return None
+        mp4 = Path(str(data.get("master_mp4_path") or ""))
+        return data if mp4.exists() else None
+
+    def save_stage8_lipsync(self, ckpt_dir: Path, target_lang: str, payload: dict[str, Any]) -> Path:
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        clean = {k: v for k, v in payload.items() if k not in ("stage1", "stage2", "stage3", "stage4", "stage5", "stage6", "stage7")}
+        return _write_json_atomic(ckpt_dir / f"stage8_lipsync_{tgt}.json", clean)
+
+    def run_stage8(
+        self,
+        video_path: Path | str,
+        target_lang: str = "hi",
+        source_lang: str = "auto",
+        voice_engine: str = "auto",
+        polish: bool = True,
+        commercial_safe_only: bool | None = None,
+        use_t4_worker: bool = False,
+        dub_only_source_lang: bool = True,
+        enable_lipsync: bool = False,
+        remote_worker_url: str | None = None,
+        worker_health: dict[str, Any] | None = None,
+        detector: Any | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+        ckpt_dir: Path | None = None,
+        asr_mode: str = "whisper_large_v3",
+        force: bool = False,
+        force_stage7: bool = False,
+        force_stage6: bool = False,
+        force_stage5: bool = False,
+        force_stage3: bool = False,
+        force_stage4: bool = False,
+        force_stage2: bool = False,
+        force_stage1: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Run or resume Stage 8 Selective GPU Lip-Sync (`stage8_lipsync_<lang>.json` +
+        `stage8_lipsync_plan_<lang>.json` + `stage8_lipsync_master_<lang>.mp4`).
+        Never re-runs Stages 1-7 when checkpoints exist.
+        """
+        src = Path(video_path).resolve()
+        vhash = compute_video_hash(src)
+        cdir = ckpt_dir or get_checkpoint_dir(self.settings, src, vhash)
+        tgt = (target_lang or "hi").strip().lower()[:2]
+        rt_cfg = load_runtime_settings(self.settings)
+
+        st7 = self.run_stage7(
+            src,
+            target_lang=tgt,
+            source_lang=source_lang,
+            voice_engine=voice_engine,
+            polish=polish,
+            commercial_safe_only=commercial_safe_only,
+            use_t4_worker=use_t4_worker,
+            dub_only_source_lang=dub_only_source_lang,
+            remote_worker_url=remote_worker_url,
+            worker_health=worker_health,
+            progress_callback=progress_callback,
+            ckpt_dir=cdir,
+            asr_mode=asr_mode,
+            force=force_stage7,
+            force_stage6=force_stage6,
+            force_stage5=force_stage5,
+            force_stage3=force_stage3,
+            force_stage4=force_stage4,
+            force_stage2=force_stage2,
+            force_stage1=force_stage1,
+        )
+        st1 = st7["stage1"]
+        st2 = st7["stage2"]
+        st3 = st7["stage3"]
+        st4 = st7["stage4"]
+        st5 = st7["stage5"]
+        st6 = st7["stage6"]
+
+        eff_worker_url = remote_worker_url or rt_cfg.remote_worker_url or self.settings.remote_worker_url
+        if (
+            not force
+            and not force_stage7
+            and not force_stage6
+            and not force_stage5
+            and not force_stage3
+            and not force_stage4
+            and not force_stage2
+            and not force_stage1
+        ):
+            cached = self.load_stage8_lipsync(cdir, tgt)
+            if cached is not None and (
+                (not enable_lipsync and cached.get("status") == "skipped")
+                or (enable_lipsync and cached.get("status") == "completed")
+            ):
+                return {
+                    **cached,
+                    "cache_hit": True,
+                    "stage1": st1,
+                    "stage2": st2,
+                    "stage3": st3,
+                    "stage4": st4,
+                    "stage5": st5,
+                    "stage6": st6,
+                    "stage7": st7,
+                }
+
+        res = compose_stage8_selective_lipsync(
+            settings=self.settings,
+            stage7_master_mp4=Path(str(st7["master_mp4_path"])),
+            ckpt_dir=cdir,
+            target_language=tgt,
+            stage2_timeline=st2,
+            stage3_cast=st3,
+            stage5_payload=st5,
+            stage6_payload=st6,
+            enable_lipsync=bool(enable_lipsync),
+            remote_worker_url=eff_worker_url,
+            worker_health=worker_health,
+            detector=detector,
+        )
+        self.save_stage8_lipsync(cdir, tgt, res)
+        return {
+            **res,
+            "cache_hit": False,
+            "stage1": st1,
+            "stage2": st2,
+            "stage3": st3,
+            "stage4": st4,
+            "stage5": st5,
+            "stage6": st6,
+            "stage7": st7,
+        }

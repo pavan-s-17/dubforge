@@ -1059,7 +1059,7 @@ class RollingPipelineRunner:
         self.db.replace_chunk_segments(job_id, chunk.chunk_index, seg_records)
 
         if compositor.mode != LipSyncMode.OFF and chunk.dubbed_audio_path:
-            msg_ls = "Lip-sync compositing & final master muxing..."
+            msg_ls = "Stage 8 selective MuseTalk 1.5 lip-sync compositing..."
             self.db.update_job_status(
                 job_id, f"lipsync_chunk_{chunk.chunk_index}", progress=95.0, status_message=msg_ls
             )
@@ -1068,21 +1068,51 @@ class RollingPipelineRunner:
                 "job_progress",
                 {"status": f"lipsync_chunk_{chunk.chunk_index}", "progress": 95.0, "message": msg_ls},
             )
-            comp_res = await asyncio.to_thread(
-                compositor.composite_chunk,
-                chunk,
-                seg_records,
-                rendered_mp4,
-                Path(chunk.dubbed_audio_path),
-                job_ws,
+            st8 = await asyncio.to_thread(
+                mgr.run_stage8,
+                source_path,
+                target_lang=job.target_language,
+                source_lang=job.source_language,
+                voice_engine=voice_mode,
+                polish=eff_polish,
+                commercial_safe_only=eff_comm_safe,
+                use_t4_worker=bool(eff_worker_url),
+                dub_only_source_lang=dub_only,
+                enable_lipsync=True,
+                remote_worker_url=eff_worker_url,
+                ckpt_dir=cdir,
+                asr_mode=asr_mode,
             )
-            rendered_mp4 = comp_res.output_video_path
-            chunk.rendered_video_path = str(rendered_mp4)
+            st8_master = Path(str(st8.get("master_mp4_path") or ""))
+            if st8.get("status") == "completed" and st8_master.exists():
+                shutil.copy2(str(st8_master), rendered_mp4)
+                chunk.rendered_video_path = str(rendered_mp4)
+            st8_by_tid = {str(t.get("turn_id") or ""): t for t in (st8.get("turns") or [])}
+            for seg_r in seg_records:
+                if seg_r.skip_dub:
+                    continue
+                t_key = seg_r.id.split(f"_c{chunk.chunk_index:04d}_")[-1]
+                st8_t = st8_by_tid.get(t_key)
+                if st8_t:
+                    seg_r.has_visible_face = bool(st8_t.get("eligible") or st8_t.get("face_coverage", 0.0) >= 0.4)
+                    seg_r.lipsync_applied = bool(st8.get("status") == "completed" and st8_t.get("eligible"))
+            self.db.replace_chunk_segments(job_id, chunk.chunk_index, seg_records)
+            tot_t = max(1, int(st8.get("eligible_turns", 0)) + int(st8.get("skipped_turns", 0)))
+            pt_ratio = round(float(st8.get("skipped_turns", 0)) / float(tot_t), 3) if st8.get("status") == "completed" else 1.0
             chunk.metadata = {
                 **(chunk.metadata or {}),
-                "lipsync_mode": comp_res.mode,
-                "pass_through_ratio": comp_res.pass_through_ratio,
-                "compositor_backend": comp_res.compositor_backend,
+                "lipsync_mode": compositor.mode.value,
+                "pass_through_ratio": pt_ratio,
+                "compositor_backend": str(st8.get("backend") or "passthrough_copy"),
+                "stage8": {
+                    "status": st8.get("status"),
+                    "skip_reason": st8.get("skip_reason"),
+                    "eligible_turns": st8.get("eligible_turns"),
+                    "skipped_turns": st8.get("skipped_turns"),
+                    "frames_in": st8.get("frames_in"),
+                    "frames_out": st8.get("frames_out"),
+                    "device": st8.get("device"),
+                },
             }
         else:
             chunk.metadata = {

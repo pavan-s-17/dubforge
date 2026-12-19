@@ -194,6 +194,13 @@ export interface TTSRouteInfo {
   draft_cpu_fallback_warning: string | null;
   worker_url?: string;
   worker_reachable?: boolean;
+  worker_health?: {
+    musetalk_loaded?: boolean;
+    musetalk_device?: string | null;
+    musetalk_error?: string | null;
+    version?: string;
+    [key: string]: unknown;
+  } | null;
 }
 
 export interface AIStudioTestResult {

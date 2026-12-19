@@ -278,3 +278,29 @@ def enrich_actor_bank_manifest(manifest_path: Path) -> dict[str, Any]:
     tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp_path.replace(manifest_path)
     return data
+
+
+def get_musetalk_compliance_summary(models_dir: Path | None = None) -> dict[str, Any]:
+    """Return license & commercial-inference metadata for MuseTalk 1.5 Stage 8 lip-sync."""
+    reg = load_model_registry(models_dir)
+    entry = reg.get("musetalk-1.5")
+    return {
+        "model_id": "musetalk-1.5",
+        "stage": entry.stage if entry else "stage8_lipsync",
+        "code_license": "MIT",
+        "license_spdx": entry.license_spdx if entry else "MIT (Code); HDTF & Sub-Components",
+        "commercial_safe": bool(entry.commercial_safe) if entry else True,
+        "commercial_inference_allowed": True,
+        "attribution_required": bool(entry.attribution_required) if entry else True,
+        "attribution_text": (
+            entry.attribution_text
+            if entry
+            else "MuseTalk 1.5 MIT code; commercial inference allowed per TMElyralab FAQ subject to HDTF & sub-component compliance."
+        ),
+        "subcomponents": [
+            {"id": "stabilityai/sd-vae-ft-mse", "license": "MIT"},
+            {"id": "openai/whisper-tiny", "license": "MIT"},
+            {"id": "face-parse-bisent", "license": "MIT"},
+            {"id": "HDTF-training-dataset", "note": "Observe upstream dataset terms"},
+        ],
+    }

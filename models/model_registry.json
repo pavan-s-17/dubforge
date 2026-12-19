@@ -124,12 +124,12 @@
     },
     {
       "model_id": "musetalk-1.5",
-      "stage": "stage7_lipsync",
-      "license_spdx": "MIT",
+      "stage": "stage8_lipsync",
+      "license_spdx": "MIT (Code); HDTF Dataset & Sub-Components (sd-vae-ft-mse: MIT, whisper-tiny: MIT, face-parse-bisent: MIT)",
       "commercial_safe": true,
       "gated_hf": false,
-      "attribution_required": false,
-      "attribution_text": "Real-time facial lip-sync via MuseTalk 1.5 (MIT).",
+      "attribution_required": true,
+      "attribution_text": "Selective lower-face lip-sync via TMElyralab MuseTalk 1.5 (MIT code; commercial inference allowed per TMElyralab FAQ subject to HDTF dataset & sub-component compliance: stabilityai/sd-vae-ft-mse [MIT], openai/whisper-tiny [MIT], face-parse-bisent [MIT]).",
       "commercial_safe_fallback": null
     },
     {
