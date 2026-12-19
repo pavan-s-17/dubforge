@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -25,7 +26,7 @@ if str(ROOT) not in sys.path:
 
 from engine.config import DubForgeSettings
 from engine.core.emotion_analyzer import infer_turn_emotion_from_audio
-from engine.core.media_utils import read_wav_float32, to_mono, write_wav_pcm16
+from engine.core.media_utils import read_wav_float32, resample_mono, to_mono, write_wav_pcm16
 from engine.core.stage_checkpoints import StageCheckpointManager
 from engine.core.translator import (
     IsochronousTranslator,
@@ -718,15 +719,32 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
             )
         assert "hard-clipped" not in cap_ok.getvalue(), cap_ok.getvalue()
 
-    # 2g. v2.6.4 Anti-buzz detector, carrier extraction, >=15ms soft onset, >=0.97x atempo & emotion-matched same-actor refs
-    ext_ns: dict = {"np": np, "Path": Path, "tempfile": tempfile, "Optional": None, "sf": None}
-    for fn_nm in ("_normalize_audio_to_float32", "detect_vocoder_buzz", "_trim_silence_preserve_onset", "_extract_carrier_second_utterance"):
+    # 2g. v2.6.5 INF5Model.forward safety, speech-band anti-buzz, carrier extraction, >=15ms soft onset, >=0.97x atempo & emotion-matched same-actor refs
+    ext_ns: dict = {"np": np, "Path": Path, "tempfile": tempfile, "Optional": None, "sf": None, "inspect": inspect}
+    for fn_nm in ("_normalize_audio_to_float32", "detect_vocoder_buzz", "_trim_silence_preserve_onset", "_extract_carrier_second_utterance", "_call_indicf5_safe"):
         fnode = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_nm)
         fsrc = ast.get_source_segment(worker_src_clean, fnode)
         assert fsrc, f"Missing {fn_nm} in t4_worker cell"
         exec(compile(fsrc, "<t4_worker>", "exec"), ext_ns)
     nb_buzz_fn = ext_ns["detect_vocoder_buzz"]
     nb_carrier_fn = ext_ns["_extract_carrier_second_utterance"]
+    nb_call_f5_fn = ext_ns["_call_indicf5_safe"]
+
+    # v2.6.5 INF5Model nn.Module wrapper test: __call__(*args, **kwargs) must inspect .forward() and NOT pass cfg_strength/speed
+    seen_f5_kwargs: list[dict] = []
+
+    class _FakeINF5Module:
+        def __call__(self, *args, **kwargs):
+            seen_f5_kwargs.append(dict(kwargs))
+            return self.forward(*args, **kwargs)
+
+        def forward(self, text, ref_audio_path="", ref_text=""):
+            return np.ones(1200, dtype=np.float32) * 0.1
+
+    fake_f5_mod = _FakeINF5Module()
+    res_f5_mod = nb_call_f5_fn(fake_f5_mod, "नमस्ते", Path("ref.wav"), "hello", "angry", 0.90, speed_override=0.92)
+    assert len(res_f5_mod) == 1200
+    assert seen_f5_kwargs and set(seen_f5_kwargs[0].keys()) == {"ref_audio_path", "ref_text"}, seen_f5_kwargs
 
     # Synthetic 93.75 Hz stationary sawtooth/buzz (uniform amplitude, repeating harmonics -> buzz=True)
     tb = np.linspace(0.0, 0.35, int(0.35 * sr_t4), endpoint=False, dtype=np.float64)
@@ -743,6 +761,14 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
     spoken_mod = np.concatenate([0.05 * ph1[:1600], ph1, gap_mid, ph2, 0.04 * ph2[-1600:]]).astype(np.float32)
     assert detect_vocoder_buzz(spoken_mod, sr_t4) is False
     assert nb_buzz_fn(spoken_mod, sr_t4) is False
+
+    # Upsampled 24 kHz -> 44.1 kHz speech with dead band >12 kHz and healthy crest (~11-15 dB) -> buzz=False
+    t_up = np.linspace(0.0, 0.90, int(0.90 * 24000), endpoint=False, dtype=np.float64)
+    env_up = np.where((t_up % 0.30) < 0.08, 0.08, 0.30 + 0.65 * np.sin(np.pi * ((t_up % 0.30) / 0.30)) ** 4)
+    spoken_24k = (env_up * (0.50 * np.sin(2.0 * np.pi * (145.0 + 40.0 * np.sin(5.0 * t_up)) * t_up) + 0.35 * np.sin(2.0 * np.pi * 1150.0 * t_up))).astype(np.float32)
+    spoken_44k = resample_mono(spoken_24k, 24000, 44100)
+    assert detect_vocoder_buzz(spoken_44k, 44100) is False
+    assert nb_buzz_fn(spoken_44k, 44100) is False
 
     # Carrier extraction selects clean utterance over buzz occurrence
     pause = np.zeros(int(0.28 * sr_t4), dtype=np.float32)
@@ -1037,13 +1063,14 @@ def gate_5_kaggle_2xt4_notebook() -> None:
         "env=os.environ.copy()",
         "is_single_t4",
         "torch.cuda.empty_cache()",
-        "DubForge v2.6.4",
-        '"version": "2.6.4"',
+        "DubForge v2.6.5",
+        '"version": "2.6.5"',
         "_normalize_audio_to_float32",
         "detect_vocoder_buzz",
         "_extract_carrier_second_utterance",
         "_trim_ref_wav_to_window",
-        "cfg_strength",
+        'getattr(f5_model, "forward", f5_model)',
+        "speech_band_scorr",
         "peak={peak_db:.1f}dB rms={rms_db:.1f}dB",
     ):
         assert req in full_src, f"Notebook missing required clause: {req}"

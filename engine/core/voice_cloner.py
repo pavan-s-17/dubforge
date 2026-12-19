@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 def detect_vocoder_buzz(samples: np.ndarray, sr: int) -> bool:
     """
     Detect stationary neural-vocoder buzz (e.g., 93.75 Hz Vocos hop-rate repetition)
-    caused by collapsed mel frames on ultra-short turns.
+    strictly inside the 150-4000 Hz active speech band with real stationary-buzz physics.
     """
     mono = to_mono(np.asarray(samples, dtype=np.float32)).reshape(-1)
     safe_sr = max(1, int(sr))
@@ -57,13 +57,15 @@ def detect_vocoder_buzz(samples: np.ndarray, sr: int) -> bool:
     if peak_val < 1e-5 or rms_val < 1e-6:
         return False
 
-    # 1. Crest factor check: stationary buzz / square resonance has low crest factor
+    # 1. Crest factor check: stationary buzz / square resonance has low crest factor (< 4.5 dB)
     peak_db = 20.0 * float(np.log10(peak_val + 1e-12))
     rms_db = 20.0 * float(np.log10(rms_val + 1e-12))
-    if (peak_db - rms_db) < 4.5:
+    crest_db = peak_db - rms_db
+    if crest_db < 4.5:
         return True
 
-    # 2. Near-zero short-frame RMS spread across 25 ms windows
+    # 2. Short-frame RMS spread across 25 ms active windows
+    spread_db: float | None = None
     frame_len = max(64, int(0.025 * safe_sr))
     n_frames = len(mono) // frame_len
     if n_frames >= 5:
@@ -72,36 +74,51 @@ def detect_vocoder_buzz(samples: np.ndarray, sr: int) -> bool:
         act = frm_rms[frm_rms > -55.0]
         if act.size >= 4:
             p10, p90 = np.percentile(act, [10, 90])
-            if float(p90 - p10) < 1.2:
-                return True
+            spread_db = float(p90 - p10)
 
-    # 3. First-half vs second-half Welch log-power-spectrum correlation
+    if spread_db is not None and spread_db < 1.5 and crest_db < 6.5:
+        return True
+
+    # Never flag healthy dynamic speech with crest_db >= 8.0 and spread_db >= 4.0
+    if crest_db >= 8.0 and (spread_db is not None and spread_db >= 4.0):
+        return False
+
+    # 3. Speech-band (150-4000 Hz) first-half vs second-half mean-centered log-power correlation
     mid = len(mono) // 2
     h1 = mono[:mid].astype(np.float64)
     h2 = mono[mid : mid + len(h1)].astype(np.float64)
-    if len(h1) >= 256:
-        win_s = min(1024, len(h1))
-        hop_s = max(128, win_s // 2)
+    if len(h1) >= 256 and spread_db is not None and spread_db < 2.5 and crest_db < 7.5:
+        nfft = 2048
+        freqs = np.fft.rfftfreq(nfft, d=1.0 / safe_sr)
+        band_mask = (freqs >= 150.0) & (freqs <= 4000.0)
+        if int(np.sum(band_mask)) >= 8:
+            win_s = min(1024, len(h1))
+            hop_s = max(128, win_s // 2)
 
-        def _mean_log_spec(seg: np.ndarray) -> np.ndarray:
-            win = np.hanning(win_s)
-            acc = []
-            for start in range(0, max(1, len(seg) - win_s + 1), hop_s):
-                chunk = seg[start : start + win_s]
-                if len(chunk) < win_s:
-                    break
-                acc.append(np.log10(np.abs(np.fft.rfft(chunk * win, n=1024)) ** 2 + 1e-12))
-            if not acc:
-                w = np.hanning(len(seg))
-                return np.log10(np.abs(np.fft.rfft(seg * w, n=1024)) ** 2 + 1e-12)
-            return np.mean(acc, axis=0)
+            def _mean_log_spec(seg: np.ndarray) -> np.ndarray:
+                win = np.hanning(win_s)
+                acc = []
+                for start in range(0, max(1, len(seg) - win_s + 1), hop_s):
+                    chunk = seg[start : start + win_s]
+                    if len(chunk) < win_s:
+                        break
+                    spec = np.log10(np.abs(np.fft.rfft(chunk * win, n=nfft)) ** 2 + 1e-12)
+                    acc.append(spec[band_mask])
+                if not acc:
+                    w = np.hanning(len(seg))
+                    spec = np.log10(np.abs(np.fft.rfft(seg * w, n=nfft)) ** 2 + 1e-12)
+                    return spec[band_mask]
+                return np.mean(acc, axis=0)
 
-        ls1 = _mean_log_spec(h1)
-        ls2 = _mean_log_spec(h2)
-        if np.std(ls1) > 1e-6 and np.std(ls2) > 1e-6:
-            corr = float(np.corrcoef(ls1, ls2)[0, 1])
-            if corr > 0.93:
-                return True
+            ls1 = _mean_log_spec(h1)
+            ls2 = _mean_log_spec(h2)
+            c1 = ls1 - float(np.mean(ls1))
+            c2 = ls2 - float(np.mean(ls2))
+            denom = float(np.linalg.norm(c1) * np.linalg.norm(c2))
+            if denom > 1e-9:
+                speech_band_scorr = float(np.dot(c1, c2) / denom)
+                if speech_band_scorr > 0.975:
+                    return True
 
     return False
 
