@@ -41,6 +41,71 @@ from engine.settings_store import load_runtime_settings
 logger = logging.getLogger(__name__)
 
 
+def detect_vocoder_buzz(samples: np.ndarray, sr: int) -> bool:
+    """
+    Detect stationary neural-vocoder buzz (e.g., 93.75 Hz Vocos hop-rate repetition)
+    caused by collapsed mel frames on ultra-short turns.
+    """
+    mono = to_mono(np.asarray(samples, dtype=np.float32)).reshape(-1)
+    safe_sr = max(1, int(sr))
+    dur = len(mono) / float(safe_sr)
+    if mono.size < int(0.15 * safe_sr) or dur < 0.15:
+        return False
+
+    peak_val = float(np.max(np.abs(mono)))
+    rms_val = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+    if peak_val < 1e-5 or rms_val < 1e-6:
+        return False
+
+    # 1. Crest factor check: stationary buzz / square resonance has low crest factor
+    peak_db = 20.0 * float(np.log10(peak_val + 1e-12))
+    rms_db = 20.0 * float(np.log10(rms_val + 1e-12))
+    if (peak_db - rms_db) < 4.5:
+        return True
+
+    # 2. Near-zero short-frame RMS spread across 25 ms windows
+    frame_len = max(64, int(0.025 * safe_sr))
+    n_frames = len(mono) // frame_len
+    if n_frames >= 5:
+        frames = mono[: n_frames * frame_len].reshape(n_frames, frame_len).astype(np.float64)
+        frm_rms = 20.0 * np.log10(np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-12)
+        act = frm_rms[frm_rms > -55.0]
+        if act.size >= 4:
+            p10, p90 = np.percentile(act, [10, 90])
+            if float(p90 - p10) < 1.2:
+                return True
+
+    # 3. First-half vs second-half Welch log-power-spectrum correlation
+    mid = len(mono) // 2
+    h1 = mono[:mid].astype(np.float64)
+    h2 = mono[mid : mid + len(h1)].astype(np.float64)
+    if len(h1) >= 256:
+        win_s = min(1024, len(h1))
+        hop_s = max(128, win_s // 2)
+
+        def _mean_log_spec(seg: np.ndarray) -> np.ndarray:
+            win = np.hanning(win_s)
+            acc = []
+            for start in range(0, max(1, len(seg) - win_s + 1), hop_s):
+                chunk = seg[start : start + win_s]
+                if len(chunk) < win_s:
+                    break
+                acc.append(np.log10(np.abs(np.fft.rfft(chunk * win, n=1024)) ** 2 + 1e-12))
+            if not acc:
+                w = np.hanning(len(seg))
+                return np.log10(np.abs(np.fft.rfft(seg * w, n=1024)) ** 2 + 1e-12)
+            return np.mean(acc, axis=0)
+
+        ls1 = _mean_log_spec(h1)
+        ls2 = _mean_log_spec(h2)
+        if np.std(ls1) > 1e-6 and np.std(ls2) > 1e-6:
+            corr = float(np.corrcoef(ls1, ls2)[0, 1])
+            if corr > 0.93:
+                return True
+
+    return False
+
+
 def inspect_remote_audio_clip(samples: np.ndarray, sr: int) -> dict[str, Any]:
     """Inspect a remote TTS waveform for hard clipping or collapsed dynamic range."""
     mono = to_mono(np.asarray(samples, dtype=np.float32))
@@ -77,6 +142,7 @@ def inspect_remote_audio_clip(samples: np.ndarray, sr: int) -> dict[str, Any]:
     is_hard_clipped = bool(
         clip_ratio > 0.15 or (dur >= 0.5 and act.size > 0 and spread < 1.2 and p50 > -1.5)
     )
+    is_buzz = detect_vocoder_buzz(mono, safe_sr)
     return {
         "duration_s": dur,
         "p10_db": p10,
@@ -85,6 +151,7 @@ def inspect_remote_audio_clip(samples: np.ndarray, sr: int) -> dict[str, Any]:
         "spread_db": spread,
         "clip_ratio": clip_ratio,
         "is_hard_clipped": is_hard_clipped,
+        "is_vocoder_buzz": is_buzz,
     }
 
 
@@ -629,7 +696,11 @@ def _trim_pcm_silence_fast(
     *,
     threshold_db: float = -40.0,
 ) -> tuple[np.ndarray, float]:
-    """In-memory leading/trailing silence removal guaranteeing <20 ms leading lag without spawning FFmpeg."""
+    """
+    In-memory leading/trailing silence removal preserving 19 ms leading pre-roll
+    and 35 ms trailing release with 5 ms micro-fades so soft leading vowels stay intact
+    while guaranteeing <20 ms leading lag.
+    """
     mono = to_mono(np.asarray(samples, dtype=np.float32))
     if mono.size == 0 or sr <= 0:
         return mono, 0.0
@@ -637,13 +708,196 @@ def _trim_pcm_silence_fast(
     act = np.flatnonzero(np.abs(mono) >= thr)
     if act.size == 0:
         return mono, measure_leading_silence_ms(mono, sr, threshold_db=threshold_db)
-    start_samp = max(0, int(act[0]) - int(0.002 * sr))
-    end_samp = min(mono.size, int(act[-1]) + int(0.015 * sr))
+    pre_roll = int(0.019 * sr)
+    post_roll = int(0.035 * sr)
+    start_samp = max(0, int(act[0]) - pre_roll)
+    end_samp = min(mono.size, int(act[-1]) + post_roll)
     trimmed = mono[start_samp:end_samp].copy()
-    fade_n = min(int(0.003 * sr), trimmed.size // 4)
-    if fade_n > 0:
-        trimmed[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+    fade_in = min(int(0.005 * sr), trimmed.size // 4)
+    if fade_in > 0:
+        trimmed[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
+    fade_out = min(int(0.005 * sr), trimmed.size // 4)
+    if fade_out > 0:
+        trimmed[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
     return trimmed, measure_leading_silence_ms(trimmed, sr, threshold_db=threshold_db)
+
+
+def trim_reference_audio_window(
+    samples: np.ndarray,
+    sr: int,
+    *,
+    max_sec: float = 4.8,
+) -> np.ndarray:
+    """
+    Trim silence and extract the cleanest highest-energy contiguous window <= max_sec
+    so IndicF5 receives an unbloated <=4.8s reference clip.
+    """
+    mono = to_mono(np.asarray(samples, dtype=np.float32))
+    if mono.size == 0 or sr <= 0:
+        return mono
+    trimmed, _ = _trim_pcm_silence_fast(mono, sr, threshold_db=-42.0)
+    max_samples = max(int(0.5 * sr), int(max_sec * sr))
+    if trimmed.size <= max_samples:
+        out = trimmed.copy()
+    else:
+        hop = max(1, int(0.05 * sr))
+        win_n = max_samples
+        sq = trimmed.astype(np.float64) ** 2
+        csum = np.concatenate(([0.0], np.cumsum(sq)))
+        best_start = 0
+        best_energy = -1.0
+        for start in range(0, max(1, trimmed.size - win_n + 1), hop):
+            e = float(csum[start + win_n] - csum[start])
+            if e > best_energy:
+                best_energy = e
+                best_start = start
+        out = trimmed[best_start : best_start + win_n].copy()
+        fade = min(int(0.005 * sr), out.size // 8)
+        if fade > 0:
+            out[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            out[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    if peak > 1e-5:
+        out = out * (0.707 / peak)
+    return out.astype(np.float32, copy=False)
+
+
+def _emotion_intensity_tier(emotion: str, intensity: float) -> str:
+    em = (emotion or "neutral").strip().lower()
+    if em in ("angry", "shouting", "authoritative", "intense") or float(intensity or 0.0) >= 0.68:
+        return "intense"
+    return "calm"
+
+
+def select_same_actor_emotion_reference(
+    *,
+    speaker_id: str,
+    current_turn: dict[str, Any],
+    speaker_turns: Sequence[dict[str, Any]],
+    dialogue_wav_path: Path | None,
+    default_ref_wav: Path | None,
+    default_ref_text: str,
+    ref_cache_dir: Path,
+    dialogue_audio: tuple[np.ndarray, int] | None = None,
+    max_ref_sec: float = 4.8,
+) -> dict[str, Any]:
+    """
+    Build/select a mood-matched <=4.8s reference clip strictly from the same speaker's
+    isolated stage1_dialogue.wav turns (never swapping speaker identity).
+    """
+    ref_cache_dir.mkdir(parents=True, exist_ok=True)
+    target_sr = 24000
+    tid = str(current_turn.get("turn_id") or "turn")
+    cur_em = str(current_turn.get("emotion") or "neutral")
+    cur_int = float(current_turn.get("intensity") or 0.55)
+    cur_tier = _emotion_intensity_tier(cur_em, cur_int)
+    cur_dur = max(0.0, float(current_turn.get("end_s", 0.0)) - float(current_turn.get("start_s", 0.0)))
+    cur_src = str(current_turn.get("source_text") or "").strip()
+
+    dlg_mono: np.ndarray | None = None
+    dlg_sr = 48000
+    if dialogue_audio is not None:
+        dlg_mono, dlg_sr = dialogue_audio
+    elif dialogue_wav_path is not None and dialogue_wav_path.exists():
+        try:
+            pcm_raw, dlg_sr = read_wav_float32(dialogue_wav_path)
+            dlg_mono = to_mono(pcm_raw)
+        except Exception:
+            dlg_mono = None
+
+    def _slice_turn_audio(turn_obj: dict[str, Any]) -> tuple[np.ndarray | None, float]:
+        if dlg_mono is None or dlg_mono.size == 0:
+            return None, -99.0
+        st_s = float(turn_obj.get("start_s", 0.0))
+        en_s = float(turn_obj.get("end_s", 0.0))
+        sl = slice_audio(dlg_mono, dlg_sr, st_s, en_s)
+        if sl.size < int(0.4 * dlg_sr):
+            return None, -99.0
+        rms_db = _measure_active_rms_db(sl)
+        return sl, rms_db
+
+    # Same-speaker guarantee: filter strictly to speaker_id
+    own_turns = [t for t in speaker_turns if str(t.get("speaker_id") or "") == speaker_id]
+
+    chosen_samples: np.ndarray | None = None
+    chosen_text = (default_ref_text or cur_src).strip()
+    chosen_turn_id: str | None = None
+    reason = "speaker_default_capped"
+
+    # 1. Prefer the turn's own clean slice when 1.8s <= dur <= 5.0s (or >5.0s capped to <=4.8s)
+    cur_sl, cur_rms = _slice_turn_audio(current_turn)
+    if cur_dur >= 1.8 and cur_sl is not None and cur_rms > -34.0 and cur_src:
+        chosen_samples = resample_mono(cur_sl, dlg_sr, target_sr)
+        chosen_text = cur_src
+        chosen_turn_id = tid
+        reason = "current_turn_slice"
+    # 2. If own slice is <1.8s (intense short turn) or failed RMS/text, search same-actor same-tier clean turns
+    elif (cur_dur < 1.8 and cur_tier == "intense") or cur_dur >= 1.8:
+        best_cand: tuple[float, dict[str, Any], np.ndarray, str] | None = None
+        for cand in own_turns:
+            cand_tid = str(cand.get("turn_id") or "")
+            cand_dur = max(0.0, float(cand.get("end_s", 0.0)) - float(cand.get("start_s", 0.0)))
+            cand_src = str(cand.get("source_text") or "").strip()
+            if not cand_src or cand_dur < 1.8:
+                continue
+            cand_em = str(cand.get("emotion") or "neutral")
+            cand_int = float(cand.get("intensity") or 0.55)
+            if _emotion_intensity_tier(cand_em, cand_int) != cur_tier:
+                continue
+            cand_sl, cand_rms = _slice_turn_audio(cand)
+            if cand_sl is None or cand_rms <= -34.0:
+                continue
+            score = abs(cand_int - cur_int) + (0.2 if cand_dur > 5.0 else 0.0)
+            if best_cand is None or score < best_cand[0]:
+                best_cand = (score, cand, cand_sl, cand_src)
+        if best_cand is not None:
+            _, best_t, best_sl, best_src = best_cand
+            chosen_samples = resample_mono(best_sl, dlg_sr, target_sr)
+            chosen_text = best_src
+            chosen_turn_id = str(best_t.get("turn_id") or "")
+            reason = "same_actor_tier_match"
+
+    # 3. Fallback to speaker's default stage3_refs/SPEAKER_XX.wav (capped cleanly <= 4.8s)
+    if chosen_samples is not None:
+        capped = trim_reference_audio_window(chosen_samples, target_sr, max_sec=max_ref_sec)
+        cache_name = f"{speaker_id}_{chosen_turn_id or tid}.wav"
+        out_path = ref_cache_dir / cache_name
+        write_wav_pcm16(out_path, capped, target_sr)
+        return {
+            "ref_wav_path": out_path,
+            "ref_text": chosen_text,
+            "ref_duration_s": round(len(capped) / float(target_sr), 3),
+            "source_turn_id": chosen_turn_id,
+            "tier": cur_tier,
+            "selection_reason": reason,
+        }
+
+    if default_ref_wav is not None and default_ref_wav.exists():
+        try:
+            def_pcm, def_sr = read_wav_float32(default_ref_wav)
+            def_24k = resample_mono(to_mono(def_pcm), def_sr, target_sr)
+            capped_def = trim_reference_audio_window(def_24k, target_sr, max_sec=max_ref_sec)
+            out_path = ref_cache_dir / f"{speaker_id}_default_4800ms.wav"
+            write_wav_pcm16(out_path, capped_def, target_sr)
+            return {
+                "ref_wav_path": out_path,
+                "ref_text": chosen_text,
+                "ref_duration_s": round(len(capped_def) / float(target_sr), 3),
+                "source_turn_id": None,
+                "tier": cur_tier,
+                "selection_reason": "speaker_default_capped",
+            }
+        except Exception:
+            pass
+
+    return {
+        "ref_wav_path": default_ref_wav,
+        "ref_text": chosen_text,
+        "ref_duration_s": 0.0,
+        "source_turn_id": None,
+        "tier": cur_tier,
+        "selection_reason": "speaker_default_raw",
+    }
 
 
 def strip_leading_trailing_silence(
@@ -833,10 +1087,10 @@ _KOKORO_LANG_MAP: dict[str, str] = {
 def compute_atempo_factor(
     actual_sec: float,
     target_sec: float,
-    min_rate: float = 0.88,
+    min_rate: float = 0.97,
     max_rate: float = 1.12,
 ) -> float:
-    """Clamp FFmpeg atempo speed factor to preserve natural voice timbre (0.88x-1.12x)."""
+    """Clamp FFmpeg atempo speed factor to preserve natural voice timbre (0.97x-1.18x)."""
     if actual_sec <= 0.05 or target_sec <= 0.05:
         return 1.0
     raw_ratio = actual_sec / target_sec
@@ -1358,8 +1612,8 @@ class VoiceCloner:
         """
         prompt_path = output_dir / f"{segment.id}_prompt.wav"
         target_sr = 24000
-        min_samples = int(3.0 * target_sr)
-        max_samples = int(8.0 * target_sr)
+        min_samples = int(2.5 * target_sr)
+        max_samples = int(4.8 * target_sr)
 
         chunks_24k: list[np.ndarray] = []
         if dialogue_wav_path is not None and dialogue_wav_path.exists():
@@ -1407,7 +1661,7 @@ class VoiceCloner:
         cur_rms, peak = _active_speech_rms(arr, floor_db=-36.0)
         if peak < 1e-5:
             return arr
-        target_amp = 10.0 ** (float(np.clip(target_rms_db, -24.0, -5.5)) / 20.0)
+        target_amp = 10.0 ** (float(np.clip(target_rms_db, -24.5, -4.5)) / 20.0)
         gain = float(np.clip(target_amp / max(cur_rms, 1e-5), 0.18, 4.5))
         scaled = arr * gain
         # Soft peak protection preserves perceived loudness contrast without hard digital clipping
@@ -1485,6 +1739,11 @@ class VoiceCloner:
                     target_rms_db = float(np.clip(orig_dlg_rms + 0.5, -24.0, -5.0))
             except Exception:
                 pass
+        em_norm = (segment.emotion or "neutral").strip().lower()
+        if em_norm in ("angry", "shouting") and float(segment.intensity or 0.0) >= 0.72:
+            target_rms_db = float(np.clip(target_rms_db + 1.8, -24.5, -4.5))
+        elif em_norm in ("pleading", "romantic", "tender"):
+            target_rms_db = float(np.clip(target_rms_db - 0.6, -24.5, -5.5))
 
         emotion_caption = build_indic_parler_description(
             gender=eff_gender,
@@ -1796,20 +2055,23 @@ class VoiceCloner:
         raw_dur = len(samples) / float(max(1, sr))
 
         target_dur = max(0.25, segment.chunk_end_sec - segment.chunk_start_sec)
-        # Allow safe tail overflow up to min(next_turn - 0.08, locked_song - 0.08) + gentle [0.88, 1.18] atempo
+        # Allow safe tail overflow up to min(next_turn - 0.08, locked_song - 0.08); never slow natural clips down to 0.88x
         if allowed_overflow_end_sec is not None and allowed_overflow_end_sec > segment.chunk_end_sec:
             max_slot_dur = allowed_overflow_end_sec - segment.chunk_start_sec
             fit_budget_sec = max(target_dur, min(max_slot_dur, max(target_dur, raw_dur)))
         else:
             fit_budget_sec = max(target_dur, target_dur + min(0.25, max(0.0, raw_dur - target_dur)))
 
-        rate_bias = 1.03 if segment.emotion in ("shouting", "angry") else (0.97 if segment.emotion in ("romantic", "pleading") else 1.0)
-        atempo_factor = compute_atempo_factor(
-            raw_dur,
-            fit_budget_sec / rate_bias,
-            min_rate=0.88,
-            max_rate=1.18,
-        )
+        if raw_dur <= fit_budget_sec:
+            atempo_factor = 1.0
+        else:
+            rate_bias = 1.03 if em_norm in ("shouting", "angry") else 1.0
+            atempo_factor = compute_atempo_factor(
+                raw_dur,
+                fit_budget_sec / rate_bias,
+                min_rate=0.97,
+                max_rate=1.18,
+            )
 
         # Apply gender-safe pitch shift only within coherent gender octave when Kokoro fallback runs
         pitch_filter = ""
@@ -1822,6 +2084,9 @@ class VoiceCloner:
                 pitch_filter = f"asetrate={int(sr * ratio)},aresample={sr},atempo={inv_tempo:.4f},"
 
         cinema_eq = "highpass=f=80,lowpass=f=12000,"
+        emotion_eq = ""
+        if em_norm in ("angry", "shouting") and float(segment.intensity or 0.0) >= 0.72:
+            emotion_eq = "equalizer=f=2400:width_type=q:width=1.2:g=1.8,"
         if not cinema_reverb:
             stage_reverb = ""
         elif scene_acoustics == "hall":
@@ -1830,7 +2095,7 @@ class VoiceCloner:
             stage_reverb = "aecho=0.85:0.88:12:0.04,"
         else:
             stage_reverb = "aecho=0.8:0.86:18|32:0.10|0.05,"
-        af_parts = f"{cinema_eq}{stage_reverb}{pitch_filter}"
+        af_parts = f"{cinema_eq}{emotion_eq}{stage_reverb}{pitch_filter}"
         if abs(atempo_factor - 1.0) > 0.015:
             af_parts += build_atempo_filter_chain(atempo_factor)
         else:
@@ -1937,6 +2202,13 @@ class VoiceCloner:
                 )
                 logger.warning(msg)
                 print(msg, flush=True)
+            elif health.get("is_vocoder_buzz"):
+                logger.warning(
+                    "[Stage 6] Remote T4 WAV stationary buzz signature detected (seg=%s, engine=%s, dur=%.2fs)",
+                    segment_id,
+                    voice_engine,
+                    health.get("duration_s", 0.0),
+                )
             return mono, t4_sr, remote_backend
         except Exception as exc:
             logger.warning("Remote T4 %s failed on %s: %s", voice_engine, segment_id, exc)
@@ -2803,6 +3075,18 @@ class VoiceCloner:
             draft_warnings.add(str(route["draft_cpu_fallback_warning"]))
 
         n_turns = len(turns)
+        turns_by_speaker: dict[str, list[dict[str, Any]]] = {}
+        for tr in turns:
+            turns_by_speaker.setdefault(str(tr.get("speaker_id") or "SPEAKER_00"), []).append(tr)
+        dlg_audio_cache: tuple[np.ndarray, int] | None = None
+        if dlg_wav.exists():
+            try:
+                _dpcm, _dsr = read_wav_float32(dlg_wav)
+                dlg_audio_cache = (to_mono(_dpcm), _dsr)
+            except Exception:
+                dlg_audio_cache = None
+        actor_refs_dir = clips_dir / "actor_refs"
+
         is_remote_route = bool(
             self.remote_worker_url
             and route["engine"] in ("indic_f5", "indicf5_actor_clone", "dubbing_artist_bank", "artist_bank", "indic_parler", "chatterbox", "chatterbox_hi", "cloned")
@@ -2829,6 +3113,19 @@ class VoiceCloner:
             ch = char_by_id.get(sid) or {}
             ref_wav_p = Path(str(ch["ref_wav_path"])) if ch.get("ref_wav_path") else None
             ref_txt = str(ch.get("ref_text") or t.get("source_text") or "").strip()
+            ref_sel = select_same_actor_emotion_reference(
+                speaker_id=sid,
+                current_turn=t,
+                speaker_turns=turns_by_speaker.get(sid, []),
+                dialogue_wav_path=dlg_wav if dlg_wav.exists() else None,
+                default_ref_wav=ref_wav_p,
+                default_ref_text=ref_txt,
+                ref_cache_dir=actor_refs_dir,
+                dialogue_audio=dlg_audio_cache,
+                max_ref_sec=4.8,
+            )
+            eff_ref_wav_p = ref_sel["ref_wav_path"] if (ref_sel.get("ref_wav_path") is not None and Path(ref_sel["ref_wav_path"]).exists()) else ref_wav_p
+            eff_ref_txt = str(ref_sel.get("ref_text") or ref_txt).strip()
             gender = str(t.get("gender") or ch.get("gender") or "male")
             age_band = str(t.get("age_band") or ch.get("age_band") or "young_adult")
 
@@ -2874,8 +3171,8 @@ class VoiceCloner:
                 commercial_safe_only=eff_comm_safe,
                 allowed_overflow_end_sec=allowed_end,
                 age_band=age_band,
-                ref_wav_override=ref_wav_p,
-                ref_text_override=ref_txt,
+                ref_wav_override=eff_ref_wav_p,
+                ref_text_override=eff_ref_txt,
                 remote_read_timeout_sec=eff_read_timeout,
             )
             clip_pcm, clip_sr = read_wav_float32(res.tts_wav_path)
@@ -2907,6 +3204,10 @@ class VoiceCloner:
                     "voice_lock": vlock,
                     "voice_name": res.voice_name,
                     "engine": res.engine,
+                    "ref_wav_used": str(eff_ref_wav_p) if eff_ref_wav_p else "",
+                    "ref_duration_s": float(ref_sel.get("ref_duration_s") or 0.0),
+                    "ref_source_turn_id": ref_sel.get("source_turn_id"),
+                    "ref_selection_reason": str(ref_sel.get("selection_reason") or "speaker_default"),
                 }
             )
 

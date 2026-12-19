@@ -696,6 +696,9 @@ def colloquialize_kannada(text: str, source_text: str = "") -> str:
         ("ಆಗುತ್ತಿದೆ", "ಆಗ್ತಿದೆ"),
         ("ಬರುತ್ತಿದೆ", "ಬರ್ತಿದೆ"),
         ("ಇರುತ್ತೇನೆ", "ಇರ್ತೀನಿ"),
+        ("ಇರ್ಬೇಲ್ವಾ", "ಇರ್ಬೇಕಲ್ವಾ"),
+        ("ಮಾಡ್ಬೇಲ್ವಾ", "ಮಾಡ್ಬೇಕಲ್ವಾ"),
+        ("ಹೋಗ್ಬೇಲ್ವಾ", "ಹೋಗ್ಬೇಕಲ್ವಾ"),
     )
     out = text
     for formal, spoken in replacements:
@@ -1586,6 +1589,7 @@ class IsochronousTranslator:
             "and on short slots (< 2.0s), keep spoken phrasing tight and punchy (aim <= 8.5–9.0 aksharas/sec without dropping core nouns). "
             "Output accurate per-turn acting `emotion`: playful (banter/teasing), pleading (apologies/requests), "
             "sarcastic/authoritative (deadpan/courtroom/proverbs), surprised (short questions), angry (shouting confrontations), or neutral. "
+            "Use expressive punctuation (!, ?, ,) naturally to cue urgent anger, surprised questions, and dramatic pauses for cinema voice synthesis. "
             "NEVER include speaker tags like [SPEAKER_00] or stage directions like (angry). "
             "Return valid JSON matching the schema with one line per segment_id."
         )

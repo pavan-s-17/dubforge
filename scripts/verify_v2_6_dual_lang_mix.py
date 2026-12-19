@@ -36,10 +36,13 @@ from engine.core.translator import (
 )
 from engine.core.voice_cloner import (
     VoiceCloner,
+    _trim_pcm_silence_fast,
+    detect_vocoder_buzz,
     inspect_remote_audio_clip,
     measure_leading_silence_ms,
     prepare_tts_text,
     resolve_tts_engine,
+    select_same_actor_emotion_reference,
     strip_leading_trailing_silence,
 )
 
@@ -559,7 +562,7 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
         assert rw_bk1 == "t4:ai4bharat-indicf5" and rw_bk2 == "t4:ai4bharat-indicf5"
         assert rw_calls[0] == (15.0, 120.0) and rw_calls[1] == (15.0, 120.0), rw_calls
         assert rw_calls[2] == (15.0, 90.0) and rw_calls[3] == (15.0, 90.0), rw_calls
-        assert all(0.88 <= c["atempo_factor"] <= 1.18 for c in st6["clips"]), st6["clips"]
+        assert all(0.97 <= c["atempo_factor"] <= 1.18 for c in st6["clips"]), st6["clips"]
         assert all(e == "indicf5" for e in captured_engines), captured_engines
 
         # 2e. Verify CPU edge_tts target-script cleanup/retry preserves 1-voice lock on 'لیو لیٹر؟' / 'میدیم!' (no Kokoro fallback)
@@ -714,6 +717,130 @@ def gate_2_stage6_router_translit_and_lock(tmp: Path) -> None:
                 ref_text="",
             )
         assert "hard-clipped" not in cap_ok.getvalue(), cap_ok.getvalue()
+
+    # 2g. v2.6.4 Anti-buzz detector, carrier extraction, >=15ms soft onset, >=0.97x atempo & emotion-matched same-actor refs
+    ext_ns: dict = {"np": np, "Path": Path, "tempfile": tempfile, "Optional": None, "sf": None}
+    for fn_nm in ("_normalize_audio_to_float32", "detect_vocoder_buzz", "_trim_silence_preserve_onset", "_extract_carrier_second_utterance"):
+        fnode = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_nm)
+        fsrc = ast.get_source_segment(worker_src_clean, fnode)
+        assert fsrc, f"Missing {fn_nm} in t4_worker cell"
+        exec(compile(fsrc, "<t4_worker>", "exec"), ext_ns)
+    nb_buzz_fn = ext_ns["detect_vocoder_buzz"]
+    nb_carrier_fn = ext_ns["_extract_carrier_second_utterance"]
+
+    # Synthetic 93.75 Hz stationary sawtooth/buzz (uniform amplitude, repeating harmonics -> buzz=True)
+    tb = np.linspace(0.0, 0.35, int(0.35 * sr_t4), endpoint=False, dtype=np.float64)
+    buzz_sig = (0.45 * (2.0 * ((tb * 93.75) % 1.0) - 1.0)).astype(np.float32)
+    assert detect_vocoder_buzz(buzz_sig, sr_t4) is True
+    assert nb_buzz_fn(buzz_sig, sr_t4) is True
+
+    # Modulated spoken-like waveform (first half phoneme differs from second half phoneme + crest + dynamics -> buzz=False)
+    tm1 = np.linspace(0.0, 0.30, int(0.30 * sr_t4), endpoint=False, dtype=np.float64)
+    tm2 = np.linspace(0.0, 0.30, int(0.30 * sr_t4), endpoint=False, dtype=np.float64)
+    ph1 = (0.55 * np.sin(2.0 * np.pi * (150.0 + 90.0 * tm1) * tm1) + 0.25 * np.sin(2.0 * np.pi * 620.0 * tm1)) * (0.25 + 0.75 * np.sin(np.pi * tm1 / 0.30) ** 2)
+    ph2 = (0.15 * np.sin(2.0 * np.pi * 240.0 * tm2) + 0.45 * np.sin(2.0 * np.pi * 2200.0 * tm2)) * (0.15 + 0.85 * np.exp(-8.0 * tm2))
+    gap_mid = np.zeros(int(0.04 * sr_t4), dtype=np.float64)
+    spoken_mod = np.concatenate([0.05 * ph1[:1600], ph1, gap_mid, ph2, 0.04 * ph2[-1600:]]).astype(np.float32)
+    assert detect_vocoder_buzz(spoken_mod, sr_t4) is False
+    assert nb_buzz_fn(spoken_mod, sr_t4) is False
+
+    # Carrier extraction selects clean utterance over buzz occurrence
+    pause = np.zeros(int(0.28 * sr_t4), dtype=np.float32)
+    ext_clean_2nd = nb_carrier_fn(np.concatenate([buzz_sig, pause, spoken_mod]), sr_t4)
+    assert len(ext_clean_2nd) >= int(0.15 * sr_t4) and not nb_buzz_fn(ext_clean_2nd, sr_t4)
+    ext_clean_1st = nb_carrier_fn(np.concatenate([spoken_mod, pause, buzz_sig]), sr_t4)
+    assert len(ext_clean_1st) >= int(0.15 * sr_t4) and not nb_buzz_fn(ext_clean_1st, sr_t4)
+
+    # Soft leading vowel protection: >=15ms soft onset pre-roll preserved with <20ms leading silence
+    sil_head = np.zeros(int(0.15 * sr_t4), dtype=np.float32)
+    soft_vowel = (0.006 * np.sin(2.0 * np.pi * 220.0 * np.linspace(0.0, 0.018, int(0.018 * sr_t4), endpoint=False))).astype(np.float32)
+    main_speech = (0.28 * np.sin(2.0 * np.pi * 210.0 * np.linspace(0.0, 0.75, int(0.75 * sr_t4), endpoint=False))).astype(np.float32)
+    sil_tail = np.zeros(int(0.15 * sr_t4), dtype=np.float32)
+    soft_pcm = np.concatenate([sil_head, soft_vowel, main_speech, sil_tail]).astype(np.float32)
+    trimmed_soft, lead_soft_ms = _trim_pcm_silence_fast(soft_pcm, sr_t4, threshold_db=-40.0)
+    assert 15.0 <= lead_soft_ms < 20.0, f"Expected 15<=lead<20ms, got {lead_soft_ms}"
+    assert float(np.sqrt(np.mean(trimmed_soft[int(0.006 * sr_t4) : int(0.017 * sr_t4)] ** 2))) > 1e-4
+
+    # Stage 6 removes 0.88x slow-motion drag when clip_dur <= slot_dur
+    from engine.db.database import SegmentRecord as _SegRec, SpeakerRecord as _SpkRec
+    short_synth = (0.25 * np.sin(2.0 * np.pi * 170.0 * np.linspace(0.0, 0.85, int(0.85 * sr_t4), endpoint=False))).astype(np.float32)
+    cloner_nt = VoiceCloner(settings, mode="fast_cpu", commercial_safe_only=False)
+    with mock.patch.object(cloner_nt, "_synthesize_edge_tts_indic", return_value=(short_synth, sr_t4, "hi-IN-MadhurNeural")):
+        seg_nt = _SegRec(
+            id="t_nodrag", job_id="j_nodrag", chunk_index=0, segment_index=0, speaker_label="SPEAKER_00",
+            start_sec=0.0, end_sec=2.3, chunk_start_sec=0.0, chunk_end_sec=2.3, segment_type="dialogue",
+            skip_dub=False, detected_lang="te", source_text="hello", translated_text="नमस्ते",
+            emotion="neutral", intensity=0.5, source_rms_db=-18.0, gender="male",
+        )
+        res_nt = cloner_nt.synthesize_segment(
+            seg_nt,
+            _SpkRec(
+                job_id="j_nodrag", speaker_label="SPEAKER_00", display_name="SPEAKER_00",
+                ref_wav_path="", ref_start_sec=0.0, ref_end_sec=2.3,
+                snr_db=20.0, total_speaking_sec=2.3, pitch_median_hz=140.0, gender="male",
+            ),
+            "hi",
+            tmp / "nodrag",
+        )
+        assert res_nt.atempo_factor >= 0.97 and res_nt.atempo_factor == 1.0, res_nt.atempo_factor
+
+    # Dynamic same-actor emotion-matched ref selection <= 4.8s & 1-actor lock
+    dlg_sr = 48000
+    t_calm = np.linspace(0.0, 2.7, int(2.7 * dlg_sr), endpoint=False, dtype=np.float32)
+    t_ang = np.linspace(0.0, 2.9, int(2.9 * dlg_sr), endpoint=False, dtype=np.float32)
+    t_sh = np.linspace(0.0, 0.4, int(0.4 * dlg_sr), endpoint=False, dtype=np.float32)
+    calm_seg = (0.14 * np.sin(2.0 * np.pi * 145.0 * t_calm)).astype(np.float32)
+    ang_seg = (0.35 * np.sin(2.0 * np.pi * 195.0 * t_ang)).astype(np.float32)
+    sh_seg = (0.18 * np.sin(2.0 * np.pi * 150.0 * t_sh)).astype(np.float32)
+    full_dlg = np.concatenate([
+        np.zeros(int(0.5 * dlg_sr), dtype=np.float32),
+        calm_seg,
+        np.zeros(int(0.8 * dlg_sr), dtype=np.float32),
+        ang_seg,
+        np.zeros(int(0.6 * dlg_sr), dtype=np.float32),
+        sh_seg,
+    ]).astype(np.float32)
+    dyn_dlg_wav = tmp / "dyn_stage1_dlg.wav"
+    write_wav_pcm16(dyn_dlg_wav, full_dlg, dlg_sr)
+    long_def_ref = tmp / "SPEAKER_01_7740ms.wav"
+    write_wav_pcm16(long_def_ref, (0.16 * np.sin(2.0 * np.pi * 140.0 * np.linspace(0.0, 7.74, int(7.74 * 24000), endpoint=False))).astype(np.float32), 24000)
+
+    spk_turns = [
+        {"turn_id": "t_calm", "speaker_id": "SPEAKER_01", "start_s": 0.5, "end_s": 3.2, "source_text": "ప్రశాంతంగా చెప్పు", "emotion": "neutral", "intensity": 0.45},
+        {"turn_id": "t_ang", "speaker_id": "SPEAKER_01", "start_s": 4.0, "end_s": 6.9, "source_text": "ఆపు ఈ నాటకం!", "emotion": "angry", "intensity": 0.88},
+        {"turn_id": "t_sh", "speaker_id": "SPEAKER_01", "start_s": 7.5, "end_s": 7.9, "source_text": "మేడం", "emotion": "neutral", "intensity": 0.40},
+        {"turn_id": "t_other", "speaker_id": "SPEAKER_00", "start_s": 0.5, "end_s": 3.0, "source_text": "వేరే వ్యక్తి", "emotion": "angry", "intensity": 0.95},
+    ]
+    sel_ang = select_same_actor_emotion_reference(
+        speaker_id="SPEAKER_01", current_turn=spk_turns[1], speaker_turns=spk_turns,
+        dialogue_wav_path=dyn_dlg_wav, default_ref_wav=long_def_ref, default_ref_text="default ref",
+        ref_cache_dir=tmp / "actor_refs",
+    )
+    assert sel_ang["selection_reason"] == "current_turn_slice" and sel_ang["source_turn_id"] == "t_ang"
+    assert sel_ang["ref_text"] == "ఆపు ఈ నాటకం!" and sel_ang["ref_duration_s"] <= 4.8
+
+    sel_short_calm = select_same_actor_emotion_reference(
+        speaker_id="SPEAKER_01", current_turn=spk_turns[2], speaker_turns=spk_turns,
+        dialogue_wav_path=dyn_dlg_wav, default_ref_wav=long_def_ref, default_ref_text="default ref",
+        ref_cache_dir=tmp / "actor_refs",
+    )
+    assert sel_short_calm["selection_reason"] == "speaker_default_capped" and 4.0 <= sel_short_calm["ref_duration_s"] <= 4.8, sel_short_calm
+
+    sel_short_ang = select_same_actor_emotion_reference(
+        speaker_id="SPEAKER_01",
+        current_turn={"turn_id": "t_sh_ang", "speaker_id": "SPEAKER_01", "start_s": 7.5, "end_s": 7.9, "source_text": "వెళ్ళు!", "emotion": "angry", "intensity": 0.85},
+        speaker_turns=spk_turns, dialogue_wav_path=dyn_dlg_wav, default_ref_wav=long_def_ref,
+        default_ref_text="default ref", ref_cache_dir=tmp / "actor_refs",
+    )
+    assert sel_short_ang["selection_reason"] == "same_actor_tier_match" and sel_short_ang["source_turn_id"] == "t_ang"
+    assert sel_short_ang["ref_text"] != "వేరే వ్యక్తి" and sel_short_ang["ref_duration_s"] <= 4.8
+
+    # Sustained confrontation restores 'angry' >= 0.75 even when semantic drifted neutral, + Kannada spelling guard
+    confront_audio = (0.28 * np.sin(2.0 * np.pi * np.linspace(150.0, 235.0, int(2.1 * 16000)) * np.linspace(0.0, 2.1, int(2.1 * 16000), endpoint=False)) + 0.16 * np.sin(2.0 * np.pi * 2300.0 * np.linspace(0.0, 2.1, int(2.1 * 16000), endpoint=False))).astype(np.float32)
+    confront_audio[:8000] *= 0.25
+    em_c = infer_turn_emotion_from_audio(confront_audio, 16000, source_text="నిన్ను వదలను!", semantic_emotion="neutral")
+    assert em_c["emotion"] == "angry" and em_c["intensity"] >= 0.75, em_c
+    assert colloquialize_kannada("ಏನ್ ಇರ್ಬೇಲ್ವಾ?") == "ಏನ್ ಇರ್ಬೇಕಲ್ವಾ?"
     print("  [PASS] Stage 6 smart router, transliterator, zero-lag trim & 1-character lock verified.")
 
 
@@ -910,8 +1037,13 @@ def gate_5_kaggle_2xt4_notebook() -> None:
         "env=os.environ.copy()",
         "is_single_t4",
         "torch.cuda.empty_cache()",
-        "DubForge v2.6.3",
+        "DubForge v2.6.4",
+        '"version": "2.6.4"',
         "_normalize_audio_to_float32",
+        "detect_vocoder_buzz",
+        "_extract_carrier_second_utterance",
+        "_trim_ref_wav_to_window",
+        "cfg_strength",
         "peak={peak_db:.1f}dB rms={rms_db:.1f}dB",
     ):
         assert req in full_src, f"Notebook missing required clause: {req}"

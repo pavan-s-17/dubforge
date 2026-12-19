@@ -652,8 +652,19 @@ def infer_turn_emotion_from_audio(
             or (has_high_f0_swing and has_dynamic_burst)
         )
     )
+    sustained_confrontation = bool(
+        dur_s >= 1.8
+        and (
+            is_sustained_shout
+            or (
+                (rms_db >= -17.5 or peak_db >= -5.5 or rel_rms_db >= 2.2)
+                and (centroid_hz >= 1480.0 or spec_tilt >= 0.48 or has_high_f0_swing)
+                and (dyn_contrast_db >= 5.5 or rel_rms_db >= 2.2 or has_exc or has_high_f0_swing)
+            )
+        )
+    )
 
-    if is_sustained_shout:
+    if is_sustained_shout or sustained_confrontation:
         ac_em = "angry"
     elif has_q and (f0_iqr >= 22.0 or dyn_contrast_db >= 4.5):
         ac_em = "surprised"
@@ -662,7 +673,8 @@ def infer_turn_emotion_from_audio(
     else:
         ac_em = "neutral"
 
-    # Semantic-first fusion: Stage 5 semantic intent holds primary authority over raw loudness/centroid spikes
+    # Semantic-first fusion: Stage 5 semantic intent holds primary authority for playful/pleading/courtroom turns,
+    # while sustained high-energy >=1.8s confrontations promote flat 'neutral' or mislabeled shouting to 'angry'.
     explicit_sem = normalize_stage5_emotion_tag(semantic_emotion) or normalize_stage5_emotion_tag(hint_emotion)
     is_short_exchange = dur_s <= 1.65
 
@@ -672,19 +684,19 @@ def infer_turn_emotion_from_audio(
         em = sem_em
     elif sem_em in ("sarcastic", "authoritative"):
         extreme_confrontation = bool(
-            not explicit_sem
-            and centroid_hz >= 1780.0
-            and f0_iqr >= 32.0
-            and dyn_contrast_db >= 7.5
-            and is_acoustically_hot
+            dur_s >= 1.8
+            and (
+                (not explicit_sem and centroid_hz >= 1760.0 and f0_iqr >= 32.0 and dyn_contrast_db >= 7.5 and is_acoustically_hot)
+                or (is_sustained_shout and (centroid_hz >= 1660.0 or rel_rms_db >= 3.0) and (dyn_contrast_db >= 6.8 or f0_iqr >= 28.0))
+            )
         )
         em = "angry" if extreme_confrontation else sem_em
     elif sem_em == "angry":
         em = "angry"
+    elif sustained_confrontation or ac_em == "angry":
+        em = "angry"
     elif is_short_exchange and (has_q or not has_exc):
         em = "surprised" if has_q else "neutral"
-    elif ac_em == "angry":
-        em = "angry"
     else:
         em = explicit_sem or ac_em
 
@@ -697,7 +709,7 @@ def infer_turn_emotion_from_audio(
 
     if em in ("angry", "shouting"):
         shout_drive = 0.40 * c_norm + 0.35 * f_norm + 0.25 * max(d_norm, rel_norm)
-        inten = max(0.75, 0.74 + 0.26 * shout_drive) if (is_sustained_shout or is_acoustically_hot or has_vocal_strain) else (0.68 + 0.20 * shout_drive)
+        inten = max(0.75, 0.74 + 0.26 * shout_drive) if (sustained_confrontation or is_sustained_shout or is_acoustically_hot or has_vocal_strain) else (0.68 + 0.20 * shout_drive)
     elif em in ("surprised", "playful"):
         inten = 0.46 + 0.34 * (0.35 * f_norm + 0.25 * c_norm + 0.20 * d_norm + 0.20 * e_norm)
     elif em in ("sarcastic", "authoritative"):

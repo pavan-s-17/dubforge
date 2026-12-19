@@ -36,7 +36,7 @@ from engine.core.stage3_diarizer import Stage3NeuralDiarizer
 from engine.core.stem_separator import ThreeGateStemSeparator
 from engine.core.translator import IsochronousTranslator
 from engine.core.voice_casting import ActorVoiceBank
-from engine.core.voice_cloner import VoiceCloner
+from engine.core.voice_cloner import VoiceCloner, select_same_actor_emotion_reference
 from engine.db.database import ChunkRecord, DatabaseManager, JobRecord, SegmentRecord
 from engine.settings_store import load_runtime_settings
 
@@ -854,6 +854,7 @@ class StageCheckpointManager:
             worker_health=worker_health,
             progress_callback=progress_callback,
         )
+        res.setdefault("ref_selection_mode", "dynamic_same_actor_emotion_v264")
         self.save_stage6_synth(cdir, tgt, res)
         return {**res, "stage1": st1, "stage2": st2, "stage3": st3, "stage4": st4, "stage5": st5}
 
